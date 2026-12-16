@@ -18,20 +18,40 @@ pub fn known(ext: &str) -> bool {
     FORMATS.contains(&ext)
 }
 
-/// A file read from disk: a document, or the pages of a OneNote section.
+/// A file read from disk: a document, or the sections of a OneNote notebook.
 pub enum Opened {
     File(Content, Option<Vec<u8>>, String),
-    Notebook(Vec<super::onenote::Page>),
+    Notebook(Vec<super::onenote::Section>),
 }
 
-/// Reads any file Wordpad++ can open, including OneNote sections.
+/// OneNote files: sections, notebook tables of contents and packages.
+pub fn is_onenote_path(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "one" | "onetoc2" | "onepkg")
+}
+
+/// Reads any file Wordpad++ can open, including OneNote notebooks.
 pub fn open_any(path: &Path) -> Result<Opened> {
-    let data = files::read(path)?;
+    use super::onenote;
     let ext = extension(path);
-    if super::onenote::is_onenote(&data) || ext == "one" || ext == "onetoc2" {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        return super::onenote::import(&data, &name).map(Opened::Notebook);
+    // Notebooks are read with the section files beside them, and packages
+    // can be larger than a document, so the parser reads these itself.
+    if ext == "onetoc2" || ext == "onepkg" {
+        return onenote::import_notebook(path).map(Opened::Notebook);
     }
+    // Look at the start of the file first: OneNote sections can be larger
+    // than the limit for documents.
+    let mut head = [0; 16];
+    let start = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .map_err(|e| e.to_string())?;
+    let head = &head[..start];
+    if head.starts_with(&onenote::TOC) {
+        return onenote::import_notebook(path).map(Opened::Notebook);
+    }
+    if head.starts_with(&onenote::SECTION) || ext == "one" {
+        return onenote::import_section(path).map(Opened::Notebook);
+    }
+    let data = files::read(path)?;
     sniff(data, &ext).map(|(c, b, k)| Opened::File(c, b, k))
 }
 

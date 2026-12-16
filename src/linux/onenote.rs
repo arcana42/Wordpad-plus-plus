@@ -43,23 +43,159 @@ pub const TOC: [u8; 16] = [
     0xa1, 0x2f, 0xff, 0x43, 0xd9, 0xef, 0x76, 0x4c, 0x9e, 0xe2, 0x10, 0xea, 0x57, 0x22, 0x76, 0x5f,
 ];
 
+#[cfg(test)]
 pub fn is_onenote(data: &[u8]) -> bool {
     data.starts_with(&SECTION) || data.starts_with(&TOC)
 }
 
-/// Reads a OneNote section into pages.
-pub fn import(data: &[u8], name: &str) -> Result<Vec<Page>> {
-    if data.starts_with(&TOC) {
-        return Err("This is a OneNote notebook's table of contents (.onetoc2). Open one of the notebook's section files (.one) instead.".into());
-    }
-    // The parser checks its input, but guard against a panic in a damaged file.
+/// A OneNote section: a top tab, holding its pages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub name: String,
+    /// The section's tab colour, 0xRRGGBB.
+    pub color: Option<u32>,
+    pub pages: Vec<Page>,
+}
+
+/// Packages are read into memory; refuse very large ones.
+const PACKAGE_LIMIT: u64 = 1 << 30;
+
+/// Runs the parser, turning a panic on a damaged file into an error.
+fn guarded<T>(what: &str, f: impl FnOnce() -> std::result::Result<T, onenote_parser::errors::Error> + std::panic::UnwindSafe) -> Result<T> {
+    std::panic::catch_unwind(f)
+        .map_err(|_| format!("This {what} is damaged and could not be read."))?
+        .map_err(|e| format!("This {what} could not be read. {e}"))
+}
+
+/// Reads a OneNote section file (.one) as a notebook with one section.
+#[cfg(test)]
+pub fn import(data: &[u8], name: &str) -> Result<Vec<Section>> {
     let data = data.to_vec();
-    let name = name.to_owned();
-    let section = std::panic::catch_unwind(move || {
-        Parser::new().parse_section_buffer(&data, name.as_str().into())
-    })
-    .map_err(|_| "This OneNote section is damaged and could not be read.".to_owned())?
-    .map_err(|e| format!("This OneNote section could not be read. {e}"))?;
+    let file = name.to_owned();
+    let section = guarded("OneNote section", move || {
+        Parser::new().parse_section_buffer(&data, file.as_str().into())
+    })?;
+    let title = std::path::Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| section.display_name().to_owned());
+    Ok(vec![convert_section(&section, title)])
+}
+
+/// Reads a section file (.one) from disk. The parser reads it as needed, so
+/// large sections with many pictures open too.
+pub fn import_section(path: &std::path::Path) -> Result<Vec<Section>> {
+    let text = path
+        .to_str()
+        .ok_or("The section's path contains characters that cannot be read.")?
+        .to_owned();
+    let section = guarded("OneNote section", move || {
+        Parser::new().parse_section(text.as_str().into())
+    })?;
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| section.display_name().to_owned());
+    Ok(vec![convert_section(&section, name)])
+}
+
+/// Reads a notebook: its table of contents (.onetoc2) with the section files
+/// beside it, or a OneNote package (.onepkg), which holds both.
+pub fn import_notebook(path: &std::path::Path) -> Result<Vec<Section>> {
+    let package = crate::files::extension(path) == "onepkg"
+        || std::fs::File::open(path)
+            .and_then(|mut f| {
+                let mut magic = [0; 4];
+                f.read_exact(&mut magic).map(|_| magic == *b"MSCF")
+            })
+            .unwrap_or(false);
+    if package && std::fs::metadata(path).map_or(0, |m| m.len()) > PACKAGE_LIMIT {
+        return Err("This OneNote package is larger than 1 GiB and cannot be opened.".into());
+    }
+    let text = path
+        .to_str()
+        .ok_or("The notebook's path contains characters that cannot be read.")?
+        .to_owned();
+    let notebook = if package {
+        guarded("OneNote package", move || {
+            Parser::new().parse_package(text.as_str().into())
+        })?
+    } else {
+        guarded("OneNote notebook", move || {
+            Parser::new().parse_notebook(text.as_str().into())
+        })?
+    };
+    let mut sections = Vec::new();
+    flatten(notebook.entries(), "", &mut sections);
+    if sections.is_empty() && !package {
+        // The table of contents names no section that is here, as happens
+        // with partly synced notebooks: read the section files in its folder.
+        if let Some(dir) = path.parent() {
+            let mut budget = 500;
+            folder(dir, "", 0, &mut budget, &mut sections);
+        }
+    }
+    if sections.is_empty() {
+        return Err(if package {
+            "This OneNote package contains no sections.".into()
+        } else {
+            "None of this notebook's sections are stored on this computer. Its section files (.one) must be in the same folder as the table of contents (.onetoc2).".into()
+        });
+    }
+    Ok(sections)
+}
+
+/// Reads the section files in a notebook folder, with subfolders as groups.
+fn folder(dir: &std::path::Path, group: &str, depth: usize, budget: &mut usize, out: &mut Vec<Section>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // Sections first, then section groups, as OneNote lists them.
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort_by_key(|p| (p.is_dir(), p.clone()));
+    for p in paths {
+        if *budget == 0 {
+            return;
+        }
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let label = |n: &str| if group.is_empty() { n.to_owned() } else { format!("{group} › {n}") };
+        if p.is_dir() {
+            if depth < 8 && name != "OneNote_RecycleBin" {
+                folder(&p, &label(&name), depth + 1, budget, out);
+            }
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("one")) {
+            *budget -= 1;
+            if let Ok(mut s) = import_section(&p) {
+                for mut section in s.drain(..) {
+                    section.name = label(&section.name);
+                    out.push(section);
+                }
+            }
+        }
+    }
+}
+
+/// Section groups become tabs named "Group › Section", in notebook order.
+fn flatten(entries: &[onenote_parser::section::SectionEntry], group: &str, out: &mut Vec<Section>) {
+    use onenote_parser::section::SectionEntry;
+    for entry in entries {
+        match entry {
+            SectionEntry::Section(s) => {
+                let name = s.display_name().trim_end_matches(".one").to_owned();
+                let name = if group.is_empty() { name } else { format!("{group} › {name}") };
+                out.push(convert_section(s, name));
+            }
+            SectionEntry::SectionGroup(g) => {
+                let name = if group.is_empty() {
+                    g.display_name().to_owned()
+                } else {
+                    format!("{group} › {}", g.display_name())
+                };
+                flatten(g.entries(), &name, out);
+            }
+        }
+    }
+}
+
+fn convert_section(section: &onenote_parser::section::Section, name: String) -> Section {
     let mut pages = Vec::new();
     for series in section.page_series() {
         for page in series.pages() {
@@ -69,11 +205,17 @@ pub fn import(data: &[u8], name: &str) -> Result<Vec<Page>> {
     if pages.is_empty() {
         pages.push(Page {
             title: "Untitled page".into(),
-            level: 0,
+            level: 1,
             blocks: vec![Block::Para(Paragraph::default())],
         });
     }
-    Ok(pages)
+    Section {
+        name,
+        color: section
+            .color()
+            .map(|c| (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32),
+        pages,
+    }
 }
 
 fn convert_page(page: &OnePage) -> Page {
@@ -603,7 +745,7 @@ mod tests {
             let p = e.path();
             if p.is_dir() {
                 out.extend(walk(&p));
-            } else if p.extension().is_some_and(|e| e == "one") {
+            } else if p.extension().is_some_and(|e| e == "one" || e == "onetoc2" || e == "onepkg") {
                 out.push(p);
             }
         }
@@ -617,6 +759,7 @@ mod tests {
         assert!(is_onenote(&data));
         assert!(!is_onenote(b"plain text"));
         assert!(import(&TOC, "x.onetoc2").is_err());
+        assert!(import_notebook(std::path::Path::new("/nonexistent/Open Notebook.onetoc2")).is_err());
         assert!(import(&data, "broken.one").is_err());
     }
 
@@ -663,9 +806,22 @@ mod tests {
     #[ignore = "reads sample sections from WORDPADPP_ONENOTE"]
     fn sample_sections() {
         for path in samples() {
+            if path.extension().is_some_and(|e| e != "one") {
+                match import_notebook(&path) {
+                    Ok(sections) => {
+                        println!("NOTEBOOK {} sections | {}", sections.len(), path.display());
+                        for s in &sections {
+                            println!("   [{}] {} pages, colour {:?}", s.name, s.pages.len(), s.color);
+                        }
+                    }
+                    Err(e) => println!("NOTEBOOK-ERR {e} | {}", path.display()),
+                }
+                continue;
+            }
             let data = std::fs::read(&path).unwrap();
             match import(&data, &path.file_name().unwrap().to_string_lossy()) {
-                Ok(pages) => {
+                Ok(sections) => {
+                    let pages: Vec<Page> = sections.into_iter().flat_map(|s| s.pages).collect();
                     let words: usize = pages
                         .iter()
                         .flat_map(|p| &p.blocks)

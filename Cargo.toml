@@ -24,7 +24,7 @@ gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
 pangocairo = "0.20"
 cairo-rs = { version = "0.20", features = ["png"] }
 cfb = "0.10"
-onenote_parser = "2.1"
+onenote_parser = { version = "2.1", features = ["onepkg"] }
 uuid = "1"
 
 [profile.release]

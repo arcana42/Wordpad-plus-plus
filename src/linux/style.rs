@@ -135,7 +135,12 @@ const SHARED: &str = r#"
 {p} .wordpad-tabs button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; }
 {p} .wordpad-tabs button.wordpad-tab:hover { background: @hover; }
 {p} .wordpad-tabs button.wordpad-tab.active { background: @paper; color: @text; border-color: @accent; }
-{p} .wordpad-tabs button.wordpad-tab.subpage { font-style: italic; padding-left: 10px; }
+{p} .wordpad-page-strip { background: @panel; box-shadow: inset -1px 0 @line; }
+{p} .wordpad-page-tabs { padding: 10px 0 10px 8px; }
+{p} .wordpad-page-tabs button.wordpad-page-tab { background: @field; color: @ink; border: 1px solid @line; border-right: none; border-radius: 6px 0 0 6px; box-shadow: none; padding: 4px 12px; min-height: 26px; font-size: 12px; }
+{p} .wordpad-page-tabs button.wordpad-page-tab:hover { background: @hover; }
+{p} .wordpad-page-tabs button.wordpad-page-tab.active { background: @paper; color: @text; border-color: @accent; }
+{p} .wordpad-page-tabs button.wordpad-page-tab.subpage { font-style: italic; }
 
 {p} scrolledwindow.wordpad-scroll > scrollbar.vertical { background: @scroll-strip; border: none; min-width: 18px; }
 {p} scrolledwindow.wordpad-scroll > scrollbar.vertical slider { background: @scroll-thumb; min-width: 6px; border-radius: 6px; border: none; margin: 0 6px; }

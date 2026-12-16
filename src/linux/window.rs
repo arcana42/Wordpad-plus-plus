@@ -55,6 +55,16 @@ enum Task {
     Write(Option<Action>),
     Pdf,
 }
+/// A OneNote section: a tab along the top. Its pages are tabs on the left.
+struct NoteSection {
+    name: String,
+    color: Option<u32>,
+    pages: Vec<NotePage>,
+    /// The page last shown in this section.
+    current: usize,
+}
+/// Width of the page tabs on the left.
+const SIDEBAR: i32 = 210;
 /// A OneNote page. Its editor is made when the page is first shown.
 struct NotePage {
     title: String,
@@ -65,7 +75,7 @@ struct NotePage {
 
 enum Outcome {
     Open(Content, Option<Vec<u8>>, String),
-    Notebook(Vec<super::onenote::Page>),
+    Notebook(Vec<super::onenote::Section>),
     Saved { preserved: bool },
     ConfirmRebuild(Content),
 }
@@ -119,12 +129,17 @@ pub struct App {
     show_status: Cell<bool>,
     show_ribbon: Cell<bool>,
     show_ruler: Cell<bool>,
-    /// Pages of an open OneNote section, shown as tabs in place of the ruler.
-    notebook: RefCell<Vec<NotePage>>,
-    page: Cell<usize>,
+    /// Sections of an open OneNote notebook, shown as tabs in place of the
+    /// ruler. Pages of the current section are tabs on the left.
+    notebook: RefCell<Vec<NoteSection>>,
+    section: Cell<usize>,
     show_tabs: Cell<bool>,
     tabs: gtk::ScrolledWindow,
     tab_row: gtk::Box,
+    sidebar: gtk::ScrolledWindow,
+    page_list: gtk::Box,
+    /// How far the window was widened to make room for the page tabs.
+    widened: Cell<i32>,
     show_scroll: Cell<bool>,
     dark: Cell<bool>,
     wrap: Cell<u8>,
@@ -289,7 +304,21 @@ impl App {
         toast.set_child(Some(&toast_label));
         overlay.add_overlay(&toast);
         page.append(&overlay);
-        root.append(&page);
+        page.set_hexpand(true);
+        // OneNote page tabs, on the left of the page.
+        let page_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        page_list.add_css_class("wordpad-page-tabs");
+        let sidebar = gtk::ScrolledWindow::new();
+        sidebar.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        sidebar.add_css_class("wordpad-page-strip");
+        sidebar.set_size_request(SIDEBAR, -1);
+        sidebar.set_child(Some(&page_list));
+        sidebar.set_visible(false);
+        let body = hbox(0);
+        body.set_vexpand(true);
+        body.append(&sidebar);
+        body.append(&page);
+        root.append(&body);
 
         // Status bar: line, counts, help or file type, page preview, zoom.
         let status_bar = hbox(0);
@@ -379,10 +408,13 @@ impl App {
             show_ribbon: Cell::new(true),
             show_ruler: Cell::new(false),
             notebook: RefCell::default(),
-            page: Cell::new(0),
+            section: Cell::new(0),
             show_tabs: Cell::new(true),
             tabs,
             tab_row,
+            sidebar,
+            page_list,
+            widened: Cell::new(0),
             show_scroll: Cell::new(false),
             dark: Cell::new(false),
             wrap: Cell::new(1),
@@ -2194,8 +2226,12 @@ impl App {
         }
         self.path
             .borrow()
-            .as_ref()
-            .and_then(|p| p.file_name())
+            .as_deref()
+            .and_then(|p| match extension(p).as_str() {
+                // Tables of contents have generic names; show the notebook's.
+                "onetoc2" => p.parent().and_then(Path::file_name),
+                _ => p.file_name(),
+            })
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into())
     }
@@ -2393,8 +2429,8 @@ impl App {
             Some("_Cancel"),
         );
         let all = gtk::FileFilter::new();
-        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, *.one, text files)"));
-        for ext in ["docx", "odt", "rtf", "txt", "one"] {
+        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, OneNote, text files)"));
+        for ext in ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg"] {
             all.add_suffix(ext);
         }
         for mime in [
@@ -2414,13 +2450,18 @@ impl App {
             ("odt", "OpenDocument Text (*.odt)"),
             ("rtf", "Rich Text Format (*.rtf)"),
             ("txt", "Plain text (*.txt)"),
-            ("one", "OneNote section (*.one)"),
         ] {
             let f = gtk::FileFilter::new();
             f.set_name(Some(name));
             f.add_suffix(ext);
             d.add_filter(&f);
         }
+        let onenote = gtk::FileFilter::new();
+        onenote.set_name(Some("OneNote (*.one, *.onetoc2, *.onepkg)"));
+        for ext in ["one", "onetoc2", "onepkg"] {
+            onenote.add_suffix(ext);
+        }
+        d.add_filter(&onenote);
         let any = gtk::FileFilter::new();
         any.set_name(Some("All files"));
         any.add_pattern("*");
@@ -2472,8 +2513,11 @@ impl App {
         );
         let current = self.path.borrow().clone();
         let stem = current
-            .as_ref()
-            .and_then(|p| p.file_stem())
+            .as_deref()
+            .and_then(|p| match extension(p).as_str() {
+                "onetoc2" => p.parent().and_then(Path::file_name),
+                _ => p.file_stem(),
+            })
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
         let current_ext = current
@@ -2588,7 +2632,7 @@ impl App {
                 self.kind.replace(kind);
                 self.install(Some(path), content, bytes)
             }
-            Ok(Outcome::Notebook(pages)) => self.install_notebook(path, pages),
+            Ok(Outcome::Notebook(sections)) => self.install_notebook(path, sections),
             Ok(Outcome::ConfirmRebuild(content)) => {
                 let me = Rc::downgrade(self);
                 let content = RefCell::new(Some(content));
@@ -2675,13 +2719,14 @@ impl App {
         }
     }
     fn capture(&self, ext: &str) -> Result<Content> {
-        let pages = self.notebook.borrow();
-        if pages.is_empty() {
+        let sections = self.notebook.borrow();
+        if sections.is_empty() {
             return self.editor.borrow().export_for(ext);
         }
-        // A OneNote section is saved as one document, a page per page.
-        let docs: Vec<_> = pages
+        // A OneNote notebook is saved as one document, a page per page.
+        let docs: Vec<_> = sections
             .iter()
+            .flat_map(|s| &s.pages)
             .map(|p| {
                 p.editor
                     .as_ref()
@@ -2698,38 +2743,49 @@ impl App {
                 .notebook
                 .borrow()
                 .iter()
+                .flat_map(|s| &s.pages)
                 .any(|p| p.editor.as_ref().is_some_and(Editor::dirty))
     }
     fn set_clean(&self) {
         self.editor.borrow().set_dirty(false);
-        for p in self.notebook.borrow().iter() {
+        for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
             if let Some(e) = &p.editor {
                 e.set_dirty(false);
             }
         }
     }
 
-    // ----- OneNote pages ------------------------------------------------------
+    // ----- OneNote notebooks -------------------------------------------------
 
-    fn install_notebook(self: &Rc<Self>, path: PathBuf, pages: Vec<super::onenote::Page>) {
-        let mut list: Vec<NotePage> = pages
+    fn install_notebook(self: &Rc<Self>, path: PathBuf, sections: Vec<super::onenote::Section>) {
+        let mut list: Vec<NoteSection> = sections
             .into_iter()
-            .map(|p| NotePage {
-                title: p.title,
-                level: p.level,
-                blocks: p.blocks,
-                editor: None,
+            .map(|s| NoteSection {
+                name: s.name,
+                color: s.color,
+                current: 0,
+                pages: s
+                    .pages
+                    .into_iter()
+                    .map(|p| NotePage {
+                        title: p.title,
+                        level: p.level,
+                        blocks: p.blocks,
+                        editor: None,
+                    })
+                    .collect(),
             })
             .collect();
-        let Some(first) = list.first_mut() else { return };
+        let Some(first) = list.first_mut().and_then(|s| s.pages.first_mut()) else { return };
         let e = match Editor::new(Content::Document(first.blocks.clone())) {
             Ok(e) => e,
             Err(err) => return self.message(&err),
         };
         first.editor = Some(e.clone());
         self.leave_notebook();
+        let (sections, pages) = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
         self.notebook.replace(list);
-        self.page.set(0);
+        self.section.set(0);
         self.attach(e);
         self.find_bar.set_reveal_child(false);
         self.note.borrow_mut().clear();
@@ -2739,26 +2795,44 @@ impl App {
         self.reset_draft(Some(&path));
         self.path.replace(Some(path));
         self.build_tabs();
+        self.build_pages();
         self.show_bars();
-        let count = self.notebook.borrow().len();
-        if count > 1 {
-            self.flash(&format!("{count} OneNote pages. Choose a tab to switch pages."));
+        let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        if sections > 1 || pages > 1 {
+            self.flash(&format!(
+                "{}, {}. Choose a tab to switch.",
+                plural(sections, "section"),
+                plural(pages, "page")
+            ));
         }
         self.update();
     }
     fn leave_notebook(&self) {
         self.notebook.borrow_mut().clear();
-        self.page.set(0);
-        while let Some(c) = self.tab_row.first_child() {
-            self.tab_row.remove(&c);
+        self.section.set(0);
+        for list in [&self.tab_row, &self.page_list] {
+            while let Some(c) = list.first_child() {
+                list.remove(&c);
+            }
         }
         self.show_bars();
     }
-    /// Shows the ruler, or the page tabs while a OneNote section is open.
+    /// Shows the ruler, or the section tabs while a OneNote notebook is open,
+    /// with page tabs on the left when the section has more than one page.
     fn show_bars(&self) {
-        let notebook = !self.notebook.borrow().is_empty();
+        let (notebook, pages) = {
+            let sections = self.notebook.borrow();
+            let pages = sections.get(self.section.get()).map_or(0, |s| s.pages.len());
+            (!sections.is_empty(), pages)
+        };
+        let tabs = notebook && self.show_tabs.get();
         self.ruler.set_visible(!notebook && self.show_ruler.get());
-        self.tabs.set_visible(notebook && self.show_tabs.get());
+        self.tabs.set_visible(tabs);
+        let side = tabs && pages > 1;
+        if side != self.sidebar.is_visible() {
+            self.sidebar.set_visible(side);
+            self.fit_sidebar(side);
+        }
         for name in ["page-next", "page-previous"] {
             if let Some(a) = self
                 .window
@@ -2769,23 +2843,107 @@ impl App {
             }
         }
     }
+    /// Widens the window for the page tabs, so the page keeps its width, and
+    /// narrows it again when they go. A maximized window keeps its size.
+    fn fit_sidebar(&self, shown: bool) {
+        let w = &self.window;
+        if w.is_maximized() || w.is_fullscreen() {
+            if !shown {
+                self.widened.set(0);
+            }
+            return;
+        }
+        // The default size follows the window's size, borders included, so
+        // it can be set back without the window creeping.
+        let (mut width, mut height) = w.default_size();
+        if width <= 0 || height <= 0 {
+            (width, height) = (w.width(), w.height());
+        }
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if shown {
+            let screen = w
+                .surface()
+                .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s))
+                .map_or(i32::MAX, |m| m.geometry().width());
+            let extra = SIDEBAR.min(screen.saturating_sub(width)).max(0);
+            if extra > 0 {
+                self.widened.set(extra);
+                w.set_default_size(width + extra, height);
+            }
+        } else {
+            let extra = self.widened.replace(0);
+            if extra > 0 {
+                w.set_default_size((width - extra).max(400), height);
+            }
+        }
+    }
+    /// Section tabs along the top, each with its OneNote colour.
     fn build_tabs(self: &Rc<Self>) {
         while let Some(c) = self.tab_row.first_child() {
             self.tab_row.remove(&c);
         }
-        for (i, p) in self.notebook.borrow().iter().enumerate() {
-            let label = gtk::Label::new(Some(&p.title));
+        for (i, s) in self.notebook.borrow().iter().enumerate() {
+            let content = hbox(6);
+            if let Some(c) = s.color {
+                let swatch = gtk::DrawingArea::new();
+                swatch.set_content_width(10);
+                swatch.set_content_height(10);
+                swatch.set_valign(gtk::Align::Center);
+                swatch.set_draw_func(move |_, cr, w, h| {
+                    cr.set_source_rgb(
+                        (c >> 16 & 255) as f64 / 255.,
+                        (c >> 8 & 255) as f64 / 255.,
+                        (c & 255) as f64 / 255.,
+                    );
+                    cr.arc(w as f64 / 2., h as f64 / 2., 5., 0., std::f64::consts::TAU);
+                    let _ = cr.fill();
+                });
+                content.append(&swatch);
+            }
+            let label = gtk::Label::new(Some(&s.name));
             label.set_ellipsize(pango::EllipsizeMode::End);
             label.set_max_width_chars(28);
+            content.append(&label);
+            let b = gtk::Button::new();
+            b.set_child(Some(&content));
+            b.add_css_class("wordpad-tab");
+            b.set_focus_on_click(false);
+            b.set_tooltip_text(Some(&s.name));
+            if i == self.section.get() {
+                b.add_css_class("active");
+            }
+            let me = Rc::downgrade(self);
+            b.connect_clicked(move |_| {
+                if let Some(a) = me.upgrade() {
+                    a.show_section(i);
+                }
+            });
+            self.tab_row.append(&b);
+        }
+    }
+    /// Page tabs on the left, for the current section.
+    fn build_pages(self: &Rc<Self>) {
+        while let Some(c) = self.page_list.first_child() {
+            self.page_list.remove(&c);
+        }
+        let sections = self.notebook.borrow();
+        let Some(section) = sections.get(self.section.get()) else { return };
+        for (i, p) in section.pages.iter().enumerate() {
+            let label = gtk::Label::new(Some(&p.title));
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_xalign(0.);
             let b = gtk::Button::new();
             b.set_child(Some(&label));
-            b.add_css_class("wordpad-tab");
+            b.add_css_class("wordpad-page-tab");
             b.set_focus_on_click(false);
             b.set_tooltip_text(Some(&p.title));
             if p.level > 1 {
                 b.add_css_class("subpage");
+                label.set_margin_start(14 * (p.level - 1).min(2));
             }
-            if i == self.page.get() {
+            if i == section.current {
                 b.add_css_class("active");
             }
             let me = Rc::downgrade(self);
@@ -2794,36 +2952,14 @@ impl App {
                     a.show_page(i);
                 }
             });
-            self.tab_row.append(&b);
+            self.page_list.append(&b);
         }
     }
-    fn show_page(self: &Rc<Self>, i: usize) {
-        if i == self.page.get() {
-            return;
-        }
-        let e = {
-            let mut pages = self.notebook.borrow_mut();
-            let Some(p) = pages.get_mut(i) else { return };
-            match &p.editor {
-                Some(e) => e.clone(),
-                None => match Editor::new(Content::Document(p.blocks.clone())) {
-                    Ok(e) => {
-                        p.editor = Some(e.clone());
-                        e
-                    }
-                    Err(err) => {
-                        drop(pages);
-                        return self.message(&err);
-                    }
-                },
-            }
-        };
-        self.page.set(i);
-        self.attach(e);
+    fn mark_active(list: &gtk::Box, index: usize) {
+        let mut c = list.first_child();
         let mut n = 0;
-        let mut c = self.tab_row.first_child();
         while let Some(w) = c {
-            if n == i {
+            if n == index {
                 w.add_css_class("active");
             } else {
                 w.remove_css_class("active");
@@ -2831,12 +2967,64 @@ impl App {
             n += 1;
             c = w.next_sibling();
         }
+    }
+    /// The editor for a page, made the first time the page is shown.
+    fn page_editor(&self, section: usize, page: usize) -> Option<Editor> {
+        let made = {
+            let mut sections = self.notebook.borrow_mut();
+            let p = sections.get_mut(section)?.pages.get_mut(page)?;
+            if let Some(e) = &p.editor {
+                return Some(e.clone());
+            }
+            Editor::new(Content::Document(p.blocks.clone())).map(|e| {
+                p.editor = Some(e.clone());
+                e
+            })
+        };
+        match made {
+            Ok(e) => Some(e),
+            Err(err) => {
+                self.message(&err);
+                None
+            }
+        }
+    }
+    fn show_section(self: &Rc<Self>, i: usize) {
+        if i == self.section.get() {
+            return;
+        }
+        let Some(page) = self.notebook.borrow().get(i).map(|s| s.current) else { return };
+        let Some(e) = self.page_editor(i, page) else { return };
+        self.section.set(i);
+        self.attach(e);
+        Self::mark_active(&self.tab_row, i);
+        self.build_pages();
+        self.show_bars();
+        self.update();
+    }
+    fn show_page(self: &Rc<Self>, i: usize) {
+        let section = self.section.get();
+        if self.notebook.borrow().get(section).is_none_or(|s| s.current == i) {
+            return;
+        }
+        let Some(e) = self.page_editor(section, i) else { return };
+        if let Some(s) = self.notebook.borrow_mut().get_mut(section) {
+            s.current = i;
+        }
+        self.attach(e);
+        Self::mark_active(&self.page_list, i);
         self.update();
     }
     fn step_page(self: &Rc<Self>, forward: bool) {
-        let count = self.notebook.borrow().len();
+        let Some((count, i)) = self
+            .notebook
+            .borrow()
+            .get(self.section.get())
+            .map(|s| (s.pages.len(), s.current))
+        else {
+            return;
+        };
         if count > 1 {
-            let i = self.page.get();
             self.show_page(if forward { (i + 1) % count } else { (i + count - 1) % count });
         }
     }
@@ -3136,7 +3324,7 @@ impl App {
         // Wordpad++ cannot write OneNote files, so a draft of one is restored
         // as a new document.
         let path = if unchanged {
-            draft.original.clone().filter(|p| extension(p) != "one")
+            draft.original.clone().filter(|p| !super::open::is_onenote_path(p))
         } else {
             None
         };
