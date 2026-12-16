@@ -1,0 +1,263 @@
+//! The Wordpad++ look: a sapphire title bar, ribbon, menus, dialogs and
+//! status bar around a white page, or charcoal in dark mode. Colors follow
+//! the Windows version.
+use gtk::gdk;
+use std::cell::{Cell, RefCell};
+
+/// Chrome colors as 0xRRGGBB.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub panel: u32,
+    pub paper: u32,
+    pub ink: u32,
+    pub dim: u32,
+    pub line: u32,
+    pub accent: u32,
+    pub hover: u32,
+    pub active: u32,
+    pub field: u32,
+}
+pub const LIGHT: Palette = Palette {
+    panel: 0x101722,
+    paper: 0xffffff,
+    ink: 0xe9f0fc,
+    dim: 0x9aabc3,
+    line: 0x26334b,
+    accent: 0x71a7ff,
+    hover: 0x26334b,
+    active: 0x19345f,
+    field: 0x1a273a,
+};
+pub const DARK: Palette = Palette {
+    panel: 0x2c2c2c,
+    paper: 0x1f1f1f,
+    ink: 0xfafafa,
+    dim: 0xd9d9d9,
+    line: 0x414141,
+    accent: 0x76caff,
+    hover: 0x414141,
+    active: 0x394954,
+    field: 0x202020,
+};
+
+thread_local! {
+    static DARK_MODE: Cell<bool> = const { Cell::new(false) };
+    static FILLS: RefCell<(Option<gtk::CssProvider>, Vec<u32>)> = const { RefCell::new((None, Vec::new())) };
+}
+pub fn set_dark(on: bool) {
+    DARK_MODE.with(|d| d.set(on));
+}
+pub fn palette() -> Palette {
+    if DARK_MODE.with(|d| d.get()) {
+        DARK
+    } else {
+        LIGHT
+    }
+}
+pub fn rgb(c: u32) -> (f64, f64, f64) {
+    (
+        (c >> 16 & 255) as f64 / 255.,
+        (c >> 8 & 255) as f64 / 255.,
+        (c & 255) as f64 / 255.,
+    )
+}
+
+/// Rules shared by both palettes. `{p}` stands for the palette prefix.
+const SHARED: &str = r#"
+{p} { background-color: @panel; color: @ink; }
+{p} headerbar.wordpad-titlebar { background: @panel; color: @ink; min-height: 42px; padding: 0 0 0 4px; border: none; box-shadow: inset 0 -1px @line; }
+{p} headerbar.wordpad-titlebar .title { font-size: 13px; font-weight: normal; color: @ink; }
+{p} headerbar.wordpad-titlebar button { color: @ink; background: none; border: none; box-shadow: none; border-radius: 5px; min-height: 32px; padding: 0 9px; margin: 0 1px; }
+{p} headerbar.wordpad-titlebar button.wordpad-menu-title { font-size: 14px; }
+{p} headerbar.wordpad-titlebar button:hover, {p} headerbar.wordpad-titlebar button:checked { background: @hover; }
+{p} headerbar.wordpad-titlebar windowcontrols button { border-radius: 0; min-width: 46px; min-height: 42px; margin: 0; padding: 0; }
+{p} headerbar.wordpad-titlebar windowcontrols button image, {p} headerbar.wordpad-titlebar windowcontrols button .wp-icon { background: none; color: @ink; }
+{p} headerbar.wordpad-titlebar windowcontrols button.close:hover { background: #c42b1c; }
+{p} headerbar.wordpad-titlebar windowcontrols button.close:hover image, {p} headerbar.wordpad-titlebar windowcontrols button.close:hover .wp-icon { color: white; }
+
+{p} .wordpad-ribbon { background: @panel; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-ribbon button { color: @ink; background: none; border: none; box-shadow: none; border-radius: 5px; padding: 0; margin: 0; min-width: 0; min-height: 0; outline-color: @accent; }
+{p} .wordpad-ribbon button:hover { background: @hover; }
+{p} .wordpad-ribbon button.active { background: @active; color: @accent; }
+{p} .wordpad-ribbon button image, {p} .wordpad-ribbon .accent, {p} .wordpad-ribbon button .wp-icon { color: @accent; }
+{p} .wordpad-ribbon button.field { background: @field; border-radius: 4px; }
+{p} .wordpad-ribbon button.field:hover { background: @hover; }
+{p} .wordpad-ribbon .field-chevron { color: @dim; }
+{p} .wordpad-ribbon .big-label { font-size: 12px; }
+{p} .wordpad-ribbon .small-label { font-size: 13px; }
+{p} .wordpad-ribbon .tiny-label { font-size: 11px; }
+{p} .wordpad-ribbon .tool-text { font-size: 16px; }
+{p} .wordpad-ribbon .separator { background: @line; min-width: 1px; }
+
+{p} popover.wordpad-menu > contents { background: @menu-panel; color: @menu-ink; border: 1px solid @menu-line; border-radius: 6px; padding: 3px; box-shadow: 0 4px 14px rgba(0,0,0,0.35); }
+{p} popover.wordpad-menu button { background: none; border: none; box-shadow: none; color: @menu-ink; border-radius: 5px; padding: 0 8px 0 4px; min-height: 31px; outline-color: @menu-accent; }
+{p} popover.wordpad-menu button:hover, {p} popover.wordpad-menu button:focus { background: @menu-hover; }
+{p} popover.wordpad-menu button:disabled { color: @menu-dim; }
+{p} popover.wordpad-menu .icon, {p} popover.wordpad-menu image, {p} popover.wordpad-menu .wp-icon { color: @menu-accent; }
+{p} popover.wordpad-menu .detail { color: @menu-dim; font-size: 12px; }
+{p} popover.wordpad-menu .heading { color: @menu-accent; font-weight: 600; font-size: 14px; padding: 6px 10px; }
+{p} popover.wordpad-menu .menu-line { background: @menu-line; min-height: 1px; margin: 4px 9px; }
+{p} popover.wordpad-menu .side { background: @menu-side; border-left: 1px solid @menu-line; border-radius: 0 5px 5px 0; }
+{p} popover.wordpad-menu .menu-row { font-size: 14px; }
+{p} popover.wordpad-menu .recent-title { font-size: 14px; font-weight: 500; }
+{p} popover.wordpad-menu .split { border-left: 1px solid @menu-line; border-radius: 0 5px 5px 0; }
+{p} popover.wordpad-menu .swatch { padding: 0; min-width: 0; min-height: 0; border-radius: 0; border: 2px solid transparent; }
+{p} popover.wordpad-menu .swatch:hover { border-color: #ffc153; background: none; }
+{p} popover.wordpad-menu .swatch.chosen { border-color: @menu-accent; }
+{p} popover.wordpad-menu .swatch > box { border: 1px solid @menu-line; }
+{p} popover.wordpad-menu .picker-cell { min-width: 15px; min-height: 15px; padding: 0; margin: 1px; border-radius: 1px; border: 1px solid @menu-line; background: @menu-panel; }
+{p} popover.wordpad-menu .picker-cell.chosen { background: @menu-hover; border-color: @menu-accent; }
+{p} popover.wordpad-menu entry, {p} popover.wordpad-menu spinbutton { background: @field; color: @menu-ink; border: 1px solid @menu-line; }
+{p} popover.wordpad-menu button.wordpad-primary { background: #1254b8; color: white; padding: 0 14px; }
+
+{p} .wordpad-findbar { background: @panel; padding: 7px 18px; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-findbar entry { background: @find-field; color: @find-ink; border: none; border-radius: 5px; border-bottom: 2px solid @line; min-height: 30px; box-shadow: none; }
+{p} .wordpad-findbar entry:focus-within { border-bottom-color: @accent; outline: none; }
+{p} .wordpad-findbar button { background: none; border: none; box-shadow: none; color: @accent; font-size: 14px; border-radius: 5px; padding: 0 6px; min-height: 32px; }
+{p} .wordpad-findbar button:hover { background: @hover; }
+{p} .wordpad-findbar button.close { color: @ink; }
+
+{p} .wordpad-status { background: @panel; color: @dim; font-size: 12px; min-height: 30px; box-shadow: inset 0 1px @line; padding: 0 0 0 18px; }
+{p} .wordpad-status .divider { background: @line; min-width: 1px; margin: 7px 0; }
+{p} .wordpad-status button { background: none; border: none; box-shadow: none; color: @ink; font-size: 12px; border-radius: 5px; padding: 0 6px; min-height: 26px; min-width: 0; }
+{p} .wordpad-status button:hover { background: @hover; }
+{p} .wordpad-status button image, {p} .wordpad-status button .wp-icon { color: @accent; }
+{p} .wordpad-status .zoom { color: @dim; }
+
+{p} .wordpad-page-area { background: @paper; box-shadow: inset 0 1px @page-edge; }
+{p} textview.wordpad-page, {p} textview.wordpad-page text { background-color: @paper; color: @text; }
+{p} textview.wordpad-cell, {p} textview.wordpad-cell text { background-color: transparent; color: @text; }
+{p} .wordpad-header-summary { background: @paper; color: @header-ink; font-size: 13px; padding: 0 18px; min-height: 31px; box-shadow: inset 0 -1px @header-line; }
+{p} .wordpad-table-cell { border: 1px solid @cell-border; margin-right: -1px; margin-bottom: -1px; }
+{p} .wordpad-ruler { background: @panel; }
+{p} .wordpad-tab-strip { background: @panel; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-tabs { padding: 5px 14px 0 14px; }
+{p} .wordpad-tabs button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; }
+{p} .wordpad-tabs button.wordpad-tab:hover { background: @hover; }
+{p} .wordpad-tabs button.wordpad-tab.active { background: @paper; color: @text; border-color: @accent; }
+{p} .wordpad-tabs button.wordpad-tab.subpage { font-style: italic; padding-left: 10px; }
+
+{p} scrolledwindow.wordpad-scroll > scrollbar.vertical { background: @scroll-strip; border: none; min-width: 18px; }
+{p} scrolledwindow.wordpad-scroll > scrollbar.vertical slider { background: @scroll-thumb; min-width: 6px; border-radius: 6px; border: none; margin: 0 6px; }
+{p} scrolledwindow.wordpad-scroll > scrollbar.vertical button { color: @scroll-thumb; min-height: 16px; min-width: 18px; padding: 0; }
+
+{p} window.wordpad-dialog, {p}.wordpad-dialog { background: @panel; color: @ink; }
+{p} .wordpad-dialog entry, {p} .wordpad-dialog spinbutton, {p}.wordpad-dialog entry, {p}.wordpad-dialog spinbutton { background: @field; color: @ink; border: 1px solid @line; }
+{p} .wordpad-dialog button, {p}.wordpad-dialog button { background: @hover; color: @ink; border: none; box-shadow: none; }
+{p} .wordpad-dialog button:hover, {p}.wordpad-dialog button:hover { background: @active; }
+{p} .wordpad-dialog button.suggested-action, {p}.wordpad-dialog button.suggested-action { background: #1254b8; color: white; }
+{p} .wordpad-dialog headerbar, {p}.wordpad-dialog headerbar { background: @panel; color: @ink; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-dialog .dim-label, {p}.wordpad-dialog .dim-label { color: @dim; }
+
+.wordpad-toast { background: rgba(23,35,53,0.92); color: white; padding: 6px 14px; border-radius: 14px; }
+.wordpad-preview { background: #5d6b80; }
+.wordpad-color-bar { min-height: 3px; min-width: 16px; border: 1px solid alpha(currentColor, 0.5); }
+"#;
+
+fn hex(c: u32) -> String {
+    format!("#{c:06x}")
+}
+fn css() -> String {
+    let mut out = String::new();
+    for (prefix, p, menu, extra) in [
+        (
+            ".wordpad",
+            LIGHT,
+            [
+                0x101722, 0x152136, 0xf0f5ff, 0xaebed7, 0x334765, 0x88b8ff, 0x234577,
+            ],
+            [
+                0xffffff, 0x101722, 0xdddddd, 0x172335, 0x425775, 0xd8e0ec, 0x849abd, 0xf5f7fa,
+                0x8194ad,
+            ],
+        ),
+        (
+            ".wordpad.wordpad-dark",
+            DARK,
+            [
+                0x2c2c2c, 0x232323, 0xf5f5f5, 0xc5c5c5, 0x505050, 0x76caff, 0x394954,
+            ],
+            [
+                0x202020, 0xf5f5f5, 0x151515, 0xe8e8e8, 0xc2ccdc, 0x394351, 0x6d7a8d, 0x262626,
+                0x999999,
+            ],
+        ),
+    ] {
+        let mut block = SHARED.replace("{p}", prefix);
+        let names = [
+            ("@menu-panel", menu[0]),
+            ("@menu-side", menu[1]),
+            ("@menu-ink", menu[2]),
+            ("@menu-dim", menu[3]),
+            ("@menu-line", menu[4]),
+            ("@menu-accent", menu[5]),
+            ("@menu-hover", menu[6]),
+            ("@find-field", extra[0]),
+            ("@find-ink", extra[1]),
+            ("@page-edge", extra[2]),
+            ("@text", extra[3]),
+            ("@header-ink", extra[4]),
+            ("@header-line", extra[5]),
+            ("@cell-border", extra[6]),
+            ("@scroll-strip", extra[7]),
+            ("@scroll-thumb", extra[8]),
+            ("@panel", p.panel),
+            ("@paper", p.paper),
+            ("@ink", p.ink),
+            ("@dim", p.dim),
+            ("@line", p.line),
+            ("@accent", p.accent),
+            ("@hover", p.hover),
+            ("@active", p.active),
+            ("@field", p.field),
+        ];
+        for (name, value) in names {
+            block = block.replace(name, &hex(value));
+        }
+        out.push_str(&block);
+    }
+    out
+}
+
+pub fn install() {
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(&css());
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+/// A CSS class that paints a background color, for table cells and swatches.
+pub fn fill_class(rgb: u32) -> String {
+    let name = format!("wordpad-fill-{rgb:06x}");
+    FILLS.with(|f| {
+        let mut f = f.borrow_mut();
+        if !f.1.contains(&rgb) {
+            f.1.push(rgb);
+            let css: String =
+                f.1.iter()
+                    .map(|c| format!(".wordpad-fill-{c:06x} {{ background-color: #{c:06x}; }}\n"))
+                    .collect();
+            if f.0.is_none() {
+                if let Some(display) = gdk::Display::default() {
+                    let p = gtk::CssProvider::new();
+                    gtk::style_context_add_provider_for_display(
+                        &display,
+                        &p,
+                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                    );
+                    f.0 = Some(p);
+                }
+            }
+            if let Some(p) = &f.0 {
+                p.load_from_data(&css);
+            }
+        }
+    });
+    name
+}

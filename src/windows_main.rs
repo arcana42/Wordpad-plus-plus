@@ -1,0 +1,1615 @@
+// Windows crate root, included from main.rs. Uses Rich Edit, GDI and GDI+.
+mod autosave;
+mod charts;
+mod docx;
+mod edit;
+mod files;
+mod frame;
+mod layout;
+#[cfg(test)]
+mod layout_tests;
+mod links;
+mod margins;
+mod odt;
+mod pages;
+mod pdf;
+mod preserve;
+mod print;
+mod raster;
+mod recent;
+mod scroll;
+mod shapes;
+mod structure;
+mod theme;
+mod tools;
+mod ui;
+use frame::*;
+
+use edit::Editor;
+use files::{extension, Content};
+use std::{
+    cell::{Cell, RefCell},
+    mem::{size_of, zeroed},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::Arc,
+    thread::JoinHandle,
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::*, Ole::*},
+        UI::{
+            Controls::{Dialogs::*, *},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn unwide(s: &[u16]) -> String {
+    String::from_utf16_lossy(&s[..s.iter().position(|&v| v == 0).unwrap_or(s.len())])
+}
+fn ptr<T>(v: &T) -> isize {
+    v as *const T as _
+}
+fn mut_ptr<T>(v: &mut T) -> isize {
+    v as *mut T as _
+}
+fn rgb(hex: u32) -> u32 {
+    hex.swap_bytes() >> 8
+}
+unsafe fn window_text(h: HWND) -> String {
+    let mut buf = vec![0; GetWindowTextLengthW(h) as usize + 1];
+    let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as _);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+const FILE: u16 = 1;
+const TEXT_CONTEXT: u16 = 2;
+const VIEW: u16 = 3;
+const NEW: u16 = 4;
+const OPEN: u16 = 5;
+const SAVE: u16 = 6;
+const AS: u16 = 7;
+const PDF: u16 = 8;
+const PRINT: u16 = 9;
+const EXIT: u16 = 10;
+const UNDO: u16 = 11;
+const REDO: u16 = 12;
+const CUT: u16 = 13;
+const COPY: u16 = 14;
+const PASTE: u16 = 15;
+const ALL: u16 = 16;
+const FIND: u16 = 17;
+const NEXT: u16 = 18;
+const REPLACE: u16 = 19;
+const HIDE: u16 = 20;
+const FONT: u16 = 21;
+const SIZE: u16 = 22;
+const BOLD: u16 = 23;
+const ITALIC: u16 = 24;
+const UNDER: u16 = 25;
+const STRIKE: u16 = 26;
+const COLOR: u16 = 27;
+const MARK: u16 = 28;
+const LEFT: u16 = 29;
+const CENTER: u16 = 30;
+const RIGHT: u16 = 31;
+const JUSTIFY: u16 = 32;
+const BULLET: u16 = 33;
+const INDENT: u16 = 34;
+const OUTDENT: u16 = 35;
+const MINUS: u16 = 36;
+const PLUS: u16 = 37;
+const RESET: u16 = 38;
+const RULER: u16 = 39;
+const OBJECTS: u16 = 40;
+const DIALOG: u16 = 41;
+const ABOUT: u16 = 42;
+const FONTS: [&str; 14] = [
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Cascadia Mono",
+    "Comic Sans MS",
+    "Consolas",
+    "Courier New",
+    "Georgia",
+    "Palatino Linotype",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+];
+const SIZES: [i32; 17] = [
+    8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
+];
+
+enum Action {
+    New,
+    Open(PathBuf),
+    Close,
+}
+enum Task {
+    Read,
+    Write(Option<Action>),
+    Pdf,
+}
+enum Outcome {
+    Open(Content, Option<Vec<u8>>),
+    Saved { preserved: bool },
+    ConfirmRebuild(Content),
+}
+struct Job {
+    path: PathBuf,
+    task: Task,
+    worker: JoinHandle<files::Result<Outcome>>,
+}
+struct App {
+    hwnd: HWND,
+    edit: Cell<Editor>,
+    caption: Cell<Caption>,
+    rules: RefCell<Vec<(usize, usize, u8)>>,
+    pictures: RefCell<Vec<(usize, i32, i32)>>,
+    popup: RefCell<Vec<(String, bool)>>,
+
+    dark: Cell<bool>,
+    search: HWND,
+    replace: HWND,
+    small_font: HFONT,
+    path: RefCell<Option<PathBuf>>,
+    objects: RefCell<layout::Objects>,
+    source: RefCell<Option<Arc<preserve::Source>>>,
+    job: RefCell<Option<Job>>,
+    hover: Cell<u16>,
+    ribbon_snapshot: Cell<Option<(edit::Format, edit::Para)>>,
+    zoom: Cell<i32>,
+    resizing: Cell<bool>,
+    printer: print::Preferences,
+    drag: Cell<Option<scroll::Drag>>,
+    ink: Cell<Option<u32>>,
+    marker: Cell<Option<u32>>,
+    autosave: autosave::AutoSave,
+    recent: RefCell<recent::Recent>,
+    folded: Cell<bool>,
+    status: Cell<bool>,
+    scrollbar: Cell<bool>,
+    wrap: Cell<u16>,
+    units: Cell<u16>,
+    wheel_delta: Cell<i32>,
+    ruler: Cell<bool>,
+    finding: Cell<bool>,
+    stats: RefCell<String>,
+    note: RefCell<String>,
+    dpi: i32,
+}
+
+impl App {
+    unsafe fn create(hwnd: HWND) -> files::Result<Box<Self>> {
+        let editor = Editor::create(hwnd, Content::Plain(String::new()))?;
+        let dpi = GetDpiForWindow(hwnd) as i32;
+        let small_font = ui::font(14 * dpi / 96, 400, "Segoe UI");
+        let field = |hint: &str| {
+            let h = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                null(),
+                WS_CHILD | WS_CLIPSIBLINGS | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                100,
+                22,
+                hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            SendMessageW(h, WM_SETFONT, small_font as _, 0);
+            SendMessageW(h, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as _);
+            h
+        };
+        Ok(Box::new(Self {
+            hwnd,
+            edit: Cell::new(editor),
+            popup: RefCell::default(),
+            caption: Cell::new(Caption::system()),
+            rules: RefCell::default(),
+            pictures: RefCell::default(),
+
+            dark: Cell::new(false),
+            search: field("Find text"),
+            replace: field("Replace with"),
+            small_font,
+            path: RefCell::default(),
+            objects: RefCell::default(),
+            source: RefCell::default(),
+            job: RefCell::default(),
+            hover: Cell::default(),
+            ribbon_snapshot: Cell::new(None),
+            zoom: Cell::new(100),
+            resizing: Cell::new(false),
+            printer: Default::default(),
+            drag: Cell::new(None),
+            ink: Cell::new(Some(0)),
+            marker: Cell::new(Some(0)),
+            autosave: autosave::AutoSave::new(),
+            recent: RefCell::new(recent::Recent::load()),
+            folded: Cell::new(false),
+            status: Cell::new(false),
+            scrollbar: Cell::new(false),
+            wrap: Cell::new(WINDOW_WRAP),
+            units: Cell::new(INCHES),
+            wheel_delta: Cell::new(0),
+            ruler: Cell::new(false),
+            finding: Cell::default(),
+            stats: RefCell::default(),
+            note: RefCell::default(),
+            dpi,
+        }))
+    }
+    fn px(&self, v: i32) -> i32 {
+        (v * self.dpi + 48) / 96
+    }
+    unsafe fn redraw(&self) {
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+    unsafe fn message(&self, msg: &str, flags: u32) -> i32 {
+        MessageBoxW(self.hwnd, wide(msg).as_ptr(), w!("Wordpad++"), flags)
+    }
+    fn name(&self) -> String {
+        if let Some(p) = self.autosave.recovered.borrow().as_ref() {
+            return format!(
+                "Recovered copy of {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        self.path
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+    unsafe fn title(&self) -> String {
+        format!(
+            "{}{}{}  —  Wordpad++",
+            if self.edit.get().dirty() { "*" } else { "" },
+            self.name(),
+            if self.autosave.failed.get() {
+                "  ·  Auto save failed"
+            } else {
+                ""
+            }
+        )
+    }
+    unsafe fn update(&self) {
+        self.refresh_rules();
+        let text = self
+            .edit
+            .get()
+            .visible_text()
+            .unwrap_or_else(|_| window_text(self.edit.get().0));
+        let words = text.split_whitespace().count();
+        let chars = text.chars().filter(|c| *c != '\r').count();
+        *self.stats.borrow_mut() = format!(
+            "{} word{}      ·      {} character{}",
+            words,
+            if words == 1 { "" } else { "s" },
+            chars,
+            if chars == 1 { "" } else { "s" }
+        );
+        let title = self.title();
+        SetWindowTextW(self.hwnd, wide(&title).as_ptr());
+        self.redraw();
+    }
+
+    unsafe fn dialog(&self, save: bool, pdf: bool, format: Option<u32>) -> Option<PathBuf> {
+        let mut buf = [0u16; 32768];
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as _;
+        ofn.hwndOwner = self.hwnd;
+        let filters="Word document (*.docx)\0*.docx\0OpenDocument Text (*.odt)\0*.odt\0Rich text (*.rtf)\0*.rtf\0Plain text (*.txt)\0*.txt\0";
+        let filter = wide(&if pdf {
+            "PDF document (*.pdf)\0*.pdf\0".to_string()
+        } else if save {
+            filters.to_string()
+        } else {
+            format!("Documents\0*.docx;*.odt;*.rtf;*.txt\0{filters}")
+        });
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = if save && !pdf { 2 } else { 1 };
+        if save {
+            if let Some(p) = self.path.borrow().as_ref() {
+                if !pdf {
+                    ofn.nFilterIndex = match extension(p).as_str() {
+                        "odt" => 2,
+                        "rtf" => 3,
+                        "txt" => 4,
+                        _ => 1,
+                    };
+                }
+                for (c, v) in buf.iter_mut().take(32767).zip(p.file_stem()?.encode_wide()) {
+                    *c = v;
+                }
+            }
+        }
+        if let Some(index) = format {
+            ofn.nFilterIndex = index;
+        }
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as _;
+        ofn.lpstrDefExt = if pdf {
+            w!("pdf")
+        } else {
+            match ofn.nFilterIndex {
+                2 => w!("odt"),
+                3 => w!("rtf"),
+                4 => w!("txt"),
+                _ => w!("docx"),
+            }
+        };
+        ofn.Flags = OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            };
+        let ok = if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let n = buf.iter().position(|v| *v == 0)?;
+        let mut path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+        if save && path.extension().is_none() {
+            path.set_extension(if pdf {
+                "pdf"
+            } else {
+                ["docx", "odt", "rtf", "txt"][ofn.nFilterIndex as usize - 1]
+            });
+            if path.exists()
+                && self.message("Replace the existing file?", MB_YESNO | MB_DEFBUTTON2) != IDYES
+            {
+                return None;
+            }
+        }
+        if save && (pdf != (extension(&path) == "pdf")) {
+            self.message("Choose a matching file extension.", MB_ICONWARNING);
+            return None;
+        }
+        Some(path)
+    }
+    unsafe fn start(&self, path: PathBuf, task: Task, data: Option<Content>) {
+        let source = self.source.borrow().clone();
+        self.launch(path, task, data, source);
+    }
+    unsafe fn launch(
+        &self,
+        path: PathBuf,
+        task: Task,
+        data: Option<Content>,
+        source: Option<Arc<preserve::Source>>,
+    ) {
+        let target = path.clone();
+
+        let worker = std::thread::spawn(move || match data {
+            None => files::open(&target).map(|(c, b)| Outcome::Open(c, b)),
+            Some(content) => {
+                if let (Some(source), Content::Document(doc)) = (source, &content) {
+                    if source.ext == extension(&target) {
+                        let Some(bytes) = source.save(doc) else {
+                            return Ok(Outcome::ConfirmRebuild(content));
+                        };
+                        files::write_package(&target, &bytes)?;
+                        return Ok(Outcome::Saved { preserved: true });
+                    }
+                }
+                files::save(&target, content)?;
+                Ok(Outcome::Saved { preserved: false })
+            }
+        });
+        self.job.replace(Some(Job { task, path, worker }));
+        EnableWindow(self.edit.get().0, 0);
+        SetTimer(self.hwnd, 1, 80, None);
+        self.redraw();
+    }
+    unsafe fn finish(&self) {
+        if !self
+            .job
+            .borrow()
+            .as_ref()
+            .is_some_and(|j| j.worker.is_finished())
+        {
+            return;
+        }
+        KillTimer(self.hwnd, 1);
+        let Job { task, path, worker } = self.job.take().unwrap();
+        EnableWindow(self.edit.get().0, 1);
+        let mut then = None;
+        match worker
+            .join()
+            .unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()))
+        {
+            Err(err) => {
+                self.message(&err, MB_ICONERROR);
+            }
+            Ok(Outcome::Open(content,bytes))=>self.install(Some(path),content,bytes),
+            Ok(Outcome::ConfirmRebuild(content))=>{
+                if self.message("Save a simplified document?\n\nThese changes require rebuilding the document. Advanced layout, images, embedded objects, comments, and other unsupported content may be lost. Choose No to cancel and use Save As to keep the original.",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES{
+                    self.launch(path,task,Some(content),None);
+                    return;
+                }
+            }
+            Ok(Outcome::Saved{preserved}) => match task {
+                Task::Write(action) => {
+                    self.recent.borrow_mut().remember(&path);
+                    self.reset_draft(Some(&path));
+                    self.path.replace(Some(path));
+                    if preserved{
+                        self.note.replace("Saved with original layout".into());
+                        SetTimer(self.hwnd,3,3000,None);
+                    }else{self.source.take();}
+                    self.edit.get().msg(EM_SETMODIFY, 0, 0);
+                    then = action;
+                }
+                Task::Pdf => {
+                    self.note.replace("PDF exported".into());
+                    SetTimer(self.hwnd, 3, 3000, None);
+                }
+                _ => {}
+            },
+        }
+        SetFocus(self.edit.get().0);
+        self.update();
+        if let Some(action) = then {
+            self.perform(action);
+        }
+    }
+    unsafe fn install(&self, path: Option<PathBuf>, data: Content, bytes: Option<Vec<u8>>) {
+        self.ribbon_snapshot.set(None);
+        let mut data = data;
+        let mut objects = layout::Objects::default();
+        if let Content::Document(doc) = &mut data {
+            if let Err(err) = objects.project(doc) {
+                self.message(&err, MB_ICONERROR);
+                return;
+            }
+        }
+        match Editor::create(self.hwnd, data) {
+            Err(err) => {
+                self.message(&err, MB_ICONERROR);
+            }
+            Ok(e) => {
+                DestroyWindow(self.edit.replace(e).0);
+                self.objects.replace(objects);
+                self.wheel_delta.set(0);
+                self.finding.set(false);
+                self.note.take();
+                if self.objects.borrow().margins.is_some()
+                    || !self.objects.borrow().entries.is_empty()
+                {
+                    self.preview_hint();
+                }
+                self.source.replace(bytes.map(|bytes| {
+                    let ext = extension(path.as_ref().unwrap());
+                    // Rich Edit can normalize font names or add a final empty line.
+                    let baseline = match self.capture(&ext) {
+                        Ok(Content::Document(doc)) => Some(doc),
+                        _ => None,
+                    };
+                    if self
+                        .objects
+                        .borrow()
+                        .header
+                        .iter()
+                        .any(|v| v.0.contains(margins::TOTAL))
+                    {
+                        if let Some(n) = baseline.as_ref().and_then(|doc| {
+                            pages::Canvas::new()
+                                .and_then(|mut c| pages::paginate(&mut c, doc))
+                                .ok()
+                                .map(|list| list.len())
+                        }) {
+                            self.objects.borrow_mut().page_count = Some(n);
+                        }
+                    }
+                    Arc::new(preserve::Source {
+                        ext,
+                        bytes,
+                        baseline,
+                    })
+                }));
+                if let Some(p) = &path {
+                    self.recent.borrow_mut().remember(p);
+                }
+                self.reset_draft(path.as_deref());
+                self.path.replace(path);
+                self.layout();
+                SetFocus(e.0);
+                self.update();
+            }
+        }
+    }
+    unsafe fn capture(&self, ext: &str) -> files::Result<Content> {
+        let mut content = self.edit.get().export_for(ext)?;
+        if let Content::Document(doc) = &mut content {
+            tools::capture_objects(self.edit.get(), doc)?;
+            self.objects.borrow().restore(doc)?;
+        }
+        Ok(content)
+    }
+    unsafe fn save(&self, as_new: bool, pdf: bool, after: Option<Action>) {
+        self.save_as(as_new, pdf, after, None)
+    }
+    unsafe fn save_as(&self, as_new: bool, pdf: bool, after: Option<Action>, format: Option<u32>) {
+        let current = self.path.borrow().clone();
+        let Some(path) = (if as_new || pdf || current.is_none() {
+            self.dialog(true, pdf, format)
+        } else {
+            current.clone()
+        }) else {
+            return;
+        };
+        if extension(&path)=="rtf" && (self.objects.borrow().margins.is_some()||!self.objects.borrow().entries.is_empty())
+            && self.message("RTF saves the continuous editing view. Headers, columns and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+        let txt = extension(&path) == "txt";
+        if txt
+            && self.message(
+                "Plain text discards formatting and embedded objects. Save text only?",
+                MB_YESNO | MB_ICONWARNING,
+            ) != IDYES
+        {
+            return;
+        }
+        match self.capture(&extension(&path)) {
+            Ok(data) => self.start(
+                path,
+                if pdf { Task::Pdf } else { Task::Write(after) },
+                Some(data),
+            ),
+            Err(e) => {
+                self.message(&e, MB_ICONERROR);
+            }
+        }
+    }
+    unsafe fn request(&self, action: Action) {
+        if self.job.borrow().is_some() {
+            return;
+        }
+        if matches!(action, Action::Close) && self.edit.get().dirty() && self.keep_on_close() {
+            self.perform(action);
+            return;
+        }
+        if self.edit.get().dirty() {
+            match self.message(
+                &format!("Save changes to {}?", self.name()),
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            ) {
+                IDYES => {
+                    self.save(false, false, Some(action));
+                    return;
+                }
+                IDNO => {
+                    if matches!(action, Action::Close) {
+                        self.reset_draft(None);
+                    }
+                }
+                _ => return,
+            }
+        }
+        self.perform(action);
+    }
+    unsafe fn perform(&self, action: Action) {
+        match action {
+            Action::New => self.install(None, Content::Plain(String::new()), None),
+            Action::Open(path) => {
+                if !self.resume_draft(Some(&path)) {
+                    self.start(path, Task::Read, None);
+                }
+            }
+            Action::Close => {
+                if !self.edit.get().dirty() {
+                    self.reset_draft(None);
+                }
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+    unsafe fn command(&self, id: u16) {
+        self.ribbon_snapshot.set(None);
+        if id == MINIMIZE || id == MAXIMIZE {
+            ShowWindow(
+                self.hwnd,
+                if id == MINIMIZE {
+                    SW_MINIMIZE
+                } else if IsZoomed(self.hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                },
+            );
+            return;
+        }
+        if self.job.borrow().is_some() {
+            return;
+        }
+        let e = self.edit.get();
+        match id {
+            FOLD => {
+                self.folded.set(!self.folded.get());
+                self.layout();
+            }
+            FILE | VIEW | COLOR | MARK => {
+                self.flyout(id);
+                return;
+            }
+            ALIGN_MENU | FONT | SIZE | HEADING | OBJECTS | TABLE | SPACING | LIST | PASTE_MENU
+            | DATE => {
+                self.menu(id);
+                return;
+            }
+            PREVIEW..=GROW_PIC => {
+                if let Err(msg) = self.layout_command(id) {
+                    self.message(&msg, MB_ICONWARNING);
+                }
+                self.update();
+            }
+            ROW_ABOVE..=FIT_TABLE => {
+                if let Err(err) = e.table_action(id) {
+                    self.message(&err, MB_ICONINFORMATION);
+                }
+                self.update();
+            }
+            RULE => {
+                if e.insert_rule() {
+                    self.refresh_rules();
+                } else {
+                    self.message(
+                        "Place the cursor outside an existing table to insert a new block.",
+                        MB_ICONINFORMATION,
+                    );
+                }
+            }
+            DARK => {
+                self.dark.set(!self.dark.get());
+                ui::dialogs::set_mode(self.dark.get());
+                self.layout();
+            }
+            NEW => self.request(Action::New),
+            OPEN => {
+                if let Some(path) = self.dialog(false, false, None) {
+                    self.request(Action::Open(path));
+                }
+            }
+            SAVE | AS | PDF => self.save(id == AS, id == PDF, None),
+            PAGE_SETUP => self.printer.setup(self),
+            PRINT => {
+                if let Err(err) = print::print(self, e, &self.name()) {
+                    self.message(&err, MB_ICONERROR);
+                }
+            }
+            EXIT => {
+                self.request(Action::Close);
+                return;
+            }
+            UNDO | REDO | CUT | COPY | PASTE => {
+                e.msg(
+                    match id {
+                        UNDO => WM_UNDO,
+                        REDO => edit::REDO,
+                        CUT => WM_CUT,
+                        COPY => WM_COPY,
+                        _ => WM_PASTE,
+                    },
+                    0,
+                    0,
+                );
+            }
+            ALL => {
+                e.msg(EM_SETSEL, 0, -1);
+            }
+            FIND | REPLACE_OPEN => {
+                self.finding.set(true);
+                self.layout();
+                let target = if id == REPLACE_OPEN && !window_text(self.search).is_empty() {
+                    self.replace
+                } else {
+                    self.search
+                };
+                SetFocus(target);
+                SendMessageW(target, EM_SETSEL, 0, -1);
+                return;
+            }
+            HIDE => {
+                self.finding.set(false);
+                self.layout();
+            }
+            NEXT | REPLACE => {
+                let needle = window_text(self.search);
+                let replacement = window_text(self.replace);
+                if !e.find(&needle, (id == REPLACE).then_some(replacement.as_str())) {
+                    self.note.replace("No match".into());
+                    SetTimer(self.hwnd, 3, 2000, None);
+                } else {
+                    self.note.take();
+                }
+                self.redraw();
+                return;
+            }
+            GROW | SHRINK | SUB | SUPER | PASTE_TEXT | SINGLE..=AFTER | LIST_NONE..=LIST_LAST => {
+                e.format_command(id)
+            }
+            AUTO_COLOR | CLEAR_MARK => self.set_color(id == CLEAR_MARK, None),
+            AUTO_SAVE => self.toggle_autosave(),
+            SHOW_SCROLL => self.scrollbar.set(!self.scrollbar.get()),
+            HEADING_FIRST..=HEADING_LAST => e.heading((id - HEADING_FIRST) as usize),
+            CLEAR_FORMAT => e.clear_format(),
+            BROWSE_OBJECT => {
+                if let Err(msg) = tools::browse_object(self) {
+                    self.message(&msg, MB_ICONWARNING);
+                }
+            }
+            STATUS => {
+                self.status.set(!self.status.get());
+                self.layout();
+            }
+            NOWRAP..=PAGE_WRAP => {
+                self.wrap.set(id);
+                self.layout();
+            }
+            INCHES..=PICAS => {
+                self.units.set(id);
+                self.ruler.set(true);
+                self.layout();
+            }
+            DATE_FIRST..=DATE_LAST => {
+                let value = tools::dates()[(id - DATE_FIRST) as usize].clone();
+                e.msg(EM_REPLACESEL, 1, wide(&value).as_ptr() as _);
+            }
+            DRAW | LINK | PARAGRAPH => {
+                if let Err(msg) = tools::open(self, id) {
+                    self.message(&msg, MB_ICONWARNING);
+                }
+                self.update();
+            }
+            REPLACE_ALL => {
+                let n = e.replace_all(&window_text(self.search), &window_text(self.replace));
+                self.note.replace(format!("{n} replaced"));
+                SetTimer(self.hwnd, 3, 2500, None);
+                self.update();
+            }
+            DIALOG => e.font_dialog(self.hwnd),
+            100..=113 => e.font(FONTS[(id - 100) as usize]),
+            200..=216 => e.size(SIZES[(id - 200) as usize]),
+            BOLD | ITALIC | UNDER | STRIKE => e.toggle(match id {
+                BOLD => edit::BOLD,
+                ITALIC => edit::ITALIC,
+                UNDER => edit::UNDERLINE,
+                _ => edit::STRIKE,
+            }),
+
+            LEFT..=OUTDENT => e.paragraph(id),
+            MINUS | PLUS | RESET => {
+                self.zoom.set(
+                    match id {
+                        RESET => 100,
+                        PLUS => self.zoom.get() + 10,
+                        _ => self.zoom.get() - 10,
+                    }
+                    .clamp(50, 250),
+                );
+                self.layout();
+            }
+            RULER => {
+                self.ruler.set(!self.ruler.get());
+                self.layout();
+            }
+            ABOUT => {
+                self.message("Wordpad++  0.3\n\nA Windows rich-text editor written in Rust.\nDOCX, ODT and PDF export are built in.\n\nUse Save As for complex documents to preserve the original.",MB_ICONINFORMATION);
+            }
+            _ => return,
+        }
+        if IsWindow(self.hwnd) != 0 {
+            if self.edit.get().dirty() {
+                self.schedule_draft()
+            }
+            SetFocus(self.edit.get().0);
+            self.redraw();
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const App;
+    if p.is_null() {
+        return DefWindowProcW(h, msg, w, l);
+    }
+    // The main message loop owns the box. Synchronous child notifications can reenter here.
+
+    let app = &*p;
+    match msg {
+        WM_MEASUREITEM if l != 0 => return app.measure_item(&mut *(l as *mut MEASUREITEMSTRUCT)),
+        WM_DRAWITEM if l != 0 => return app.draw_item(&*(l as *const DRAWITEMSTRUCT)),
+        WM_NCCALCSIZE if w != 0 => {
+            if IsZoomed(h) != 0 {
+                let frame = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+
+                InflateRect(l as *mut RECT, -frame, -frame);
+            }
+            return 0;
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | WM_SYSCOLORCHANGE => {
+            app.caption.set(Caption::system());
+            app.redraw();
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_NCHITTEST => return app.non_client(l),
+        WM_CTLCOLOREDIT if l as HWND == app.search || l as HWND == app.replace => {
+            return ui::dialogs::control_colors(w as _, app.dark.get(), true);
+        }
+        WM_SIZING => {
+            app.resizing.set(true);
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_EXITSIZEMOVE => {
+            if app.resizing.replace(false) && IsZoomed(h) == 0 && IsIconic(h) == 0 {
+                let mut r = zeroed();
+                if GetWindowRect(h, &mut r) != 0 {
+                    if let Some(path) = size_file() {
+                        save_size(&path, r.right - r.left, r.bottom - r.top, app.dpi);
+                    }
+                }
+            }
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_SIZE => {
+            if w != SIZE_MINIMIZED as usize {
+                app.layout();
+            }
+        }
+        WM_GETMINMAXINFO => {
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                x: app.px(MIN_WIDTH),
+                y: app.px(MIN_HEIGHT),
+            };
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => app.paint(),
+        WM_SETFOCUS => {
+            SetFocus(app.edit.get().0);
+        }
+        WM_COMMAND => {
+            if l as HWND == app.edit.get().0
+                && (w >> 16) as u32 == EN_VSCROLL
+                && app.scrollbar.get()
+            {
+                app.redraw();
+            }
+            if l as HWND == app.edit.get().0 && (w >> 16) as u32 == EN_CHANGE {
+                app.schedule_draft();
+                SetTimer(h, 2, 180, None);
+            }
+        }
+        WM_NOTIFY => {
+            if l != 0 && (*(l as *const NMHDR)).hwndFrom == app.edit.get().0 {
+                app.redraw();
+            }
+        }
+        WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED if app.drag.get().is_some() => {
+            app.end_scroll()
+        }
+        WM_MOUSEWHEEL if w & 8 == 0 => return app.edit.get().msg(msg, w, l),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_CONTEXTMENU => {
+            let mut point: POINT = zeroed();
+            if msg == WM_CONTEXTMENU {
+                GetCursorPos(&mut point);
+                ScreenToClient(h, &mut point);
+            } else {
+                point = POINT {
+                    x: l as i16 as _,
+                    y: (l >> 16) as i16 as _,
+                };
+                if msg == WM_LBUTTONDOWN && app.begin_scroll(point) {
+                    return 0;
+                }
+                if app.drag.get().is_some() {
+                    app.move_scroll(point.y);
+                    return 0;
+                }
+            }
+            if msg == WM_CONTEXTMENU {
+                if app.job.borrow().is_none() && app.on_track(point) && l != -1 {
+                    app.menu_at(SCROLL_MENU, point);
+                } else if app.job.borrow().is_none() && w as HWND == app.edit.get().0 {
+                    app.menu_at(
+                        if app.edit.get().inside_table() {
+                            TABLE
+                        } else {
+                            TEXT_CONTEXT
+                        },
+                        point,
+                    );
+                } else {
+                    return DefWindowProcW(h, msg, w, l);
+                }
+                return 0;
+            }
+            let id = app.hit(point);
+            if msg == WM_MOUSEMOVE {
+                if id != 0 {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                }
+                if app.hover.replace(id) != id {
+                    app.redraw();
+                }
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut t);
+            } else if id != 0 {
+                app.command(id);
+            } else {
+                app.ruler_click(point);
+            }
+        }
+        WM_MOUSELEAVE => {
+            app.hover.set(0);
+            app.redraw();
+        }
+        WM_TIMER => match w {
+            1 => app.finish(),
+            autosave::TIMER => app.draft_tick(),
+            4 => app.repeat_scroll(),
+            2 => {
+                KillTimer(h, 2);
+                app.update();
+            }
+            3 => {
+                KillTimer(h, 3);
+                app.note.take();
+                app.redraw();
+            }
+            _ => {}
+        },
+        WM_DROPFILES => {
+            let mut buf = [0u16; 32768];
+            let n = DragQueryFileW(w as _, 0, buf.as_mut_ptr(), buf.len() as _);
+            DragFinish(w as _);
+            if n > 0 {
+                app.request(Action::Open(
+                    std::ffi::OsString::from_wide(&buf[..n as usize]).into(),
+                ));
+            }
+        }
+        WM_QUERYENDSESSION => {
+            if app.edit.get().dirty() && !app.keep_on_close() {
+                return 0;
+            }
+            return 1;
+        }
+        WM_CLOSE => app.request(Action::Close),
+        WM_DESTROY => PostQuitMessage(0),
+        _ => return DefWindowProcW(h, msg, w, l),
+    }
+    0
+}
+
+unsafe fn shortcut(app: &App, m: &MSG) -> bool {
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    // Plain Down navigates the document without changing the displayed
+    // ribbon state. The next edit, click or command uses live formatting.
+    if matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_SYSKEYDOWN)
+        || (m.message == WM_KEYDOWN
+            && (m.wParam != VK_DOWN as usize || ctrl || GetKeyState(VK_SHIFT as i32) < 0))
+    {
+        if app.ribbon_snapshot.take().is_some() {
+            app.redraw();
+        }
+    }
+    if m.message == WM_MOUSEWHEEL && ctrl {
+        app.command(if (m.wParam as i32) > 0 { PLUS } else { MINUS });
+        return true;
+    }
+    if m.message == WM_SYSKEYDOWN && !ctrl {
+        let id = match m.wParam {
+            70 => FILE,
+            86 => VIEW,
+            _ => return false,
+        };
+        app.command(id);
+        return true;
+    }
+    if m.message != WM_KEYDOWN || GetKeyState(VK_MENU as i32) < 0 {
+        return false;
+    }
+    let field = m.hwnd == app.search || m.hwnd == app.replace;
+    let k = m.wParam as u16;
+    if (m.hwnd == app.edit.get().0 || m.hwnd == app.hwnd)
+        && !ctrl
+        && GetKeyState(VK_SHIFT as i32) >= 0
+        && matches!(k, VK_DOWN | VK_UP)
+    {
+        let editor = app.edit.get();
+        if k == VK_DOWN && app.ribbon_snapshot.get().is_none() {
+            app.ribbon_snapshot
+                .set(Some((editor.format(), editor.para())));
+        }
+        editor.vertical_arrow(k, m.lParam);
+        return true;
+    }
+    if field && k == VK_TAB {
+        SetFocus(if m.hwnd == app.search {
+            app.replace
+        } else {
+            app.search
+        });
+        return true;
+    }
+    if field && ctrl && k == 65 {
+        SendMessageW(m.hwnd, EM_SETSEL, 0, -1);
+        return true;
+    }
+    let id = match k {
+        VK_ESCAPE if app.finding.get() => HIDE,
+        VK_RETURN if field => {
+            if m.hwnd == app.replace {
+                REPLACE
+            } else {
+                NEXT
+            }
+        }
+        VK_F3 => {
+            if app.finding.get() {
+                NEXT
+            } else {
+                FIND
+            }
+        }
+        _ if !ctrl => return false,
+        87 => EXIT,
+        78 => NEW,
+        79 => OPEN,
+        83 => {
+            if GetKeyState(VK_SHIFT as i32) < 0 {
+                AS
+            } else {
+                SAVE
+            }
+        }
+        80 if GetKeyState(VK_SHIFT as i32) < 0 => PREVIEW,
+        80 => PRINT,
+        70 => FIND,
+        72 => REPLACE_OPEN,
+        VK_F1 => FOLD,
+        _ if field => return false,
+        75 => LINK,
+        49 => SINGLE,
+        50 => DOUBLE,
+        53 => LINE_150,
+        68 if GetKeyState(VK_SHIFT as i32) < 0 => DATE,
+        VK_OEM_4 => SHRINK,
+        VK_OEM_6 => GROW,
+        86 if GetKeyState(VK_SHIFT as i32) < 0 => PASTE_TEXT,
+        66 => BOLD,
+        73 => ITALIC,
+        85 => UNDER,
+        76 => LEFT,
+        69 => CENTER,
+        82 => RIGHT,
+        74 => JUSTIFY,
+        65 => ALL,
+        89 => REDO,
+        90 => UNDO,
+        68 => DIALOG,
+        VK_OEM_PLUS | VK_ADD => PLUS,
+        VK_OEM_MINUS | VK_SUBTRACT => MINUS,
+        48 => RESET,
+        _ => return false,
+    };
+    app.command(id);
+    true
+}
+
+// Match the Letter sheet used in page preview at 96 logical pixels/inch.
+const LETTER_WIDTH: i32 = 96 * 17 / 2;
+const LETTER_HEIGHT: i32 = 96 * 11;
+const MIN_WIDTH: i32 = 700;
+const MIN_HEIGHT: i32 = 430;
+const CHROME_HEIGHT: i32 = RIBBON_BOTTOM;
+
+fn size_file() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    dir.is_absolute()
+        .then(|| dir.join("Wordpad++").join("window-size.txt"))
+}
+
+fn save_size(path: &std::path::Path, w: i32, h: i32, dpi: i32) {
+    let logical = |v: i32| (v * 96 + dpi / 2) / dpi;
+    if let Some(folder) = path.parent() {
+        if std::fs::create_dir_all(folder).is_ok() {
+            let _ = std::fs::write(path, format!("{} {}", logical(w), logical(h)));
+        }
+    }
+}
+fn read_size(path: &std::path::Path) -> Option<(i32, i32)> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let (w, h) = data.trim().split_once(' ')?;
+    let size = (w.parse().ok()?, h.parse().ok()?);
+    matches!(size, (MIN_WIDTH..=32768, MIN_HEIGHT..=32768)).then_some(size)
+}
+fn opening_bounds(work: RECT, dpi: i32, saved: Option<(i32, i32)>) -> RECT {
+    let px = |v: i32| (v * dpi + 48) / 96;
+    let dimension = |requested: i32, available: i32, min: i32| {
+        let margin = if saved.is_some() { 0 } else { px(32) };
+        px(requested)
+            .min((available - margin).max(px(min)))
+            .min(available)
+    };
+    let (w, h) = saved.unwrap_or((LETTER_WIDTH, LETTER_HEIGHT + CHROME_HEIGHT));
+    let width = dimension(w, work.right - work.left, MIN_WIDTH);
+    let height = dimension(h, work.bottom - work.top, MIN_HEIGHT);
+    let left = work.left + (work.right - work.left - width) / 2;
+    let top = work.top + (work.bottom - work.top - height) / 2;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+#[test]
+fn window_size_and_dpi() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("window-size.txt");
+    let screen = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    let first = opening_bounds(screen, 96, read_size(&path));
+    assert_eq!(first.right - first.left, 816);
+    assert!(first.top >= 0 && first.bottom <= 1040);
+    let tall = opening_bounds(
+        RECT {
+            bottom: 1600,
+            ..screen
+        },
+        96,
+        None,
+    );
+    assert_eq!(tall.bottom - tall.top - CHROME_HEIGHT, 1056);
+    save_size(&path, 1350, 900, 144);
+    let next = opening_bounds(screen, 96, read_size(&path));
+    assert_eq!((next.right - next.left, next.bottom - next.top), (900, 600));
+    std::fs::write(&path, "bad size").unwrap();
+    assert!(read_size(&path).is_none());
+    let small = opening_bounds(
+        RECT {
+            left: 40,
+            right: 900,
+            bottom: 660,
+            ..screen
+        },
+        144,
+        Some((1500, 1200)),
+    );
+    assert_eq!(
+        (small.left, small.top, small.right, small.bottom),
+        (40, 0, 900, 660)
+    );
+}
+
+unsafe fn run() -> files::Result<()> {
+    SetProcessDPIAware();
+    if LoadLibraryW(w!("Msftedit.dll")).is_null() {
+        return Err("Windows Rich Edit is unavailable.".into());
+    }
+    let inst = GetModuleHandleW(null());
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: inst,
+        lpszClassName: w!("WordpadPlusPlusWindow"),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hIcon: LoadIconW(inst, 1usize as _),
+        ..zeroed()
+    };
+    RegisterClassW(&class);
+    let d = GetDpiForSystem() as i32;
+    let mut work: RECT = zeroed();
+    if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) == 0 {
+        work.right = GetSystemMetrics(SM_CXSCREEN);
+        work.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    let bounds = opening_bounds(work, d, size_file().as_deref().and_then(read_size));
+    let h = CreateWindowExW(
+        0,
+        class.lpszClassName,
+        w!("Wordpad++"),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        null_mut(),
+        null_mut(),
+        inst,
+        null(),
+    );
+    if h.is_null() {
+        return Err("Could not create a window.".into());
+    }
+    let app = App::create(h)?;
+    SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+    SetWindowPos(
+        h,
+        null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+    );
+    let _dialogs = ui::dialogs::watch(&app);
+    DragAcceptFiles(h, 1);
+    app.layout();
+    app.update();
+    ShowWindow(h, SW_SHOW);
+    SetFocus(app.edit.get().0);
+    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    if let Some(path) = path {
+        app.request(Action::Open(path));
+    } else {
+        app.resume_draft(None);
+    }
+    let mut msg: MSG = zeroed();
+    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if !shortcut(&app, &msg) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    DeleteObject(app.small_font);
+    Ok(())
+}
+fn main() {
+    unsafe {
+        let ole = OleInitialize(null());
+        if let Err(e) = run() {
+            MessageBoxW(null_mut(), wide(&e).as_ptr(), w!("Wordpad++"), MB_ICONERROR);
+        }
+        if ole >= 0 {
+            OleUninitialize();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+
+    fn edit_save_reopen() {
+        let _desktop = DESKTOP_TEST.lock().unwrap();
+        unsafe {
+            OleInitialize(null());
+            assert!(!LoadLibraryW(w!("Msftedit.dll")).is_null());
+            let h = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1000,
+                700,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            let e = Editor::create(
+                h,
+                Content::Plain("Café Phoenix 東京\r\nParagraph two".into()),
+            )
+            .unwrap();
+            assert!(e.find("Phoenix", None));
+            e.toggle(edit::BOLD);
+            e.size(18);
+            e.paragraph(CENTER);
+            assert!(e.format().active(edit::BOLD));
+            assert!(e.dirty());
+            let dir = tempfile::TempDir::new().unwrap();
+            for ext in ["rtf", "docx", "odt"] {
+                let path = dir.path().join(format!("test.{ext}"));
+                files::save(&path, e.export_for(ext).unwrap()).unwrap();
+                let loaded = Editor::create(h, files::load(&path).unwrap()).unwrap();
+                let text = window_text(loaded.0);
+                println!("{ext}: {text:?}");
+                assert!(text.contains("Café Phoenix 東京") && text.contains("Paragraph two"));
+                assert!(loaded.find("Phoenix", None));
+                assert!(loaded.format().active(edit::BOLD), "{ext}");
+                assert_eq!(loaded.format().height, 360);
+                assert_eq!(loaded.para().align, 3);
+                loaded.find("Phoenix", Some("New"));
+                assert!(window_text(loaded.0).contains("Café New"));
+                DestroyWindow(loaded.0);
+            }
+            DestroyWindow(h);
+            OleUninitialize();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_window_workflow() {
+    let _desktop = DESKTOP_TEST.lock().unwrap();
+    unsafe {
+        OleInitialize(null());
+        LoadLibraryW(w!("Msftedit.dll"));
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: w!("WordpadPlusPlusTest"),
+            ..zeroed()
+        };
+        RegisterClassW(&class);
+        let h = CreateWindowExW(
+            0,
+            class.lpszClassName,
+            null(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            0,
+            0,
+            1000,
+            700,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        let mut app = App::create(h).unwrap();
+        let drafts = tempfile::tempdir().unwrap();
+        app.autosave = autosave::AutoSave::at(Some(drafts.path().to_path_buf()));
+        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+        app.layout();
+        app.update();
+        let e = app.edit.get();
+        e.msg(EM_REPLACESEL, 1, wide("One two three").as_ptr() as _);
+        app.command(ALL);
+        app.command(BOLD);
+        app.command(ITALIC);
+        app.command(UNDER);
+        assert!(e.format().active(edit::BOLD));
+        app.command(BULLET);
+        assert_eq!(e.para().numbering, 1);
+        app.command(BULLET);
+        assert_eq!(e.para().numbering, 0);
+        app.command(INDENT);
+        assert_eq!(e.para().left, 360);
+        app.command(OUTDENT);
+        assert_eq!(e.para().left, 0);
+        app.command(FIND);
+        SetWindowTextW(app.search, wide("two").as_ptr());
+        app.command(NEXT);
+        SetWindowTextW(app.replace, wide("2").as_ptr());
+        app.command(REPLACE);
+        app.command(HIDE);
+        app.command(PLUS);
+        assert_eq!(app.zoom.get(), 110);
+        assert_eq!(window_text(e.0), "One 2 three");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("example.odt");
+        assert!(!app.dark.get());
+        app.command(DARK);
+        assert!(app.dark.get());
+        app.command(DARK);
+        app.path.replace(Some(path.clone()));
+        SendMessageW(h, WM_TIMER, autosave::TIMER, 0);
+        app.command(SAVE);
+        let wait = || {
+            for _ in 0..500 {
+                app.finish();
+                if app.job.borrow().is_none() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("worker did not complete");
+        };
+        wait();
+        assert!(!e.dirty());
+        assert!(path.exists());
+        assert!(!drafts
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|p| extension(&p.path()) == "draft"));
+        app.command(NEW);
+        assert_eq!(window_text(app.edit.get().0), "");
+        app.request(Action::Open(path));
+        wait();
+        assert_eq!(window_text(app.edit.get().0), "One 2 three");
+        let loaded = app.edit.get();
+        assert!(loaded.find("three", None));
+        assert!(loaded.format().active(edit::BOLD));
+        app.command(NEW);
+        assert_eq!(window_text(app.edit.get().0), "");
+        app.edit
+            .get()
+            .msg(EM_REPLACESEL, 1, wide("At close").as_ptr() as _);
+        // Exercise the actual EN_CHANGE timer without a formatting command.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        loop {
+            let mut message = zeroed();
+            if PeekMessageW(&mut message, h, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+            }
+            if drafts
+                .path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|p| extension(&p.path()) == "draft")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "typing did not create an automatic draft"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.edit
+            .get()
+            .msg(EM_REPLACESEL, 1, wide("!").as_ptr() as _);
+        SendMessageW(h, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindow(h), 0);
+        assert!(drafts
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|p| extension(&p.path()) == "draft"));
+        DeleteObject(app.small_font);
+        OleUninitialize();
+    }
+}
+
+// The application owns one Rich Edit UI thread. Keep the native tests from
+// competing for process-wide Windows control initialization and focus.
+#[cfg(test)]
+static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+#[test]
+fn native_odt_rich_text() {
+    let _desktop = DESKTOP_TEST.lock().unwrap();
+    unsafe {
+        OleInitialize(null());
+        LoadLibraryW(w!("Msftedit.dll"));
+        let parent = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            800,
+            600,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        let font = odt::Font {
+            link: None,
+            attachment: None,
+            face: "Georgia".into(),
+            size: 320,
+            effects: 15,
+            color: Some(0x123abc),
+            back: Some(0xf5ecaa),
+        };
+        let line = "  Title 😀  &  <test>\tLine\u{b}two";
+        let doc = vec![
+            odt::Paragraph {
+                extra: Default::default(),
+                layout: odt::Layout {
+                    align: 3,
+                    left: 360,
+                    list: 1,
+                    rule: 0,
+                    ..Default::default()
+                },
+                runs: vec![
+                    (font.clone(), line.into()),
+                    (odt::Font::default(), " regular".into()),
+                ],
+            },
+            odt::Paragraph {
+                extra: Default::default(),
+                layout: odt::Layout {
+                    align: 1,
+                    left: 0,
+                    list: 0,
+                    rule: 0,
+                    ..Default::default()
+                },
+                runs: vec![(odt::Font::default(), "Japanese 東京".into())],
+            },
+        ];
+        let e = Editor::create(
+            parent,
+            Content::Document(doc.into_iter().map(odt::Block::Para).collect()),
+        )
+        .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("Text 📘.odt");
+        assert!(e.find("Title", None));
+        files::save(&path, e.export_for("odt").unwrap()).unwrap();
+        assert!(!e.dirty());
+        assert!(e.format().active(edit::BOLD));
+        let Content::Document(result) = files::load(&path).unwrap() else {
+            panic!()
+        };
+        let result: Vec<_> = result
+            .into_iter()
+            .map(|b| match b {
+                odt::Block::Para(p) => p,
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(
+            result[0].layout,
+            odt::Layout {
+                align: 3,
+                left: 360,
+                list: 1,
+                rule: 0,
+                ..Default::default()
+            }
+        );
+        assert_eq!(result[0].runs[0].0, font);
+        assert_eq!(
+            result[0]
+                .runs
+                .iter()
+                .map(|r| r.1.as_str())
+                .collect::<String>(),
+            format!("{line} regular")
+        );
+        assert_eq!(
+            result[1]
+                .runs
+                .iter()
+                .map(|r| r.1.as_str())
+                .collect::<String>(),
+            "Japanese 東京"
+        );
+        DestroyWindow(parent);
+        OleUninitialize();
+    }
+}

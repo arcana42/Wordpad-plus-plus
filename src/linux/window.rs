@@ -1,0 +1,3516 @@
+//! The Wordpad++ window: one document per window, with the File and View
+//! flyouts, the ribbon, the ruler, find and replace, the page and the status
+//! bar, laid out and colored like the Windows version.
+use super::{autosave, dialogs, menus, preview, ribbon, style};
+use crate::{
+    edit::{Editor, BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE},
+    files::{self, extension, Content, Result},
+    odt::Leading,
+    preserve, recent,
+};
+use gtk::{gdk, gio, glib, pango, prelude::*};
+use menus::{checked, enabled, item, with_heading, Entry, Flyout, Icon};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+    sync::Arc,
+};
+
+const FONTS: [&str; 14] = [
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Cascadia Mono",
+    "Comic Sans MS",
+    "Consolas",
+    "Courier New",
+    "Georgia",
+    "Palatino Linotype",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+];
+const SIZES: [i32; 17] = [
+    8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
+];
+const FORMATS: [(&str, &str); 4] = [
+    ("odt", "OpenDocument Text (*.odt)"),
+    ("docx", "Word Document (*.docx)"),
+    ("rtf", "Rich Text Format (*.rtf)"),
+    ("txt", "Plain text (*.txt)"),
+];
+const MIN_WIDTH: i32 = 700;
+const MIN_HEIGHT: i32 = 430;
+
+pub enum Action {
+    New,
+    Open(PathBuf),
+    Close,
+}
+enum Task {
+    Read,
+    Write(Option<Action>),
+    Pdf,
+}
+/// A OneNote page. Its editor is made when the page is first shown.
+struct NotePage {
+    title: String,
+    level: i32,
+    blocks: Vec<crate::odt::Block>,
+    editor: Option<Editor>,
+}
+
+enum Outcome {
+    Open(Content, Option<Vec<u8>>, String),
+    Notebook(Vec<super::onenote::Page>),
+    Saved { preserved: bool },
+    ConfirmRebuild(Content),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Units {
+    Inches,
+    Centimeters,
+    Points,
+    Picas,
+}
+
+pub struct App {
+    pub window: gtk::ApplicationWindow,
+    title: gtk::Label,
+    file_button: gtk::Button,
+    view_button: gtk::Button,
+    fold_button: gtk::Button,
+    holder: gtk::ScrolledWindow,
+    header_summary: gtk::Label,
+    editor: RefCell<Editor>,
+    path: RefCell<Option<PathBuf>>,
+    /// Format of the open file, detected from its content.
+    kind: RefCell<String>,
+    source: RefCell<Option<Arc<preserve::Source>>>,
+    busy: Cell<Option<&'static str>>,
+    closing: Cell<bool>,
+    recent: RefCell<recent::Recent>,
+    autosave: autosave::AutoSave,
+    timer: RefCell<Option<glib::SourceId>>,
+    ribbon: ribbon::Ribbon,
+    ruler: gtk::DrawingArea,
+    status_bar: gtk::Box,
+    line_label: gtk::Label,
+    stats: gtk::Label,
+    status: gtk::Label,
+    zoom_label: gtk::Label,
+    preview_button: gtk::Button,
+    hover: RefCell<&'static str>,
+    note: RefCell<String>,
+    note_timer: RefCell<Option<glib::SourceId>>,
+    find_bar: gtk::Revealer,
+    search: gtk::Entry,
+    replace: gtk::Entry,
+    printing: RefCell<(Option<gtk::PrintSettings>, Option<gtk::PageSetup>)>,
+    me: RefCell<Weak<App>>,
+    toast: gtk::Revealer,
+    toast_label: gtk::Label,
+    ink: Cell<Option<u32>>,
+    marker: Cell<Option<u32>>,
+    show_status: Cell<bool>,
+    show_ribbon: Cell<bool>,
+    show_ruler: Cell<bool>,
+    /// Pages of an open OneNote section, shown as tabs in place of the ruler.
+    notebook: RefCell<Vec<NotePage>>,
+    page: Cell<usize>,
+    show_tabs: Cell<bool>,
+    tabs: gtk::ScrolledWindow,
+    tab_row: gtk::Box,
+    show_scroll: Cell<bool>,
+    dark: Cell<bool>,
+    wrap: Cell<u8>,
+    units: Cell<Units>,
+}
+
+fn weak_action<F: Fn(&Rc<App>, Option<&glib::Variant>) + 'static>(
+    app: &Rc<App>,
+    f: F,
+) -> impl Fn(&gio::SimpleAction, Option<&glib::Variant>) {
+    let w = Rc::downgrade(app);
+    move |_, v| {
+        if let Some(app) = w.upgrade() {
+            f(&app, v)
+        }
+    }
+}
+fn hbox(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Horizontal, spacing)
+}
+fn divider() -> gtk::Box {
+    let d = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    d.add_css_class("divider");
+    d
+}
+
+impl App {
+    pub fn new(application: &gtk::Application) -> Rc<Self> {
+        let window = gtk::ApplicationWindow::new(application);
+        window.add_css_class("wordpad");
+        window.set_title(Some("Wordpad++"));
+        window.set_icon_name(Some(super::APP_ID));
+        window.set_size_request(MIN_WIDTH, MIN_HEIGHT);
+        let (w, h) = read_size().unwrap_or_else(|| {
+            // First launch: US Letter width, fitted to the screen height.
+            let height = gdk::Display::default()
+                .and_then(|d| d.monitors().item(0))
+                .and_then(|m| m.downcast::<gdk::Monitor>().ok())
+                .map(|m| m.geometry().height() - 80)
+                .unwrap_or(1056);
+            (816, height.clamp(MIN_HEIGHT, 1056))
+        });
+        window.set_default_size(w, h);
+
+        // Title bar: File and View on the left, the title, the ribbon toggle
+        // and the window buttons.
+        let header = gtk::HeaderBar::new();
+        header.add_css_class("wordpad-titlebar");
+        header.set_decoration_layout(Some(":minimize,maximize,close"));
+        let title = gtk::Label::new(Some("Untitled  —  Wordpad++"));
+        title.add_css_class("title");
+        title.set_ellipsize(pango::EllipsizeMode::Middle);
+        header.set_title_widget(Some(&title));
+        let file_button = gtk::Button::with_mnemonic("_File");
+        let view_button = gtk::Button::with_mnemonic("_View");
+        for b in [&file_button, &view_button] {
+            b.add_css_class("wordpad-menu-title");
+            b.set_focus_on_click(false);
+            header.pack_start(b);
+        }
+        let fold_button = super::icons::button("pan-up-symbolic", 16);
+        fold_button.set_focus_on_click(false);
+        fold_button.set_action_name(Some("win.ribbon"));
+        header.pack_end(&fold_button);
+        window.set_titlebar(Some(&header));
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let hover_cell: Rc<RefCell<Weak<App>>> = Rc::default();
+        let command: ribbon::Command = {
+            let me = hover_cell.clone();
+            Rc::new(move |id, w| {
+                if let Some(app) = me.borrow().upgrade() {
+                    app.command(id, w);
+                }
+            })
+        };
+        let hover: ribbon::Hover = {
+            let me = hover_cell.clone();
+            Rc::new(move |text| {
+                if let Some(app) = me.borrow().upgrade() {
+                    app.hover.replace(text);
+                    app.update_status();
+                }
+            })
+        };
+        let ribbon = ribbon::build(command, hover.clone());
+        root.append(&ribbon.root);
+
+        // Find and replace on one row, as on Windows.
+        let find_bar = gtk::Revealer::new();
+        let find_row = hbox(6);
+        find_row.add_css_class("wordpad-findbar");
+        let search = gtk::Entry::new();
+        search.set_placeholder_text(Some("Find text"));
+        search.set_size_request(182, -1);
+        let replace = gtk::Entry::new();
+        replace.set_placeholder_text(Some("Replace with"));
+        replace.set_size_request(182, -1);
+        let next = gtk::Button::with_label("Find next");
+        next.set_action_name(Some("win.find-next"));
+        let one = gtk::Button::with_label("Replace");
+        one.set_action_name(Some("win.replace-one"));
+        let all = gtk::Button::with_label("Replace all");
+        all.set_action_name(Some("win.replace-all"));
+        let close_find = super::icons::button("window-close-symbolic", 16);
+        close_find.add_css_class("close");
+        close_find.set_action_name(Some("win.find-close"));
+        find_row.append(&search);
+        find_row.append(&next);
+        let gap = hbox(0);
+        gap.set_size_request(68, -1);
+        find_row.append(&gap);
+        find_row.append(&replace);
+        find_row.append(&one);
+        find_row.append(&all);
+        let spring = hbox(0);
+        spring.set_hexpand(true);
+        find_row.append(&spring);
+        find_row.append(&close_find);
+        find_bar.set_child(Some(&find_row));
+        root.append(&find_bar);
+
+        let ruler = gtk::DrawingArea::new();
+        ruler.add_css_class("wordpad-ruler");
+        ruler.set_content_height(28);
+        ruler.set_visible(false);
+        root.append(&ruler);
+        // OneNote page tabs take the ruler's place.
+        let tab_row = hbox(3);
+        tab_row.add_css_class("wordpad-tabs");
+        let tabs = gtk::ScrolledWindow::new();
+        tabs.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        tabs.add_css_class("wordpad-tab-strip");
+        tabs.set_child(Some(&tab_row));
+        tabs.set_visible(false);
+        root.append(&tabs);
+
+        // The page.
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.add_css_class("wordpad-page-area");
+        page.set_vexpand(true);
+        let header_summary = gtk::Label::new(None);
+        header_summary.add_css_class("wordpad-header-summary");
+        header_summary.set_visible(false);
+        header_summary.set_ellipsize(pango::EllipsizeMode::End);
+        page.append(&header_summary);
+        let holder = gtk::ScrolledWindow::new();
+        holder.add_css_class("wordpad-scroll");
+        holder.set_vexpand(true);
+        holder.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::External);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&holder));
+        overlay.set_vexpand(true);
+        let toast = gtk::Revealer::new();
+        toast.set_transition_type(gtk::RevealerTransitionType::Crossfade);
+        toast.set_halign(gtk::Align::Center);
+        toast.set_valign(gtk::Align::End);
+        toast.set_margin_bottom(18);
+        toast.set_can_target(false);
+        let toast_label = gtk::Label::new(None);
+        toast_label.add_css_class("wordpad-toast");
+        toast.set_child(Some(&toast_label));
+        overlay.add_overlay(&toast);
+        page.append(&overlay);
+        root.append(&page);
+
+        // Status bar: line, counts, help or file type, page preview, zoom.
+        let status_bar = hbox(0);
+        status_bar.add_css_class("wordpad-status");
+        let line_label = gtk::Label::new(Some("Ln 1"));
+        line_label.set_xalign(0.);
+        line_label.set_size_request(80, -1);
+        let stats = gtk::Label::new(None);
+        stats.set_xalign(0.);
+        stats.set_margin_start(18);
+        let status = gtk::Label::new(None);
+        status.set_xalign(1.);
+        status.set_hexpand(true);
+        status.set_ellipsize(pango::EllipsizeMode::Start);
+        status.set_margin_end(12);
+        let preview_button = gtk::Button::new();
+        let pv = hbox(5);
+        let pi = super::icons::new("document-print-preview-symbolic", 16);
+        pv.append(&pi);
+        pv.append(&gtk::Label::new(Some("Page preview")));
+        preview_button.set_child(Some(&pv));
+        preview_button.set_action_name(Some("win.preview"));
+        preview_button.set_margin_end(6);
+        let zoom_out = gtk::Button::with_label("−");
+        zoom_out.set_action_name(Some("win.zoom-out"));
+        let zoom_label = gtk::Label::new(Some("100%"));
+        zoom_label.add_css_class("zoom");
+        let zoom_reset = gtk::Button::new();
+        zoom_reset.set_child(Some(&zoom_label));
+        zoom_reset.set_size_request(48, -1);
+        zoom_reset.set_action_name(Some("win.zoom-reset"));
+        let zoom_in = gtk::Button::with_label("+");
+        zoom_in.set_action_name(Some("win.zoom-in"));
+        zoom_in.set_margin_end(12);
+        status_bar.append(&line_label);
+        status_bar.append(&divider());
+        status_bar.append(&stats);
+        status_bar.append(&status);
+        status_bar.append(&preview_button);
+        status_bar.append(&divider());
+        status_bar.append(&zoom_out);
+        status_bar.append(&zoom_reset);
+        status_bar.append(&zoom_in);
+        status_bar.set_visible(false);
+        root.append(&status_bar);
+        window.set_child(Some(&root));
+
+        let editor = Editor::new(Content::Plain(String::new())).expect("empty document");
+        let app = Rc::new(App {
+            window,
+            title,
+            file_button,
+            view_button,
+            fold_button,
+            holder,
+            header_summary,
+            editor: RefCell::new(editor.clone()),
+            path: RefCell::default(),
+            kind: RefCell::new("txt".into()),
+            source: RefCell::default(),
+            busy: Cell::new(None),
+            closing: Cell::new(false),
+            recent: RefCell::new(recent::Recent::load()),
+            autosave: autosave::AutoSave::new(),
+            timer: RefCell::default(),
+            ribbon,
+            ruler,
+            status_bar,
+            line_label,
+            stats,
+            status,
+            zoom_label,
+            preview_button,
+            hover: RefCell::new(""),
+            note: RefCell::default(),
+            note_timer: RefCell::default(),
+            find_bar,
+            search,
+            replace,
+            printing: RefCell::default(),
+            me: RefCell::default(),
+            toast,
+            toast_label,
+            ink: Cell::new(Some(0)),
+            marker: Cell::new(Some(0)),
+            show_status: Cell::new(false),
+            show_ribbon: Cell::new(true),
+            show_ruler: Cell::new(false),
+            notebook: RefCell::default(),
+            page: Cell::new(0),
+            show_tabs: Cell::new(true),
+            tabs,
+            tab_row,
+            show_scroll: Cell::new(false),
+            dark: Cell::new(false),
+            wrap: Cell::new(1),
+            units: Cell::new(Units::Inches),
+        });
+        app.me.replace(Rc::downgrade(&app));
+        hover_cell.replace(Rc::downgrade(&app));
+        style::set_dark(false);
+        app.actions();
+        app.connect_window(hover);
+        app.attach(editor);
+        app.update();
+        app
+    }
+
+    // ----- ribbon -----------------------------------------------------------
+
+    fn command(self: &Rc<Self>, id: &'static str, w: &gtk::Widget) {
+        let act = |name: &str| {
+            let _ = WidgetExt::activate_action(&self.window, name, None);
+        };
+        match id {
+            "paste" => act("win.paste"),
+            "cut" => act("win.cut"),
+            "copy" => act("win.copy"),
+            "bold" | "italic" | "underline" | "strike" | "sub" | "super" => {
+                act(&format!("win.{id}"))
+            }
+            "outdent" => act("win.outdent"),
+            "indent" => act("win.indent"),
+            "undo" => act("win.undo"),
+            "redo" => act("win.redo"),
+            "clear" => act("win.clear-format"),
+            "picture" => act("win.insert-image"),
+            "draw" => act("win.draw"),
+            "link" => act("win.insert-link"),
+            "find" => {
+                if self.find_bar.reveals_child() {
+                    act("win.find-close")
+                } else {
+                    act("win.find")
+                }
+            }
+            "replace" => act("win.replace"),
+            "all" => act("win.select-all"),
+            "color" | "mark" => self.palette(id == "mark", w),
+            "table" => self.table_menu(w),
+            _ => {
+                let rows = self.menu_rows(id);
+                if !rows.is_empty() {
+                    menus::popup(w, rows, None, id == "object");
+                }
+            }
+        }
+    }
+    /// Rows of the ribbon's popup lists, with the current choice checked.
+    fn menu_rows(self: &Rc<Self>, id: &str) -> Vec<Entry> {
+        let me = self.weak();
+        let run = |f: Box<dyn Fn(&Rc<App>)>| {
+            let me = me.clone();
+            move || {
+                if let Some(a) = me.upgrade() {
+                    f(&a);
+                    a.active().view.grab_focus();
+                    a.update_ribbon();
+                }
+            }
+        };
+        let e = self.active();
+        let (font, same) = e.format();
+        let (layout, same_layout) = e.layout();
+        let mut rows = vec![];
+        match id {
+            "paste-menu" => {
+                rows.push(item(
+                    "Paste",
+                    Icon::Named("edit-paste-symbolic"),
+                    run(Box::new(|a| a.active().paste(false))),
+                ));
+                rows.push(item(
+                    "Text only",
+                    Icon::Named("edit-paste-symbolic"),
+                    run(Box::new(|a| a.active().paste(true))),
+                ));
+            }
+            "font" => {
+                for name in FONTS {
+                    rows.push(checked(
+                        item(
+                            name,
+                            Icon::None,
+                            run(Box::new(move |a| a.active().set_face(name))),
+                        ),
+                        same && font.face == name,
+                    ));
+                }
+                rows.push(Entry::Line);
+                rows.push(item(
+                    "All fonts…",
+                    Icon::Named("font-select-symbolic"),
+                    run(Box::new(|a| a.font_dialog())),
+                ));
+            }
+            "size" => {
+                for s in SIZES {
+                    rows.push(checked(
+                        item(
+                            &s.to_string(),
+                            Icon::None,
+                            run(Box::new(move |a| a.active().set_size(s as f64))),
+                        ),
+                        same && font.size == s * 20,
+                    ));
+                }
+                rows.push(Entry::Line);
+                rows.push(item(
+                    "Custom…",
+                    Icon::Named("font-select-symbolic"),
+                    run(Box::new(|a| a.font_dialog())),
+                ));
+            }
+            "heading" => {
+                for level in 0..=6usize {
+                    let label = if level == 0 {
+                        "Normal text".to_string()
+                    } else {
+                        format!("Heading {level}")
+                    };
+                    rows.push(with_heading(
+                        item(
+                            &label,
+                            Icon::None,
+                            run(Box::new(move |a| a.active().heading(level))),
+                        ),
+                        level as u8,
+                    ));
+                }
+            }
+            "list" => {
+                for (n, name) in [
+                    "No list",
+                    "•   Bullets",
+                    "1.   Numbers",
+                    "a.   Lowercase",
+                    "A.   Uppercase",
+                    "i.   Lower Roman",
+                    "I.   Upper Roman",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    rows.push(checked(
+                        item(
+                            name,
+                            Icon::None,
+                            run(Box::new(move |a| a.active().list(n as u16))),
+                        ),
+                        same_layout && layout.list == n as u16,
+                    ));
+                }
+            }
+            "align" => {
+                for (v, name, icon) in [
+                    (1, "Align left", "format-justify-left-symbolic"),
+                    (3, "Center", "format-justify-center-symbolic"),
+                    (2, "Align right", "format-justify-right-symbolic"),
+                    (4, "Justify", "format-justify-fill-symbolic"),
+                ] {
+                    let current = if layout.align == 0 { 1 } else { layout.align };
+                    rows.push(checked(
+                        item(
+                            name,
+                            Icon::Named(icon),
+                            run(Box::new(move |a| a.active().align(v))),
+                        ),
+                        same_layout && current == v,
+                    ));
+                }
+            }
+            "spacing" => {
+                for (v, name, lead) in [
+                    (1.0, "1.0", Leading::Single),
+                    (1.15, "1.15", Leading::Multiple(276)),
+                    (1.5, "1.5", Leading::Multiple(360)),
+                    (2.0, "2.0", Leading::Multiple(480)),
+                ] {
+                    rows.push(checked(
+                        item(
+                            name,
+                            Icon::None,
+                            run(Box::new(move |a| a.active().spacing(v))),
+                        ),
+                        same_layout && layout.leading == lead,
+                    ));
+                }
+                rows.push(Entry::Line);
+                rows.push(checked(
+                    item(
+                        "10 pt after paragraph",
+                        Icon::Named("format-line-spacing-symbolic"),
+                        run(Box::new(|a| a.active().toggle_space_after())),
+                    ),
+                    layout.after == 200,
+                ));
+                rows.push(item(
+                    "Paragraph and tabs…",
+                    Icon::Named("format-justify-left-symbolic"),
+                    run(Box::new(|a| a.paragraph_dialog())),
+                ));
+            }
+            "date" => {
+                for d in crate::tools::dates()
+                    .into_iter()
+                    .filter(|d| !d.trim().is_empty())
+                {
+                    rows.push(item(
+                        &d.clone(),
+                        Icon::Named("x-office-calendar-symbolic"),
+                        run(Box::new(move |a| a.active().insert_text(&d))),
+                    ));
+                }
+            }
+            "object" => {
+                rows.push(item(
+                    "Browse for file…",
+                    Icon::Named("document-open-symbolic"),
+                    run(Box::new(|a| a.browse_object())),
+                ));
+                rows.push(Entry::Line);
+                let objects = self.editor.borrow().objects();
+                let stored = self.package_objects();
+                if objects.is_empty() && stored.is_empty() {
+                    rows.push(Entry::Note("No embedded objects".into()));
+                }
+                for (owner, at, label) in objects {
+                    let text = label.clone();
+                    rows.push(item(
+                        &text,
+                        Icon::Named("package-x-generic-symbolic"),
+                        move || {
+                            owner.view.grab_focus();
+                            owner.select(at, at + label.chars().count() as i32);
+                        },
+                    ));
+                }
+                for (name, details) in stored {
+                    let me = me.clone();
+                    rows.push(item(
+                        &name.clone(),
+                        Icon::Named("package-x-generic-symbolic"),
+                        move || {
+                            if let Some(a) = me.upgrade() {
+                                dialogs::message(a.window.upcast_ref(), &name, Some(&details));
+                            }
+                        },
+                    ));
+                }
+                if !e.pictures_here().is_empty() {
+                    rows.push(Entry::Line);
+                    for (cmd, name, icon) in [
+                        (
+                            "side",
+                            "Switch picture side",
+                            "object-flip-horizontal-symbolic",
+                        ),
+                        ("smaller", "Smaller picture", "zoom-out-symbolic"),
+                        ("larger", "Larger picture", "zoom-in-symbolic"),
+                        ("remove", "Remove picture", "edit-delete-symbolic"),
+                    ] {
+                        rows.push(item(
+                            name,
+                            Icon::Named(icon),
+                            run(Box::new(move |a| a.picture_action(cmd))),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        rows
+    }
+    fn palette(self: &Rc<Self>, highlight: bool, anchor: &gtk::Widget) {
+        let me = self.weak();
+        let pick: Rc<dyn Fn(Option<u32>)> = Rc::new(move |c| {
+            let Some(a) = me.upgrade() else { return };
+            if highlight {
+                a.marker.set(c);
+                a.active().set_highlight(c);
+                ribbon::Ribbon::set_swatch(&a.ribbon.marker, c);
+            } else {
+                a.ink.set(c);
+                a.active().set_color(c);
+                ribbon::Ribbon::set_swatch(&a.ribbon.ink, c.or(Some(0)));
+            }
+            a.active().view.grab_focus();
+        });
+        let current = if highlight {
+            self.marker.get()
+        } else {
+            self.ink.get()
+        };
+        let me = self.weak();
+        let custom_pick = pick.clone();
+        let custom: menus::Run = Rc::new(move || {
+            let Some(a) = me.upgrade() else { return };
+            let d = gtk::ColorChooserDialog::new(Some("Choose a color"), Some(&a.window));
+            dialogs::themed(d.upcast_ref());
+            d.set_modal(true);
+            d.set_use_alpha(false);
+            let pick = custom_pick.clone();
+            d.connect_response(move |d, r| {
+                if r == gtk::ResponseType::Ok {
+                    let c = d.rgba();
+                    let v = ((c.red() * 255.).round() as u32) << 16
+                        | ((c.green() * 255.).round() as u32) << 8
+                        | (c.blue() * 255.).round() as u32;
+                    pick(Some(v));
+                }
+                d.close();
+            });
+            d.present();
+        });
+        menus::palette(anchor, highlight, current, pick, custom);
+    }
+    /// The table button: a size picker, or table commands inside a table.
+    fn table_menu(self: &Rc<Self>, anchor: &gtk::Widget) {
+        if !self.editor.borrow().inside_table() {
+            return self.table_picker(anchor, false);
+        }
+        let me = self.weak();
+        let cmd = |name: &'static str| {
+            let me = me.clone();
+            move || {
+                if let Some(a) = me.upgrade() {
+                    if let Err(e) = a.editor.borrow().table_action(name) {
+                        a.flash(&e);
+                    }
+                    a.update_ribbon();
+                }
+            }
+        };
+        let anchor2 = anchor.clone();
+        let me2 = self.weak();
+        let mut rows = vec![item(
+            "Nested table…",
+            Icon::Named("list-add-symbolic"),
+            move || {
+                if let Some(a) = me2.upgrade() {
+                    a.table_picker(&anchor2, true);
+                }
+            },
+        )];
+        rows.push(Entry::Line);
+        for (c, name, icon) in [
+            ("row-above", "Insert row above", "list-add-symbolic"),
+            ("row-below", "Insert row below", "list-add-symbolic"),
+            ("col-left", "Insert column left", "list-add-symbolic"),
+            ("col-right", "Insert column right", "list-add-symbolic"),
+        ] {
+            rows.push(item(name, Icon::Named(icon), cmd(c)));
+        }
+        rows.push(Entry::Line);
+        rows.push(item(
+            "Select cell",
+            Icon::Named("edit-select-all-symbolic"),
+            cmd("select-cell"),
+        ));
+        rows.push(item(
+            "Select table",
+            Icon::Named("edit-select-all-symbolic"),
+            cmd("select-table"),
+        ));
+        rows.push(item(
+            "Fit columns to window",
+            Icon::Named("zoom-fit-best-symbolic"),
+            cmd("fit"),
+        ));
+        rows.push(Entry::Line);
+        for (c, name) in [
+            ("delete-row", "Delete row"),
+            ("delete-col", "Delete column"),
+            ("delete-table", "Delete table"),
+        ] {
+            rows.push(item(name, Icon::Named("edit-delete-symbolic"), cmd(c)));
+        }
+        menus::popup(anchor, rows, None, false);
+    }
+    fn table_picker(self: &Rc<Self>, anchor: &gtk::Widget, nested: bool) {
+        let me = self.weak();
+        let picker = dialogs::table_picker(move |c, r| {
+            if let Some(a) = me.upgrade() {
+                a.active().insert_table(c, r);
+                a.active().view.grab_focus();
+            }
+        });
+        if nested {
+            if let Some(l) = picker
+                .first_child()
+                .and_then(|c| c.downcast::<gtk::Label>().ok())
+            {
+                l.set_text("Nested table");
+            }
+        }
+        let p = menus::shell(anchor, &picker);
+        p.set_halign(gtk::Align::Start);
+        p.popup();
+    }
+
+    // ----- File and View ----------------------------------------------------
+
+    fn file_flyout(self: &Rc<Self>) {
+        let f = Rc::new(Flyout::new(242));
+        let me = self.weak();
+        let run = |f: Box<dyn Fn(&Rc<App>)>| -> menus::Run {
+            let me = me.clone();
+            Rc::new(move || {
+                if let Some(a) = me.upgrade() {
+                    f(&a);
+                }
+            })
+        };
+        let pane: Rc<dyn Fn(&str)> = {
+            let f = f.clone();
+            let me = self.weak();
+            Rc::new(move |which: &str| {
+                if let Some(a) = me.upgrade() {
+                    a.file_pane(&f.right, which);
+                }
+            })
+        };
+        let left = &f.left;
+        left.set_margin_top(4);
+        Flyout::row(
+            left,
+            menus::row(
+                "New",
+                Icon::Named("document-new-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.request(Action::New))),
+            ),
+            35,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
+                "Open",
+                Icon::Named("document-open-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.open_dialog())),
+            ),
+            35,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
+                "Save",
+                Icon::Named("document-save-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.save_as(false, false, None, None))),
+            ),
+            35,
+            None,
+        );
+        let p = pane.clone();
+        Flyout::row(
+            left,
+            menus::row(
+                "Save as",
+                Icon::Named("document-save-as-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.save_as(true, false, None, None))),
+            ),
+            35,
+            Some(Rc::new(move || p("save"))),
+        );
+        Flyout::line(left);
+        let p = pane.clone();
+        Flyout::row(
+            left,
+            menus::row(
+                "Print",
+                Icon::Named("document-print-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.print())),
+            ),
+            35,
+            Some(Rc::new(move || p("print"))),
+        );
+        Flyout::line(left);
+        Flyout::row(
+            left,
+            menus::row(
+                "Auto save",
+                Icon::Named("document-revert-symbolic"),
+                "",
+                self.autosave.enabled.get(),
+                run(Box::new(|a| a.toggle_autosave())),
+            ),
+            35,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
+                "About Wordpad++",
+                Icon::Named("help-about-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.about())),
+            ),
+            35,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
+                "Exit",
+                Icon::Named("window-close-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.request(Action::Close))),
+            ),
+            35,
+            None,
+        );
+        self.file_pane(&f.right, "recent");
+        let popover = menus::shell(&self.file_button, &f.root);
+        popover.set_halign(gtk::Align::Start);
+        // Number keys choose a recent document.
+        let keys = gtk::EventControllerKey::new();
+        let me = self.weak();
+        let pw = popover.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(a) = me.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let n = match key.to_unicode() {
+                Some(c @ '1'..='7') => c as usize - '1' as usize,
+                _ => return glib::Propagation::Proceed,
+            };
+            let path = a.recent.borrow().paths.get(n).cloned();
+            if let Some(p) = path {
+                pw.popdown();
+                a.request(Action::Open(p));
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        popover.add_controller(keys);
+        popover.popup();
+        if let Some(first) = f.left.first_child().and_then(|r| r.first_child()) {
+            first.grab_focus();
+        }
+    }
+    fn file_pane(self: &Rc<Self>, right: &gtk::Box, which: &str) {
+        Flyout::clear(right);
+        right.set_size_request(242, 372);
+        let me = self.weak();
+        let run = |f: Box<dyn Fn(&Rc<App>)>| -> menus::Run {
+            let me = me.clone();
+            Rc::new(move || {
+                if let Some(a) = me.upgrade() {
+                    f(&a);
+                }
+            })
+        };
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.set_vexpand(true);
+        match which {
+            "save" | "print" => {
+                Flyout::heading(&body, if which == "save" { "Save as" } else { "Print" });
+                let rows: Vec<(&str, &str, &str, menus::Run)> = if which == "save" {
+                    vec![
+                        (
+                            "Word document",
+                            "DOCX",
+                            "x-office-document-symbolic",
+                            run(Box::new(|a| {
+                                a.save_as(true, false, None, Some("docx".into()))
+                            })),
+                        ),
+                        (
+                            "OpenDocument text",
+                            "ODT",
+                            "x-office-document-symbolic",
+                            run(Box::new(|a| {
+                                a.save_as(true, false, None, Some("odt".into()))
+                            })),
+                        ),
+                        (
+                            "Rich text",
+                            "RTF",
+                            "format-text-rich-symbolic",
+                            run(Box::new(|a| {
+                                a.save_as(true, false, None, Some("rtf".into()))
+                            })),
+                        ),
+                        (
+                            "Plain text",
+                            "TXT",
+                            "text-x-generic-symbolic",
+                            run(Box::new(|a| {
+                                a.save_as(true, false, None, Some("txt".into()))
+                            })),
+                        ),
+                        (
+                            "Export PDF",
+                            "PDF",
+                            "x-office-document-symbolic",
+                            run(Box::new(|a| {
+                                a.save_as(true, true, None, Some("pdf".into()))
+                            })),
+                        ),
+                    ]
+                } else {
+                    vec![
+                        (
+                            "Print…",
+                            "",
+                            "document-print-symbolic",
+                            run(Box::new(|a| a.print())),
+                        ),
+                        (
+                            "Page preview",
+                            "",
+                            "document-print-preview-symbolic",
+                            run(Box::new(|a| a.preview())),
+                        ),
+                        (
+                            "Page setup…",
+                            "",
+                            "document-page-setup-symbolic",
+                            run(Box::new(|a| a.page_setup())),
+                        ),
+                    ]
+                };
+                for (name, detail, icon, f) in rows {
+                    let b = Flyout::row(
+                        &body,
+                        menus::row(name, Icon::Named(icon), detail, false, f),
+                        42,
+                        None,
+                    );
+                    b.set_size_request(228, 42);
+                }
+                right.append(&body);
+                let back = {
+                    let me = self.weak();
+                    let right = right.clone();
+                    move || {
+                        if let Some(a) = me.upgrade() {
+                            a.file_pane(&right, "recent");
+                        }
+                    }
+                };
+                let b = gtk::Button::new();
+                let row = hbox(6);
+                let i = super::icons::new("document-open-recent-symbolic", 16);
+                i.set_size_request(26, -1);
+                row.append(&i);
+                let l = gtk::Label::new(Some("Recent documents"));
+                l.add_css_class("menu-row");
+                row.append(&l);
+                b.set_child(Some(&row));
+                b.set_size_request(228, 32);
+                b.connect_clicked(move |_| back());
+                right.append(&b);
+                if let Some(first) = body
+                    .first_child()
+                    .and_then(|c| c.next_sibling())
+                    .and_then(|c| c.next_sibling())
+                {
+                    first.grab_focus();
+                }
+            }
+            _ => {
+                Flyout::heading(&body, "Recent documents");
+                let paths = self.recent.borrow().paths.clone();
+                if paths.is_empty() {
+                    let l = gtk::Label::new(Some("No recent documents"));
+                    l.add_css_class("detail");
+                    l.set_xalign(0.);
+                    l.set_margin_start(10);
+                    l.set_margin_top(10);
+                    body.append(&l);
+                }
+                for (i, path) in paths.iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let folder = path
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let p = path.clone();
+                    Flyout::recent(
+                        &body,
+                        i,
+                        &name,
+                        &folder,
+                        run(Box::new(move |a| a.request(Action::Open(p.clone())))),
+                    );
+                }
+                right.append(&body);
+                if !paths.is_empty() {
+                    let me = self.weak();
+                    let right2 = right.clone();
+                    let clear: menus::Run = Rc::new(move || {
+                        if let Some(a) = me.upgrade() {
+                            a.recent.borrow_mut().clear();
+                            a.file_pane(&right2, "recent");
+                        }
+                    });
+                    let b = gtk::Button::new();
+                    let row = hbox(6);
+                    let i = super::icons::new("edit-clear-all-symbolic", 16);
+                    i.set_size_request(26, -1);
+                    row.append(&i);
+                    let l = gtk::Label::new(Some("Clear recent list"));
+                    l.add_css_class("menu-row");
+                    row.append(&l);
+                    b.set_child(Some(&row));
+                    b.set_size_request(228, 32);
+                    b.connect_clicked(move |_| clear());
+                    right.append(&b);
+                }
+            }
+        }
+    }
+    fn view_flyout(self: &Rc<Self>) {
+        let f = Rc::new(Flyout::new(196));
+        f.right.set_visible(false);
+        let me = self.weak();
+        let run = |f: Box<dyn Fn(&Rc<App>)>| -> menus::Run {
+            let me = me.clone();
+            Rc::new(move || {
+                if let Some(a) = me.upgrade() {
+                    f(&a);
+                }
+            })
+        };
+        let left = &f.left;
+        left.set_margin_top(4);
+        let zoom = format!("{}%", (self.editor.borrow().zoom() * 100.).round());
+        Flyout::row(
+            left,
+            menus::row(
+                "Zoom in",
+                Icon::Named("zoom-in-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.zoom(1.1))),
+            ),
+            32,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
+                "Zoom out",
+                Icon::Named("zoom-out-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.zoom(1. / 1.1))),
+            ),
+            32,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
+                "Reset zoom",
+                Icon::Named("zoom-original-symbolic"),
+                &zoom,
+                false,
+                run(Box::new(|a| a.zoom(0.))),
+            ),
+            32,
+            None,
+        );
+        Flyout::line(left);
+        // With a OneNote section open, the ruler's place holds the page tabs.
+        let (bar, bar_icon, bar_on) = if self.notebook.borrow().is_empty() {
+            ("Ruler", "view-paged-symbolic", self.show_ruler.get())
+        } else {
+            ("Tabs", "view-tabs-symbolic", self.show_tabs.get())
+        };
+        for (name, icon, on, action) in [
+            (bar, bar_icon, bar_on, "win.ruler"),
+            (
+                "Status bar",
+                "dialog-information-symbolic",
+                self.show_status.get(),
+                "win.status-bar",
+            ),
+            (
+                "Scroll bar",
+                "view-reveal-symbolic",
+                self.show_scroll.get(),
+                "win.scrollbar",
+            ),
+            (
+                "Ribbon",
+                "view-continuous-symbolic",
+                self.show_ribbon.get(),
+                "win.ribbon",
+            ),
+            (
+                "Dark mode",
+                "weather-clear-night-symbolic",
+                self.dark.get(),
+                "win.dark",
+            ),
+        ] {
+            let mut r = menus::row(
+                name,
+                Icon::Named(icon),
+                "",
+                false,
+                run(Box::new(move |a| {
+                    let _ = WidgetExt::activate_action(&a.window, action, None);
+                })),
+            );
+            r.detail = if on { "✓".into() } else { String::new() };
+            Flyout::row(left, r, 32, None);
+        }
+        Flyout::line(left);
+        Flyout::row(
+            left,
+            menus::row(
+                "Paragraph and tabs",
+                Icon::Named("format-justify-left-symbolic"),
+                "",
+                false,
+                run(Box::new(|a| a.paragraph_dialog())),
+            ),
+            32,
+            None,
+        );
+        for (name, icon, which) in [
+            ("Word wrap", "format-justify-fill-symbolic", "wrap"),
+            ("Measurement units", "view-paged-symbolic", "units"),
+            ("Columns", "view-dual-symbolic", "columns"),
+        ] {
+            let f2 = f.clone();
+            let me = self.weak();
+            let open: menus::Run = Rc::new(move || {
+                if let Some(a) = me.upgrade() {
+                    a.view_pane(&f2.right, which);
+                }
+            });
+            let mut r = menus::row(name, Icon::Named(icon), "›", false, open.clone());
+            r.run = open;
+            // Expanding rows keep the menu open.
+            let line = hbox(0);
+            let b = gtk::Button::new();
+            let content = hbox(6);
+            let i = super::icons::new(icon, 16);
+            i.set_size_request(26, -1);
+            content.append(&i);
+            let l = gtk::Label::new(Some(name));
+            l.add_css_class("menu-row");
+            l.set_hexpand(true);
+            l.set_xalign(0.);
+            content.append(&l);
+            let arrow = gtk::Label::new(Some("›"));
+            arrow.add_css_class("icon");
+            content.append(&arrow);
+            b.set_child(Some(&content));
+            b.set_size_request(194, 32);
+            let open = r.run.clone();
+            b.connect_clicked(move |_| open());
+            line.append(&b);
+            left.append(&line);
+        }
+        let popover = menus::shell(&self.view_button, &f.root);
+        popover.set_halign(gtk::Align::Start);
+        popover.popup();
+        if let Some(first) = f.left.first_child().and_then(|r| r.first_child()) {
+            first.grab_focus();
+        }
+    }
+    fn view_pane(self: &Rc<Self>, right: &gtk::Box, which: &str) {
+        Flyout::clear(right);
+        right.set_visible(true);
+        let me = self.weak();
+        let wrap = self.wrap.get();
+        let units = self.units.get();
+        let columns = self
+            .editor
+            .borrow()
+            .meta
+            .borrow()
+            .columns
+            .map_or(1, |c| c.count);
+        let choices: Vec<(&str, bool, menus::Run)> = match which {
+            "wrap" => ["No wrap", "Wrap to window", "Wrap to page"]
+                .into_iter()
+                .enumerate()
+                .map(|(n, name)| {
+                    let me = me.clone();
+                    (
+                        name,
+                        wrap == n as u8,
+                        Rc::new(move || {
+                            if let Some(a) = me.upgrade() {
+                                a.wrap.set(n as u8);
+                                a.apply_wrap();
+                            }
+                        }) as menus::Run,
+                    )
+                })
+                .collect(),
+            "units" => [
+                (Units::Inches, "Inches"),
+                (Units::Centimeters, "Centimeters"),
+                (Units::Points, "Points"),
+                (Units::Picas, "Picas"),
+            ]
+            .into_iter()
+            .map(|(u, name)| {
+                let me = me.clone();
+                (
+                    name,
+                    units == u,
+                    Rc::new(move || {
+                        if let Some(a) = me.upgrade() {
+                            a.units.set(u);
+                            a.ruler.queue_draw();
+                        }
+                    }) as menus::Run,
+                )
+            })
+            .collect(),
+            _ => ["One column", "Two columns", "Three columns"]
+                .into_iter()
+                .enumerate()
+                .map(|(n, name)| {
+                    let me = me.clone();
+                    (
+                        name,
+                        columns == n + 1,
+                        Rc::new(move || {
+                            if let Some(a) = me.upgrade() {
+                                let _ = WidgetExt::activate_action(
+                                    &a.window,
+                                    "win.columns",
+                                    Some(&((n + 1) as i32).to_variant()),
+                                );
+                            }
+                        }) as menus::Run,
+                    )
+                })
+                .collect(),
+        };
+        let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        spacer.set_vexpand(true);
+        right.append(&spacer);
+        let mut first = None;
+        for (name, on, run) in choices {
+            let b = Flyout::row(right, menus::row(name, Icon::None, "", on, run), 34, None);
+            b.set_size_request(192, 34);
+            first.get_or_insert(b);
+        }
+        if let Some(b) = first {
+            b.grab_focus();
+        }
+    }
+
+    // ----- actions ----------------------------------------------------------
+
+    fn actions(self: &Rc<Self>) {
+        let w = &self.window;
+        let add = |name: &str,
+                   param: Option<&glib::VariantTy>,
+                   f: Box<dyn Fn(&Rc<App>, Option<&glib::Variant>)>| {
+            let a = gio::SimpleAction::new(name, param);
+            a.connect_activate(weak_action(self, f));
+            w.add_action(&a);
+        };
+        let s = Some(glib::VariantTy::STRING);
+        let i = Some(glib::VariantTy::INT32);
+        add("new", None, Box::new(|a, _| a.request(Action::New)));
+        add("open", None, Box::new(|a, _| a.open_dialog()));
+        add(
+            "save",
+            None,
+            Box::new(|a, _| a.save_as(false, false, None, None)),
+        );
+        add(
+            "save-as",
+            s,
+            Box::new(|a, v| {
+                let f = v.and_then(|v| v.str()).unwrap_or("").to_string();
+                a.save_as(true, false, None, (!f.is_empty()).then_some(f));
+            }),
+        );
+        add(
+            "export-pdf",
+            None,
+            Box::new(|a, _| a.save_as(true, true, None, Some("pdf".into()))),
+        );
+        add("print", None, Box::new(|a, _| a.print()));
+        add("preview", None, Box::new(|a, _| a.preview()));
+        add("page-setup", None, Box::new(|a, _| a.page_setup()));
+        add("autosave", None, Box::new(|a, _| a.toggle_autosave()));
+        add("close", None, Box::new(|a, _| a.request(Action::Close)));
+        add("about", None, Box::new(|a, _| a.about()));
+        add("file-menu", None, Box::new(|a, _| a.file_flyout()));
+        add("view-menu", None, Box::new(|a, _| a.view_flyout()));
+
+        add(
+            "undo",
+            None,
+            Box::new(|a, _| {
+                a.active().undo();
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "redo",
+            None,
+            Box::new(|a, _| {
+                a.active().redo();
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "cut",
+            None,
+            Box::new(|a, _| a.active().view.emit_cut_clipboard()),
+        );
+        add(
+            "copy",
+            None,
+            Box::new(|a, _| a.active().view.emit_copy_clipboard()),
+        );
+        add("paste", None, Box::new(|a, _| a.active().paste(false)));
+        add("paste-text", None, Box::new(|a, _| a.active().paste(true)));
+        add(
+            "select-all",
+            None,
+            Box::new(|a, _| {
+                let e = a.active();
+                e.select(0, e.buffer.char_count());
+                e.view.grab_focus();
+            }),
+        );
+        add("find", None, Box::new(|a, _| a.show_find(false)));
+        add("replace", None, Box::new(|a, _| a.show_find(true)));
+        add("find-next", None, Box::new(|a, _| a.find_next(false)));
+        add("replace-one", None, Box::new(|a, _| a.find_next(true)));
+        add(
+            "replace-all",
+            None,
+            Box::new(|a, _| {
+                let n = a
+                    .editor
+                    .borrow()
+                    .replace_all(&a.search.text(), &a.replace.text());
+                a.flash(&format!("{n} replacement{}", if n == 1 { "" } else { "s" }));
+            }),
+        );
+        add(
+            "find-close",
+            None,
+            Box::new(|a, _| {
+                a.find_bar.set_reveal_child(false);
+                a.update_ribbon();
+                a.active().view.grab_focus();
+            }),
+        );
+        for (name, bit) in [
+            ("bold", BOLD),
+            ("italic", ITALIC),
+            ("underline", UNDERLINE),
+            ("strike", STRIKE),
+            ("sub", SUBSCRIPT),
+            ("super", SUPERSCRIPT),
+        ] {
+            add(
+                name,
+                None,
+                Box::new(move |a, _| {
+                    a.active().toggle(bit);
+                    a.update_ribbon();
+                }),
+            );
+        }
+        add(
+            "clear-format",
+            None,
+            Box::new(|a, _| {
+                a.active().clear_format();
+                a.update_ribbon();
+            }),
+        );
+        add("grow", None, Box::new(|a, _| a.step_size(true)));
+        add("shrink", None, Box::new(|a, _| a.step_size(false)));
+        add(
+            "heading",
+            i,
+            Box::new(|a, v| {
+                let n = v.and_then(|v| v.get::<i32>()).unwrap_or(0).clamp(0, 6) as usize;
+                a.active().heading(n);
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "align",
+            s,
+            Box::new(|a, v| {
+                a.active()
+                    .align(match v.and_then(|v| v.str()).unwrap_or("left") {
+                        "center" => 3,
+                        "right" => 2,
+                        "justify" => 4,
+                        _ => 1,
+                    });
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "bullets",
+            None,
+            Box::new(|a, _| {
+                a.active().toggle_bullets();
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "list",
+            i,
+            Box::new(|a, v| {
+                let n = v.and_then(|v| v.get::<i32>()).unwrap_or(0).clamp(0, 6) as u16;
+                a.active().list(n);
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "indent",
+            None,
+            Box::new(|a, _| {
+                a.active().indent(360);
+                a.ruler.queue_draw();
+            }),
+        );
+        add(
+            "outdent",
+            None,
+            Box::new(|a, _| {
+                a.active().indent(-360);
+                a.ruler.queue_draw();
+            }),
+        );
+        add(
+            "spacing",
+            s,
+            Box::new(|a, v| {
+                let v: f64 = v
+                    .and_then(|v| v.str())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.);
+                a.active().spacing(v);
+                a.update_ribbon();
+            }),
+        );
+        add(
+            "space-after",
+            None,
+            Box::new(|a, _| a.active().toggle_space_after()),
+        );
+        add(
+            "paragraph-dialog",
+            None,
+            Box::new(|a, _| a.paragraph_dialog()),
+        );
+        add("insert-image", None, Box::new(|a, _| a.insert_image()));
+        add(
+            "draw",
+            None,
+            Box::new(|a, _| {
+                if a.active().is_cell() {
+                    return a.flash("Place the cursor outside a table to anchor a drawing.");
+                }
+                let me = Rc::downgrade(a);
+                dialogs::draw(a.window.upcast_ref(), move |png| {
+                    let Some(app) = me.upgrade() else { return };
+                    match crate::pages::picture(png, false) {
+                        Ok(p) => {
+                            app.active().insert_picture(p);
+                        }
+                        Err(e) => app.message(&e),
+                    }
+                });
+            }),
+        );
+        add("font-dialog", None, Box::new(|a, _| a.font_dialog()));
+        add(
+            "insert-date",
+            None,
+            Box::new(|a, _| {
+                let d = crate::tools::dates()[0].clone();
+                a.active().insert_text(&d);
+            }),
+        );
+        add("insert-link", None, Box::new(|a, _| a.link_dialog()));
+        add(
+            "insert-rule",
+            None,
+            Box::new(|a, _| {
+                if !a.active().insert_rule() {
+                    a.flash("Insert horizontal lines outside tables.");
+                }
+            }),
+        );
+        add(
+            "table",
+            s,
+            Box::new(|a, v| {
+                let cmd = v.and_then(|v| v.str()).unwrap_or("").to_string();
+                if let Err(e) = a.editor.borrow().table_action(&cmd) {
+                    a.flash(&e);
+                }
+            }),
+        );
+        add(
+            "picture",
+            s,
+            Box::new(|a, v| {
+                let cmd = v.and_then(|v| v.str()).unwrap_or("").to_string();
+                a.picture_action(&cmd);
+            }),
+        );
+        add("object", None, Box::new(|a, _| a.browse_object()));
+        add("zoom-in", None, Box::new(|a, _| a.zoom(1.1)));
+        add("zoom-out", None, Box::new(|a, _| a.zoom(1. / 1.1)));
+        add("zoom-reset", None, Box::new(|a, _| a.zoom(0.)));
+        add(
+            "status-bar",
+            None,
+            Box::new(|a, _| {
+                a.show_status.set(!a.show_status.get());
+                a.status_bar.set_visible(a.show_status.get());
+                if a.show_status.get() {
+                    a.toast.set_reveal_child(false);
+                }
+                a.update();
+            }),
+        );
+        add(
+            "ribbon",
+            None,
+            Box::new(|a, _| {
+                a.show_ribbon.set(!a.show_ribbon.get());
+                a.ribbon.root.set_visible(a.show_ribbon.get());
+                if let Some(c) = a.fold_button.child() {
+                    super::icons::set(
+                        &c,
+                        if a.show_ribbon.get() {
+                            "pan-up-symbolic"
+                        } else {
+                            "pan-down-symbolic"
+                        },
+                    );
+                }
+            }),
+        );
+        add(
+            "ruler",
+            None,
+            Box::new(|a, _| {
+                if a.notebook.borrow().is_empty() {
+                    a.show_ruler.set(!a.show_ruler.get());
+                } else {
+                    a.show_tabs.set(!a.show_tabs.get());
+                }
+                a.show_bars();
+            }),
+        );
+        add("page-next", None, Box::new(|a, _| a.step_page(true)));
+        add("page-previous", None, Box::new(|a, _| a.step_page(false)));
+        self.show_bars();
+        add(
+            "scrollbar",
+            None,
+            Box::new(|a, _| {
+                a.show_scroll.set(!a.show_scroll.get());
+                a.holder.set_overlay_scrolling(!a.show_scroll.get());
+                a.holder.set_policy(
+                    gtk::PolicyType::Automatic,
+                    if a.show_scroll.get() {
+                        gtk::PolicyType::Always
+                    } else {
+                        gtk::PolicyType::External
+                    },
+                );
+            }),
+        );
+        add(
+            "dark",
+            None,
+            Box::new(|a, _| {
+                let on = !a.dark.get();
+                a.dark.set(on);
+                style::set_dark(on);
+                if on {
+                    a.window.add_css_class("wordpad-dark");
+                } else {
+                    a.window.remove_css_class("wordpad-dark");
+                }
+                a.editor.borrow().set_dark(on);
+                a.ribbon.root.queue_draw();
+                let mut c = a.ribbon.root.first_child();
+                while let Some(w) = c {
+                    if let Some(x) = w.first_child() {
+                        x.queue_draw();
+                        let mut y = x.first_child();
+                        while let Some(z) = y {
+                            z.queue_draw();
+                            y = z.next_sibling();
+                        }
+                    }
+                    c = w.next_sibling();
+                }
+                a.ruler.queue_draw();
+            }),
+        );
+        add(
+            "wrap",
+            s,
+            Box::new(|a, v| {
+                a.wrap
+                    .set(match v.and_then(|v| v.str()).unwrap_or("window") {
+                        "none" => 0,
+                        "page" => 2,
+                        _ => 1,
+                    });
+                a.apply_wrap();
+            }),
+        );
+        add(
+            "columns",
+            i,
+            Box::new(|a, v| {
+                let n = v.and_then(|v| v.get::<i32>()).unwrap_or(1).clamp(1, 3) as usize;
+                {
+                    let e = a.editor.borrow();
+                    e.meta.borrow_mut().columns = Some(crate::layout::Columns::new(n, 360));
+                    e.set_dirty(true);
+                }
+                a.preview();
+            }),
+        );
+        add(
+            "context-menu",
+            None,
+            Box::new(|a, _| {
+                let e = a.active();
+                let rect = e
+                    .view
+                    .iter_location(&e.buffer.iter_at_mark(&e.buffer.get_insert()));
+                let (x, y) = e.view.buffer_to_window_coords(
+                    gtk::TextWindowType::Widget,
+                    rect.x(),
+                    rect.y() + rect.height(),
+                );
+                a.context_menu(&e, x as f64, y as f64);
+            }),
+        );
+
+        let app = self.window.application().unwrap();
+        for (action, keys) in [
+            ("win.new", &["<Ctrl>n"][..]),
+            ("win.open", &["<Ctrl>o"]),
+            ("win.save", &["<Ctrl>s"]),
+            ("win.save-as::", &["<Ctrl><Shift>s"]),
+            ("win.print", &["<Ctrl>p"]),
+            ("win.preview", &["<Ctrl><Shift>p"]),
+            ("win.close", &["<Ctrl>w"]),
+            ("win.undo", &["<Ctrl>z"]),
+            ("win.redo", &["<Ctrl>y", "<Ctrl><Shift>z"]),
+            ("win.paste-text", &["<Ctrl><Shift>v"]),
+            ("win.find", &["<Ctrl>f"]),
+            ("win.replace", &["<Ctrl>h"]),
+            ("win.bold", &["<Ctrl>b"]),
+            ("win.italic", &["<Ctrl>i"]),
+            ("win.underline", &["<Ctrl>u"]),
+            ("win.font-dialog", &["<Ctrl>d"]),
+            ("win.align::left", &["<Ctrl>l"]),
+            ("win.align::center", &["<Ctrl>e"]),
+            ("win.align::right", &["<Ctrl>r"]),
+            ("win.align::justify", &["<Ctrl>j"]),
+            ("win.spacing::1.0", &["<Ctrl>1"]),
+            ("win.spacing::1.5", &["<Ctrl>5"]),
+            ("win.spacing::2.0", &["<Ctrl>2"]),
+            ("win.grow", &["<Ctrl>bracketright"]),
+            ("win.shrink", &["<Ctrl>bracketleft"]),
+            ("win.insert-link", &["<Ctrl>k"]),
+            ("win.insert-date", &["<Ctrl><Shift>d"]),
+            ("win.ribbon", &["<Ctrl>F1"]),
+            ("win.context-menu", &["<Shift>F10", "Menu"]),
+            (
+                "win.zoom-in",
+                &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
+            ),
+            ("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]),
+            ("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]),
+            ("win.page-next", &["<Ctrl>Page_Down"]),
+            ("win.page-previous", &["<Ctrl>Page_Up"]),
+        ] {
+            app.set_accels_for_action(action, keys);
+        }
+    }
+
+    fn connect_window(self: &Rc<Self>, hover: ribbon::Hover) {
+        let me = Rc::downgrade(self);
+        self.window.connect_close_request(move |_| {
+            let Some(app) = me.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if app.closing.get() {
+                return glib::Propagation::Proceed;
+            }
+            app.request(Action::Close);
+            glib::Propagation::Stop
+        });
+        let me = Rc::downgrade(self);
+        self.file_button.connect_clicked(move |_| {
+            if let Some(a) = me.upgrade() {
+                a.file_flyout();
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.view_button.connect_clicked(move |_| {
+            if let Some(a) = me.upgrade() {
+                a.view_flyout();
+            }
+        });
+        for (w, id) in [
+            (self.file_button.clone().upcast::<gtk::Widget>(), "file"),
+            (self.view_button.clone().upcast(), "view"),
+            (self.fold_button.clone().upcast(), "fold"),
+            (self.preview_button.clone().upcast(), "preview"),
+        ] {
+            let motion = gtk::EventControllerMotion::new();
+            let h = hover.clone();
+            motion.connect_enter(move |_, _, _| h(ribbon::help(id)));
+            let h = hover.clone();
+            motion.connect_leave(move |_| h(""));
+            w.add_controller(motion);
+        }
+        // Find bar keys: Enter finds or replaces, Tab switches fields, Esc closes.
+        let me = Rc::downgrade(self);
+        self.search.connect_activate(move |_| {
+            if let Some(app) = me.upgrade() {
+                app.find_next(false);
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.replace.connect_activate(move |_| {
+            if let Some(app) = me.upgrade() {
+                app.find_next(true);
+            }
+        });
+        for entry in [&self.search, &self.replace] {
+            let keys = gtk::EventControllerKey::new();
+            let me = Rc::downgrade(self);
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    if let Some(app) = me.upgrade() {
+                        let _ = WidgetExt::activate_action(&app.window, "win.find-close", None);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            entry.add_controller(keys);
+        }
+        // Drop one file onto the window to open it.
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let me = Rc::downgrade(self);
+        drop.connect_drop(move |_, value, _, _| {
+            let Some(app) = me.upgrade() else {
+                return false;
+            };
+            let Ok(list) = value.get::<gdk::FileList>() else {
+                return false;
+            };
+            let Some(file) = list.files().first().cloned() else { return false };
+            match file.path() {
+                Some(path) => app.request(Action::Open(path)),
+                None => app.message("Wordpad++ opens files on this computer and on mounted drives. Copy the file to a local folder first."),
+            }
+            true
+        });
+        self.window.add_controller(drop);
+        // Ctrl+wheel zooms.
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let me = Rc::downgrade(self);
+        scroll.connect_scroll(move |c, _, dy| {
+            if !c
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(app) = me.upgrade() {
+                app.zoom(if dy < 0. { 1.1 } else { 1. / 1.1 });
+            }
+            glib::Propagation::Stop
+        });
+        self.holder.add_controller(scroll);
+        // The ruler: draw ticks and the indent marker; click to set the indent.
+        let me = Rc::downgrade(self);
+        self.ruler.set_draw_func(move |area, cr, w, h| {
+            if let Some(app) = me.upgrade() {
+                app.draw_ruler(area, cr, w, h);
+            }
+        });
+        let click = gtk::GestureClick::new();
+        let me = Rc::downgrade(self);
+        click.connect_pressed(move |_, _, x, _| {
+            if let Some(app) = me.upgrade() {
+                app.ruler_click(x);
+            }
+        });
+        self.ruler.add_controller(click);
+        // Right-click menus in the document.
+        let me = Rc::downgrade(self);
+        crate::edit::set_context_menu(move |e, x, y| {
+            if let Some(app) = me.upgrade() {
+                app.context_menu(e, x, y);
+            }
+        });
+    }
+
+    fn context_menu(self: &Rc<Self>, e: &Editor, x: f64, y: f64) {
+        let me = self.weak();
+        let act = |name: &'static str| {
+            let me = me.clone();
+            move || {
+                if let Some(a) = me.upgrade() {
+                    let _ = WidgetExt::activate_action(&a.window, name, None);
+                }
+            }
+        };
+        let has_selection = e.buffer.has_selection();
+        let rows = vec![
+            enabled(
+                item("Undo", Icon::Named("edit-undo-symbolic"), act("win.undo")),
+                e.can_undo(),
+            ),
+            enabled(
+                item("Redo", Icon::Named("edit-redo-symbolic"), act("win.redo")),
+                e.can_redo(),
+            ),
+            Entry::Line,
+            enabled(
+                item("Cut", Icon::Named("edit-cut-symbolic"), act("win.cut")),
+                has_selection,
+            ),
+            enabled(
+                item("Copy", Icon::Named("edit-copy-symbolic"), act("win.copy")),
+                has_selection,
+            ),
+            item(
+                "Paste",
+                Icon::Named("edit-paste-symbolic"),
+                act("win.paste"),
+            ),
+            item(
+                "Select all",
+                Icon::Named("edit-select-all-symbolic"),
+                act("win.select-all"),
+            ),
+            Entry::Line,
+            item(
+                "Find and replace…",
+                Icon::Named("edit-find-symbolic"),
+                act("win.find"),
+            ),
+            item(
+                "Font…",
+                Icon::Named("font-select-symbolic"),
+                act("win.font-dialog"),
+            ),
+            item(
+                "Link…",
+                Icon::Named("insert-link-symbolic"),
+                act("win.insert-link"),
+            ),
+            enabled(
+                item("Horizontal line", Icon::Rule, act("win.insert-rule")),
+                !e.is_cell(),
+            ),
+        ];
+        menus::popup(&e.view, rows, Some((x, y)), false);
+    }
+
+    // ----- ruler ------------------------------------------------------------
+
+    /// Ruler origin in ruler coordinates: the start of a paragraph's text.
+    fn ruler_origin(&self) -> f64 {
+        let e = self.editor.borrow();
+        let base = e.base_margin() as f64;
+        e.view
+            .compute_point(&self.ruler, &gtk::graphene::Point::new(0., 0.))
+            .map_or(18. + base, |p| p.x() as f64 + base)
+    }
+    fn draw_ruler(&self, _area: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: i32, _h: i32) {
+        let p = style::palette();
+        let set = |c: u32| {
+            let (r, g, b) = style::rgb(c);
+            cr.set_source_rgb(r, g, b);
+        };
+        let zoom = self.editor.borrow().zoom();
+        let step = 96. * zoom;
+        let (major, ticks, label) = match self.units.get() {
+            Units::Centimeters => (step / 2.54, 5, 1),
+            Units::Points => (step / 2., 4, 36),
+            Units::Picas => (step / 2., 3, 3),
+            Units::Inches => (step, 8, 1),
+        };
+        let origin = self.ruler_origin();
+        let layout = pangocairo::functions::create_layout(cr);
+        let mut desc = pango::FontDescription::new();
+        desc.set_absolute_size(11. * pango::SCALE as f64);
+        layout.set_font_description(Some(&desc));
+        let count = (((w as f64 - origin - 18.) * ticks as f64 / major) as i32).max(0);
+        for i in 0..=count {
+            let x = (origin + i as f64 * major / ticks as f64).round();
+            if i % ticks == 0 {
+                layout.set_text(&(i / ticks * label).to_string());
+                let (lw, lh) = layout.pixel_size();
+                set(p.dim);
+                cr.move_to(x - lw as f64 / 2., (21 - lh) as f64 / 2.);
+                pangocairo::functions::show_layout(cr, &layout);
+            } else {
+                let k = if i * 2 % ticks == 0 { 8. } else { 4. };
+                set(p.line);
+                cr.rectangle(x, 21. - k, 1., k);
+                let _ = cr.fill();
+            }
+        }
+        // The current paragraph's left indent.
+        let (l, _) = self.active().layout();
+        let start = (l.left + l.first).max(0) as f64 * step / 1440.;
+        set(p.accent);
+        let x = origin - 3. + start.min(w as f64 - origin - 18.);
+        let r = 2.;
+        let (y, wd, ht) = (15., 7., 9.);
+        cr.new_sub_path();
+        cr.arc(x + wd - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.);
+        cr.arc(x + wd - r, y + ht - r, r, 0., std::f64::consts::FRAC_PI_2);
+        cr.arc(
+            x + r,
+            y + ht - r,
+            r,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        );
+        cr.arc(
+            x + r,
+            y + r,
+            r,
+            std::f64::consts::PI,
+            1.5 * std::f64::consts::PI,
+        );
+        cr.close_path();
+        let _ = cr.fill();
+    }
+    fn ruler_click(&self, x: f64) {
+        if self.busy.get().is_some() {
+            return;
+        }
+        let zoom = self.editor.borrow().zoom();
+        let step = 96. * zoom;
+        let unit = match self.units.get() {
+            Units::Centimeters => 1440. / 2.54 / 5.,
+            Units::Picas => 240.,
+            _ => 180.,
+        };
+        let twips = (x - self.ruler_origin()).max(0.) * 1440. / step;
+        let value = ((twips / unit).round() * unit).round() as i32;
+        self.active().set_start_indent(value);
+        self.ruler.queue_draw();
+    }
+
+    // ----- editor -----------------------------------------------------------
+
+    fn active(&self) -> Editor {
+        self.editor.borrow().active()
+    }
+    fn attach(self: &Rc<Self>, e: Editor) {
+        let zoom = self.editor.borrow().zoom();
+        e.set_zoom(zoom);
+        e.set_dark(self.dark.get());
+        let me = Rc::downgrade(self);
+        e.on_change(move || {
+            if let Some(app) = me.upgrade() {
+                app.changed();
+            }
+        });
+        let me = Rc::downgrade(self);
+        e.on_cursor(move || {
+            if let Some(app) = me.upgrade() {
+                app.update_ribbon();
+                app.update_line();
+                app.ruler.queue_draw();
+            }
+        });
+        self.holder.set_child(Some(&e.view));
+        self.editor.replace(e.clone());
+        self.apply_wrap();
+        match e.header() {
+            Some((text, align)) => {
+                self.header_summary.set_text(&text);
+                self.header_summary.set_xalign(match align {
+                    2 => 1.,
+                    3 => 0.5,
+                    _ => 0.,
+                });
+                self.header_summary.set_visible(true);
+            }
+            None => self.header_summary.set_visible(false),
+        }
+        e.view.grab_focus();
+    }
+    fn changed(self: &Rc<Self>) {
+        if self.dirty() {
+            self.schedule_draft();
+        }
+        self.update();
+    }
+    fn apply_wrap(&self) {
+        let e = self.editor.borrow();
+        let view: &gtk::TextView = e.view.upcast_ref();
+        match self.wrap.get() {
+            0 => {
+                view.set_wrap_mode(gtk::WrapMode::None);
+                view.set_size_request(-1, -1);
+                view.set_halign(gtk::Align::Fill);
+            }
+            2 => {
+                // Wrap to the printable width of a Letter page at this zoom.
+                view.set_wrap_mode(gtk::WrapMode::WordChar);
+                let width = (634. * e.zoom()) as i32;
+                view.set_size_request(width + 2 * e.base_margin(), -1);
+                view.set_halign(gtk::Align::Start);
+            }
+            _ => {
+                view.set_wrap_mode(gtk::WrapMode::WordChar);
+                view.set_size_request(-1, -1);
+                view.set_halign(gtk::Align::Fill);
+            }
+        }
+    }
+    fn zoom(&self, factor: f64) {
+        let e = self.editor.borrow();
+        let z = if factor == 0. {
+            1.
+        } else {
+            (e.zoom() * factor).clamp(0.25, 5.)
+        };
+        e.set_zoom(z);
+        drop(e);
+        self.apply_wrap();
+        self.ruler.queue_draw();
+        self.update();
+    }
+    fn step_size(&self, grow: bool) {
+        let e = self.active();
+        let current = e.format().0.size / 20;
+        let next = if grow {
+            SIZES
+                .iter()
+                .copied()
+                .find(|n| *n > current)
+                .unwrap_or(current + 2)
+        } else {
+            SIZES
+                .iter()
+                .rev()
+                .copied()
+                .find(|n| *n < current)
+                .unwrap_or(current - 1)
+        };
+        e.set_size(next.clamp(1, 1638) as f64);
+        self.update_ribbon();
+    }
+
+    fn name(&self) -> String {
+        if let Some(p) = self.autosave.recovered.borrow().as_ref() {
+            return format!(
+                "Recovered copy of {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        self.path
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+    fn update(&self) {
+        let e = self.editor.borrow().clone();
+        let title = format!(
+            "{}{}{}  —  Wordpad++",
+            if self.dirty() { "*" } else { "" },
+            self.name(),
+            if self.autosave.failed.get() {
+                "  ·  Auto save failed"
+            } else {
+                ""
+            }
+        );
+        self.title.set_text(&title);
+        self.window.set_title(Some(&title));
+        if self.status_bar.is_visible() {
+            let text = e.visible_text();
+            let words = text.split_whitespace().count();
+            let chars = text
+                .chars()
+                .filter(|c| *c != '\u{fffc}' && *c != '\n' && *c != '\r')
+                .count();
+            self.stats.set_text(&format!(
+                "{} word{}      ·      {} character{}",
+                words,
+                if words == 1 { "" } else { "s" },
+                chars,
+                if chars == 1 { "" } else { "s" }
+            ));
+            self.zoom_label
+                .set_text(&format!("{}%", (e.zoom() * 100.).round()));
+            self.preview_button.set_visible(self.window.width() >= 740);
+            self.update_line();
+            self.update_status();
+        }
+        self.update_ribbon();
+    }
+    fn update_line(&self) {
+        if !self.status_bar.is_visible() {
+            return;
+        }
+        let e = self.active();
+        let it = e.buffer.iter_at_mark(&e.buffer.get_insert());
+        self.line_label.set_text(&format!("Ln {}", it.line() + 1));
+    }
+    /// The right side of the status bar: progress, a note, help for the tool
+    /// under the pointer, or the document type.
+    fn update_status(&self) {
+        let text = if let Some(task) = self.busy.get() {
+            task.to_string()
+        } else if !self.note.borrow().is_empty() {
+            self.note.borrow().clone()
+        } else if !self.hover.borrow().is_empty() {
+            self.hover.borrow().to_string()
+        } else {
+            self.path
+                .borrow()
+                .as_deref()
+                .map(extension)
+                .unwrap_or_else(|| "New document".into())
+                .to_uppercase()
+        };
+        self.status.set_text(&text);
+    }
+    fn update_ribbon(&self) {
+        let e = self.active();
+        let r = &self.ribbon;
+        let (font, same) = e.format();
+        for (name, bit) in [
+            ("bold", BOLD),
+            ("italic", ITALIC),
+            ("underline", UNDERLINE),
+            ("strike", STRIKE),
+            ("sub", SUBSCRIPT),
+            ("super", SUPERSCRIPT),
+        ] {
+            r.set_active(name, e.active_effect(bit));
+        }
+        let (layout, same_layout) = e.layout();
+        r.set_active("list", same_layout && layout.list != 0);
+        r.set_active("find", self.find_bar.reveals_child());
+        r.font.set_text(if same { &font.face } else { "Mixed" });
+        let pt = font.size as f64 / 20.;
+        r.size.set_text(&if !same {
+            "—".to_string()
+        } else if pt.fract() == 0. {
+            format!("{}", pt as i32)
+        } else {
+            format!("{pt}")
+        });
+        let busy = self.busy.get().is_some();
+        r.set_enabled("undo", e.can_undo());
+        r.set_enabled("redo", e.can_redo());
+        for name in ["undo", "redo"] {
+            if let Some(a) = self
+                .window
+                .lookup_action(name)
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            {
+                a.set_enabled(if name == "undo" {
+                    e.can_undo()
+                } else {
+                    e.can_redo()
+                });
+            }
+        }
+        for name in [
+            "save",
+            "save-as",
+            "export-pdf",
+            "print",
+            "preview",
+            "new",
+            "open",
+        ] {
+            if let Some(a) = self
+                .window
+                .lookup_action(name)
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            {
+                a.set_enabled(!busy);
+            }
+        }
+    }
+    /// Show a short note in the status bar, or over the page when the
+    /// status bar is hidden.
+    fn flash(&self, note: &str) {
+        self.note.replace(note.into());
+        if !self.status_bar.is_visible() {
+            self.toast_label.set_text(note);
+            self.toast.set_reveal_child(true);
+        }
+        if let Some(id) = self.note_timer.take() {
+            id.remove();
+        }
+        let me = self.weak();
+        let id = glib::timeout_add_seconds_local_once(4, move || {
+            if let Some(app) = me.upgrade() {
+                app.note_timer.take();
+                app.note.borrow_mut().clear();
+                app.toast.set_reveal_child(false);
+                app.update_status();
+            }
+        });
+        self.note_timer.replace(Some(id));
+        self.update_status();
+    }
+    fn weak(&self) -> Weak<App> {
+        self.me.borrow().clone()
+    }
+    fn message(&self, text: &str) {
+        dialogs::message(self.window.upcast_ref(), text, None);
+    }
+
+    // ----- find -------------------------------------------------------------
+
+    fn show_find(&self, replace: bool) {
+        self.find_bar.set_reveal_child(true);
+        let e = self.active();
+        if let Some((a, b)) = e.buffer.selection_bounds() {
+            let t = e.buffer.text(&a, &b, false);
+            if !t.contains('\n') && !t.contains('\u{2028}') && t.len() < 200 {
+                self.search.set_text(&t);
+            }
+        }
+        if replace && !self.search.text().is_empty() {
+            self.replace.grab_focus();
+        } else {
+            self.search.grab_focus();
+        }
+        self.update_ribbon();
+    }
+    fn find_next(&self, replace: bool) {
+        let needle = self.search.text();
+        if needle.is_empty() {
+            return;
+        }
+        let e = self.editor.borrow().clone();
+        let value = self.replace.text();
+        if !e.find(&needle, replace.then_some(value.as_str())) {
+            self.flash("No matches found.");
+        }
+    }
+    // ----- files ------------------------------------------------------------
+
+    fn open_dialog(self: &Rc<Self>) {
+        #[allow(deprecated)]
+        let d = gtk::FileChooserNative::new(
+            Some("Open"),
+            Some(&self.window),
+            gtk::FileChooserAction::Open,
+            Some("_Open"),
+            Some("_Cancel"),
+        );
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, *.one, text files)"));
+        for ext in ["docx", "odt", "rtf", "txt", "one"] {
+            all.add_suffix(ext);
+        }
+        for mime in [
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.oasis.opendocument.text",
+            "application/rtf",
+            "text/rtf",
+            "text/plain",
+            "application/onenote",
+            "application/msonenote",
+        ] {
+            all.add_mime_type(mime);
+        }
+        d.add_filter(&all);
+        for (ext, name) in [
+            ("docx", "Word Document (*.docx)"),
+            ("odt", "OpenDocument Text (*.odt)"),
+            ("rtf", "Rich Text Format (*.rtf)"),
+            ("txt", "Plain text (*.txt)"),
+            ("one", "OneNote section (*.one)"),
+        ] {
+            let f = gtk::FileFilter::new();
+            f.set_name(Some(name));
+            f.add_suffix(ext);
+            d.add_filter(&f);
+        }
+        let any = gtk::FileFilter::new();
+        any.set_name(Some("All files"));
+        any.add_pattern("*");
+        d.add_filter(&any);
+        d.set_filter(&all);
+        // Start in the folder of the current or most recent document, or in
+        // the Documents folder.
+        let folder = self
+            .path
+            .borrow()
+            .as_ref()
+            .or(self.recent.borrow().paths.first())
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| p.is_dir())
+            .or_else(|| glib::user_special_dir(glib::UserDirectory::Documents).filter(|p| p.is_dir()))
+            .unwrap_or_else(glib::home_dir);
+        let _ = d.set_current_folder(Some(&gio::File::for_path(folder)));
+        let me = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            if r == gtk::ResponseType::Accept {
+                if let (Some(app), Some(file)) = (me.upgrade(), d.file()) {
+                    match file.path() {
+                        Some(path) => app.request(Action::Open(path)),
+                        None => app.message(&format!(
+                            "Wordpad++ opens files on this computer and on mounted drives. Copy {} to a local folder first.",
+                            file.uri()
+                        )),
+                    }
+                }
+            }
+            d.destroy();
+        });
+        d.show();
+        DIALOGS.with(|v| v.borrow_mut().push(d.upcast()));
+    }
+    fn save_dialog(
+        self: &Rc<Self>,
+        pdf: bool,
+        format: Option<String>,
+        done: impl Fn(PathBuf) + 'static,
+    ) {
+        #[allow(deprecated)]
+        let d = gtk::FileChooserNative::new(
+            Some(if pdf { "Export PDF" } else { "Save as" }),
+            Some(&self.window),
+            gtk::FileChooserAction::Save,
+            Some(if pdf { "_Export" } else { "_Save" }),
+            Some("_Cancel"),
+        );
+        let current = self.path.borrow().clone();
+        let stem = current
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into());
+        let current_ext = current
+            .as_deref()
+            .map(|p| self.format_of(p))
+            .filter(|e| FORMATS.iter().any(|f| f.0 == e));
+        let ext = format
+            .clone()
+            .or(current_ext)
+            .unwrap_or_else(|| "odt".into());
+        let mut filters = vec![];
+        if pdf {
+            let f = gtk::FileFilter::new();
+            f.set_name(Some("PDF document (*.pdf)"));
+            f.add_suffix("pdf");
+            d.add_filter(&f);
+            filters.push(("pdf", f));
+        } else {
+            for (e, name) in FORMATS {
+                let f = gtk::FileFilter::new();
+                f.set_name(Some(name));
+                f.add_suffix(e);
+                d.add_filter(&f);
+                if e == ext {
+                    d.set_filter(&f);
+                }
+                filters.push((e, f));
+            }
+        }
+        d.set_current_name(&format!("{stem}.{}", if pdf { "pdf" } else { &ext }));
+        if let Some(dir) = current.as_ref().and_then(|p| p.parent()) {
+            let _ = d.set_current_folder(Some(&gio::File::for_path(dir)));
+        }
+        d.connect_response(move |d, r| {
+            if r == gtk::ResponseType::Accept {
+                if let Some(mut path) = d.file().and_then(|f| f.path()) {
+                    let chosen = d
+                        .filter()
+                        .and_then(|f| filters.iter().find(|(_, g)| *g == f).map(|v| v.0))
+                        .unwrap_or(if pdf { "pdf" } else { "odt" });
+                    let known = ["odt", "docx", "rtf", "txt", "pdf"];
+                    if !known.contains(&extension(&path).as_str())
+                        || (pdf && extension(&path) != "pdf")
+                    {
+                        let mut name = path.file_name().unwrap_or_default().to_os_string();
+                        name.push(format!(".{chosen}"));
+                        path.set_file_name(name);
+                    }
+                    done(path);
+                }
+            }
+            d.destroy();
+        });
+        d.show();
+        DIALOGS.with(|v| v.borrow_mut().push(d.upcast()));
+    }
+
+    fn launch(
+        self: &Rc<Self>,
+        path: PathBuf,
+        task: Task,
+        data: Option<Content>,
+        source: Option<Arc<preserve::Source>>,
+    ) {
+        self.busy.set(Some(match task {
+            Task::Read => "Opening…",
+            Task::Pdf => "Exporting…",
+            Task::Write(_) => "Saving…",
+        }));
+        self.editor.borrow().view.set_sensitive(false);
+        self.update_status();
+        self.update_ribbon();
+        let target = path.clone();
+        let ext = self.format_of(&path);
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || -> Result<Outcome> {
+                match data {
+                    None => super::open::open_any(&target).map(|o| match o {
+                        super::open::Opened::File(c, b, k) => Outcome::Open(c, b, k),
+                        super::open::Opened::Notebook(pages) => Outcome::Notebook(pages),
+                    }),
+                    Some(content) => {
+                        if let (Some(source), Content::Document(doc)) = (source, &content) {
+                            if source.ext == ext {
+                                let Some(bytes) = source.save(doc) else {
+                                    return Ok(Outcome::ConfirmRebuild(content));
+                                };
+                                super::open::write_package(&target, &ext, &bytes)?;
+                                return Ok(Outcome::Saved { preserved: true });
+                            }
+                        }
+                        super::open::save(&target, &ext, content)?;
+                        Ok(Outcome::Saved { preserved: false })
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()));
+            if let Some(app) = me.upgrade() {
+                app.finish(path, task, result);
+            }
+        });
+    }
+    fn finish(self: &Rc<Self>, path: PathBuf, task: Task, result: Result<Outcome>) {
+        self.busy.set(None);
+        self.editor.borrow().view.set_sensitive(true);
+        let mut then = None;
+        match result {
+            Err(err) => self.message(&err),
+            Ok(Outcome::Open(content, bytes, kind)) => {
+                self.kind.replace(kind);
+                self.install(Some(path), content, bytes)
+            }
+            Ok(Outcome::Notebook(pages)) => self.install_notebook(path, pages),
+            Ok(Outcome::ConfirmRebuild(content)) => {
+                let me = Rc::downgrade(self);
+                let content = RefCell::new(Some(content));
+                let task = RefCell::new(Some(task));
+                dialogs::ask(
+                    self.window.upcast_ref(),
+                    "Save a simplified document?",
+                    Some("These changes require rebuilding the document. Advanced layout, images, embedded objects, comments, and other unsupported content may be lost. Choose No to cancel and use Save As to keep the original."),
+                    &["Yes", "No"],
+                    1,
+                    move |r| {
+                        if let (Some(app), Some(0)) = (me.upgrade(), r) {
+                            if let (Some(c), Some(t)) = (content.take(), task.take()) {
+                                app.launch(path.clone(), t, Some(c), None);
+                            }
+                        }
+                    },
+                );
+                self.update();
+                return;
+            }
+            Ok(Outcome::Saved { preserved }) => match task {
+                Task::Write(action) => {
+                    self.recent.borrow_mut().remember(&path);
+                    self.reset_draft(Some(&path));
+                    let kind = self.format_of(&path);
+                    self.kind.replace(kind);
+                    self.path.replace(Some(path));
+                    if preserved {
+                        self.flash("Saved with original layout");
+                    } else {
+                        self.source.take();
+                    }
+                    self.set_clean();
+                    then = action;
+                }
+                Task::Pdf => self.flash("PDF exported"),
+                Task::Read => {}
+            },
+        }
+        self.active().view.grab_focus();
+        self.update();
+        if let Some(action) = then {
+            self.perform(action);
+        }
+    }
+    fn install(self: &Rc<Self>, path: Option<PathBuf>, data: Content, bytes: Option<Vec<u8>>) {
+        let e = match Editor::new(data) {
+            Ok(e) => e,
+            Err(err) => return self.message(&err),
+        };
+        self.leave_notebook();
+        self.attach(e.clone());
+        self.find_bar.set_reveal_child(false);
+        self.note.borrow_mut().clear();
+        if e.has_layout() {
+            self.flash("Use File → Print → Page preview to see the page layout.");
+        }
+        self.source.replace(bytes.map(|bytes| {
+            let ext = self.kind.borrow().clone();
+            Arc::new(preserve::Source {
+                ext,
+                bytes,
+                baseline: Some(e.document()),
+            })
+        }));
+        if let Some(p) = &path {
+            self.recent.borrow_mut().remember(p);
+        }
+        self.reset_draft(path.as_deref());
+        self.path.replace(path);
+        self.update();
+    }
+    /// The format a file is saved in: its extension if the editor knows it,
+    /// otherwise the format the open file was read as, otherwise plain text.
+    fn format_of(&self, path: &Path) -> String {
+        let e = extension(path);
+        if super::open::known(&e) || e == "pdf" {
+            e
+        } else if self.path.borrow().as_deref() == Some(path) {
+            self.kind.borrow().clone()
+        } else {
+            "txt".into()
+        }
+    }
+    fn capture(&self, ext: &str) -> Result<Content> {
+        let pages = self.notebook.borrow();
+        if pages.is_empty() {
+            return self.editor.borrow().export_for(ext);
+        }
+        // A OneNote section is saved as one document, a page per page.
+        let docs: Vec<_> = pages
+            .iter()
+            .map(|p| {
+                p.editor
+                    .as_ref()
+                    .map(Editor::document)
+                    .unwrap_or_else(|| p.blocks.clone())
+            })
+            .collect();
+        Ok(crate::edit::content_for(super::onenote::combine(&docs), ext))
+    }
+    /// Unsaved changes in the document, or in any OneNote page.
+    fn dirty(&self) -> bool {
+        self.editor.borrow().dirty()
+            || self
+                .notebook
+                .borrow()
+                .iter()
+                .any(|p| p.editor.as_ref().is_some_and(Editor::dirty))
+    }
+    fn set_clean(&self) {
+        self.editor.borrow().set_dirty(false);
+        for p in self.notebook.borrow().iter() {
+            if let Some(e) = &p.editor {
+                e.set_dirty(false);
+            }
+        }
+    }
+
+    // ----- OneNote pages ------------------------------------------------------
+
+    fn install_notebook(self: &Rc<Self>, path: PathBuf, pages: Vec<super::onenote::Page>) {
+        let mut list: Vec<NotePage> = pages
+            .into_iter()
+            .map(|p| NotePage {
+                title: p.title,
+                level: p.level,
+                blocks: p.blocks,
+                editor: None,
+            })
+            .collect();
+        let Some(first) = list.first_mut() else { return };
+        let e = match Editor::new(Content::Document(first.blocks.clone())) {
+            Ok(e) => e,
+            Err(err) => return self.message(&err),
+        };
+        first.editor = Some(e.clone());
+        self.leave_notebook();
+        self.notebook.replace(list);
+        self.page.set(0);
+        self.attach(e);
+        self.find_bar.set_reveal_child(false);
+        self.note.borrow_mut().clear();
+        self.source.replace(None);
+        self.kind.replace("one".into());
+        self.recent.borrow_mut().remember(&path);
+        self.reset_draft(Some(&path));
+        self.path.replace(Some(path));
+        self.build_tabs();
+        self.show_bars();
+        let count = self.notebook.borrow().len();
+        if count > 1 {
+            self.flash(&format!("{count} OneNote pages. Choose a tab to switch pages."));
+        }
+        self.update();
+    }
+    fn leave_notebook(&self) {
+        self.notebook.borrow_mut().clear();
+        self.page.set(0);
+        while let Some(c) = self.tab_row.first_child() {
+            self.tab_row.remove(&c);
+        }
+        self.show_bars();
+    }
+    /// Shows the ruler, or the page tabs while a OneNote section is open.
+    fn show_bars(&self) {
+        let notebook = !self.notebook.borrow().is_empty();
+        self.ruler.set_visible(!notebook && self.show_ruler.get());
+        self.tabs.set_visible(notebook && self.show_tabs.get());
+        for name in ["page-next", "page-previous"] {
+            if let Some(a) = self
+                .window
+                .lookup_action(name)
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            {
+                a.set_enabled(notebook);
+            }
+        }
+    }
+    fn build_tabs(self: &Rc<Self>) {
+        while let Some(c) = self.tab_row.first_child() {
+            self.tab_row.remove(&c);
+        }
+        for (i, p) in self.notebook.borrow().iter().enumerate() {
+            let label = gtk::Label::new(Some(&p.title));
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_max_width_chars(28);
+            let b = gtk::Button::new();
+            b.set_child(Some(&label));
+            b.add_css_class("wordpad-tab");
+            b.set_focus_on_click(false);
+            b.set_tooltip_text(Some(&p.title));
+            if p.level > 1 {
+                b.add_css_class("subpage");
+            }
+            if i == self.page.get() {
+                b.add_css_class("active");
+            }
+            let me = Rc::downgrade(self);
+            b.connect_clicked(move |_| {
+                if let Some(a) = me.upgrade() {
+                    a.show_page(i);
+                }
+            });
+            self.tab_row.append(&b);
+        }
+    }
+    fn show_page(self: &Rc<Self>, i: usize) {
+        if i == self.page.get() {
+            return;
+        }
+        let e = {
+            let mut pages = self.notebook.borrow_mut();
+            let Some(p) = pages.get_mut(i) else { return };
+            match &p.editor {
+                Some(e) => e.clone(),
+                None => match Editor::new(Content::Document(p.blocks.clone())) {
+                    Ok(e) => {
+                        p.editor = Some(e.clone());
+                        e
+                    }
+                    Err(err) => {
+                        drop(pages);
+                        return self.message(&err);
+                    }
+                },
+            }
+        };
+        self.page.set(i);
+        self.attach(e);
+        let mut n = 0;
+        let mut c = self.tab_row.first_child();
+        while let Some(w) = c {
+            if n == i {
+                w.add_css_class("active");
+            } else {
+                w.remove_css_class("active");
+            }
+            n += 1;
+            c = w.next_sibling();
+        }
+        self.update();
+    }
+    fn step_page(self: &Rc<Self>, forward: bool) {
+        let count = self.notebook.borrow().len();
+        if count > 1 {
+            let i = self.page.get();
+            self.show_page(if forward { (i + 1) % count } else { (i + count - 1) % count });
+        }
+    }
+    pub fn save_as(
+        self: &Rc<Self>,
+        as_new: bool,
+        pdf: bool,
+        after: Option<Action>,
+        format: Option<String>,
+    ) {
+        if self.busy.get().is_some() {
+            return;
+        }
+        let current = self.path.borrow().clone();
+        let after = Rc::new(RefCell::new(after));
+        let me = Rc::downgrade(self);
+        let go = move |path: PathBuf| {
+            if let Some(app) = me.upgrade() {
+                app.save_to(path, pdf, after.take());
+            }
+        };
+        match current {
+            // OneNote files are read only: choose a new file.
+            Some(path) if !as_new && !pdf && super::open::known(&self.format_of(&path)) => {
+                go(path)
+            }
+            _ => self.save_dialog(pdf, format, go),
+        }
+    }
+    fn save_to(self: &Rc<Self>, path: PathBuf, pdf: bool, after: Option<Action>) {
+        let ext = if pdf { "pdf".into() } else { self.format_of(&path) };
+        let after = Rc::new(RefCell::new(after));
+        let proceed = {
+            let me = Rc::downgrade(self);
+            let path = path.clone();
+            let ext = ext.clone();
+            Rc::new(move || {
+                let Some(app) = me.upgrade() else { return };
+                match app.capture(&ext) {
+                    Ok(data) => {
+                        let source = app.source.borrow().clone();
+                        app.launch(
+                            path.clone(),
+                            if pdf {
+                                Task::Pdf
+                            } else {
+                                Task::Write(after.take())
+                            },
+                            Some(data),
+                            source,
+                        )
+                    }
+                    Err(e) => app.message(&e),
+                }
+            })
+        };
+        let warn = |text: &str, detail: &str| {
+            let p = proceed.clone();
+            dialogs::ask(
+                self.window.upcast_ref(),
+                text,
+                Some(detail),
+                &["Continue", "Cancel"],
+                1,
+                move |r| {
+                    if r == Some(0) {
+                        p()
+                    }
+                },
+            );
+        };
+        if ext == "rtf" && self.editor.borrow().has_layout() {
+            warn("Save as RTF?", "RTF saves the continuous editing view. Headers, columns and nested table layout can be lost.");
+        } else if ext == "txt" {
+            warn(
+                "Save text only?",
+                "Plain text discards formatting and embedded objects.",
+            );
+        } else {
+            proceed();
+        }
+    }
+    pub fn request(self: &Rc<Self>, action: Action) {
+        if self.busy.get().is_some() {
+            return;
+        }
+        let dirty = self.dirty();
+        if matches!(action, Action::Close) && dirty && self.keep_on_close() {
+            self.perform(action);
+            return;
+        }
+        if dirty {
+            let me = Rc::downgrade(self);
+            let action = RefCell::new(Some(action));
+            dialogs::ask(
+                self.window.upcast_ref(),
+                &format!("Save changes to {}?", self.name()),
+                None,
+                &["Save", "Don't save", "Cancel"],
+                0,
+                move |r| {
+                    let Some(app) = me.upgrade() else { return };
+                    let Some(action) = action.take() else { return };
+                    match r {
+                        Some(0) => app.save_as(false, false, Some(action), None),
+                        Some(1) => {
+                            if matches!(action, Action::Close | Action::New) {
+                                app.reset_draft(None);
+                            }
+                            app.perform(action)
+                        }
+                        _ => {}
+                    }
+                },
+            );
+            return;
+        }
+        self.perform(action);
+    }
+    fn perform(self: &Rc<Self>, action: Action) {
+        match action {
+            Action::New => self.install(None, Content::Plain(String::new()), None),
+            Action::Open(path) => {
+                if !self.resume_draft(Some(&path)) {
+                    self.launch(path, Task::Read, None, None);
+                }
+            }
+            Action::Close => {
+                if !self.dirty() {
+                    self.reset_draft(None);
+                }
+                self.save_size();
+                self.closing.set(true);
+                self.window.close();
+            }
+        }
+    }
+    fn save_size(&self) {
+        if self.window.is_maximized() {
+            return;
+        }
+        let (w, h) = (self.window.width(), self.window.height());
+        if let Some(path) = crate::size_file() {
+            if let Some(dir) = path.parent() {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    let _ = std::fs::write(path, format!("{w} {h}"));
+                }
+            }
+        }
+    }
+    // ----- auto save --------------------------------------------------------
+
+    fn schedule_draft(self: &Rc<Self>) {
+        if self.autosave.enabled.get() && !self.autosave.pending.replace(true) {
+            self.start_timer(autosave::INTERVAL);
+        }
+    }
+    fn start_timer(self: &Rc<Self>, seconds: u32) {
+        if let Some(id) = self.timer.take() {
+            id.remove();
+        }
+        let me = Rc::downgrade(self);
+        let id = glib::timeout_add_seconds_local(seconds, move || match me.upgrade() {
+            Some(app) => app.draft_tick(),
+            None => glib::ControlFlow::Break,
+        });
+        self.timer.replace(Some(id));
+    }
+    fn stop_timer(&self) {
+        if let Some(id) = self.timer.take() {
+            id.remove();
+        }
+    }
+    fn reset_draft(&self, path: Option<&Path>) {
+        self.stop_timer();
+        self.autosave.stamp.set(autosave::stamp(path));
+        self.autosave.recovered.take();
+        if let Err(err) = self.autosave.clear() {
+            dialogs::message(
+                self.window.upcast_ref(),
+                "The previous recovery file could not be removed.",
+                Some(&err),
+            );
+        }
+    }
+    fn toggle_autosave(self: &Rc<Self>) {
+        let on = !self.autosave.enabled.get();
+        if let Err(err) = self.autosave.set_enabled(on) {
+            dialogs::message(
+                self.window.upcast_ref(),
+                "Could not change Auto save.",
+                Some(&err),
+            );
+        } else if on && self.dirty() {
+            self.schedule_draft()
+        } else if !on {
+            self.stop_timer();
+        }
+        self.update();
+    }
+    fn snapshot(&self) -> Result<autosave::Snapshot> {
+        let path = self
+            .path
+            .borrow()
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let ext = path.as_deref().map(|p| self.format_of(p)).unwrap_or_default();
+        let e = self.editor.borrow();
+        let selection = e.selection();
+        // RTF keeps the editing view. Use an Office package for documents
+        // with page layout outside the continuous editor.
+        let office = matches!(ext.as_str(), "docx" | "odt") || e.has_layout();
+        let data = if office {
+            self.capture(if ext == "docx" { "docx" } else { "odt" })?
+        } else {
+            self.capture("rtf")?
+        };
+        Ok(autosave::Snapshot {
+            path: path.or_else(|| self.autosave.recovered.borrow().clone()),
+            stamp: self.autosave.stamp.get(),
+            selection,
+            data,
+            source: self.source.borrow().clone(),
+        })
+    }
+    fn checkpoint(&self, closing: bool) -> Result<()> {
+        let state = &self.autosave;
+        if !state.enabled.get() {
+            return Err("Auto save is off.".into());
+        }
+        if !closing && (self.busy.get().is_some() || state.busy()) {
+            return Ok(());
+        }
+        let previous = state.join();
+        if !closing && !state.pending.get() {
+            self.stop_timer();
+            return previous;
+        }
+        if !self.dirty() {
+            self.stop_timer();
+            return state.clear();
+        }
+        state.pending.set(false);
+        let snapshot = self.snapshot()?;
+        let path = state.ensure_slot()?;
+        if closing {
+            snapshot.write(&path)
+        } else {
+            let worker = std::thread::Builder::new()
+                .name("draft".into())
+                .spawn(move || snapshot.write(&path))
+                .map_err(|e| e.to_string())?;
+            state.worker.replace(Some(worker));
+            Ok(())
+        }
+    }
+    fn draft_tick(self: &Rc<Self>) -> glib::ControlFlow {
+        if !self.autosave.enabled.get() {
+            self.timer.take();
+            return glib::ControlFlow::Break;
+        }
+        if self.checkpoint(false).is_err() {
+            self.autosave.pending.set(true);
+            self.autosave.failed.set(true);
+            self.timer.take();
+            self.start_timer(15);
+            self.update();
+            return glib::ControlFlow::Break;
+        } else if self.autosave.worker.borrow().is_none() && self.autosave.failed.replace(false) {
+            self.update();
+        }
+        if self.timer.borrow().is_none() {
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    }
+    fn keep_on_close(&self) -> bool {
+        if !self.autosave.enabled.get() {
+            return false;
+        }
+        match self.checkpoint(true) {
+            Ok(()) => true,
+            Err(err) => {
+                dialogs::message(self.window.upcast_ref(), "Auto save could not keep the latest changes. Save the document before closing.", Some(&err));
+                false
+            }
+        }
+    }
+    fn restore(self: &Rc<Self>, requested: Option<&Path>) -> Result<bool> {
+        let Some((slot, draft)) = self.autosave.available(requested)? else {
+            return Ok(false);
+        };
+        let unchanged = draft.stamp != autosave::Stamp::default()
+            && autosave::stamp(draft.original.as_deref()) == draft.stamp;
+        // Wordpad++ cannot write OneNote files, so a draft of one is restored
+        // as a new document.
+        let path = if unchanged {
+            draft.original.clone().filter(|p| extension(p) != "one")
+        } else {
+            None
+        };
+        let mut package = draft.package;
+        // A file without a known extension keeps the format it was read as.
+        let same_type = path.as_deref().is_some_and(|p| {
+            let e = extension(p);
+            e == draft.ext || !super::open::known(&e)
+        });
+        if same_type {
+            self.kind.replace(draft.ext.clone());
+        } else if let Some(p) = path.as_deref() {
+            self.kind.replace(extension(p));
+        }
+        let e = Editor::new(draft.content)
+            .map_err(|e| format!("Unable to load the saved session. {e}"))?;
+        self.install_editor(
+            e.clone(),
+            path,
+            if same_type { package.take() } else { None },
+        );
+        if let Some(bytes) = package {
+            self.source.replace(Some(Arc::new(preserve::Source {
+                ext: draft.ext,
+                bytes,
+                baseline: Some(e.document()),
+            })));
+        }
+        self.autosave.slot.replace(Some(slot));
+        e.select(draft.selection.0, draft.selection.1);
+        e.set_dirty(true);
+        self.autosave
+            .recovered
+            .replace(draft.original.filter(|_| !unchanged));
+        self.update();
+        Ok(true)
+    }
+    fn install_editor(self: &Rc<Self>, e: Editor, path: Option<PathBuf>, bytes: Option<Vec<u8>>) {
+        self.leave_notebook();
+        self.attach(e.clone());
+        self.source.replace(bytes.map(|bytes| {
+            Arc::new(preserve::Source {
+                ext: self.kind.borrow().clone(),
+                bytes,
+                baseline: Some(e.document()),
+            })
+        }));
+        if let Some(p) = &path {
+            self.recent.borrow_mut().remember(p);
+        }
+        self.reset_draft(path.as_deref());
+        self.path.replace(path);
+    }
+    pub fn resume_draft(self: &Rc<Self>, requested: Option<&Path>) -> bool {
+        let absolute = match requested.map(std::path::absolute).transpose() {
+            Ok(path) => path,
+            Err(_) => return false,
+        };
+        match self.restore(absolute.as_deref()) {
+            Ok(restored) => restored,
+            Err(err) => {
+                dialogs::message(
+                    self.window.upcast_ref(),
+                    "Could not restore the previous draft. Its recovery file was kept.",
+                    Some(&err),
+                );
+                false
+            }
+        }
+    }
+
+    // ----- commands ---------------------------------------------------------
+
+    fn preview(self: &Rc<Self>) {
+        let doc = self.editor.borrow().document();
+        let me = Rc::downgrade(self);
+        if let Err(e) = preview::show(self.window.upcast_ref(), &doc, move || {
+            if let Some(app) = me.upgrade() {
+                app.print();
+            }
+        }) {
+            self.message(&e);
+        }
+    }
+    fn print(self: &Rc<Self>) {
+        let doc = self.editor.borrow().document();
+        let me = Rc::downgrade(self);
+        if let Err(e) = preview::print(
+            self.window.upcast_ref(),
+            &doc,
+            &self.name(),
+            &self.printing,
+            move |r| {
+                if let (Some(app), Err(e)) = (me.upgrade(), r) {
+                    app.message(&e);
+                }
+            },
+        ) {
+            self.message(&e);
+        }
+    }
+    fn about(&self) {
+        let d = gtk::AboutDialog::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .program_name("Wordpad++")
+            .version(concat!(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR")
+            ))
+            .comments(
+                "A rich-text editor for DOCX, ODT, RTF and plain text, with native PDF export.",
+            )
+            .logo_icon_name(super::APP_ID)
+            .build();
+        d.present();
+    }
+    fn font_dialog(self: &Rc<Self>) {
+        let e = self.active();
+        let font = e.format().0;
+        let d = gtk::FontChooserDialog::new(Some("Font"), Some(&self.window));
+        d.set_modal(true);
+        let mut desc = pango::FontDescription::new();
+        desc.set_family(&font.face);
+        desc.set_size((font.size as f64 / 20. * pango::SCALE as f64) as i32);
+        if font.effects & BOLD != 0 {
+            desc.set_weight(pango::Weight::Bold);
+        }
+        if font.effects & ITALIC != 0 {
+            desc.set_style(pango::Style::Italic);
+        }
+        d.set_font_desc(&desc);
+        let me = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            if r == gtk::ResponseType::Ok {
+                if let (Some(app), Some(desc)) = (me.upgrade(), d.font_desc()) {
+                    let face = desc.family().map(|f| f.to_string());
+                    let size = desc.size() as f64 / pango::SCALE as f64;
+                    let bold = desc.weight() >= pango::Weight::Semibold;
+                    let italic = desc.style() != pango::Style::Normal;
+                    e.map_font(|f| {
+                        if let Some(face) = &face {
+                            f.face = face.clone();
+                        }
+                        if size >= 1. {
+                            f.size = (size * 20.).round().clamp(20., 32760.) as i32;
+                        }
+                        f.effects = (f.effects & !(BOLD | ITALIC))
+                            | if bold { BOLD } else { 0 }
+                            | if italic { ITALIC } else { 0 };
+                    });
+                    app.update_ribbon();
+                }
+            }
+            d.close();
+        });
+        d.present();
+    }
+    fn paragraph_dialog(self: &Rc<Self>) {
+        let e = self.active();
+        let (l, _) = e.layout();
+        let tabs = l.tabs.iter().map(|t| t.position).collect();
+        let me = Rc::downgrade(self);
+        dialogs::paragraph(
+            self.window.upcast_ref(),
+            [l.left, l.right, l.first, l.before, l.after],
+            tabs,
+            move |v, tabs| {
+                if let Some(app) = me.upgrade() {
+                    e.paragraph_settings(v, tabs);
+                    app.update_ribbon();
+                    e.view.grab_focus();
+                }
+            },
+        );
+    }
+    fn link_dialog(self: &Rc<Self>) {
+        let e = self.active();
+        let existing = e.link_here();
+        let (label, url) = match &existing {
+            Some((_, _, l, u)) => (l.clone(), u.clone()),
+            None => {
+                let (a, b) = e.selection();
+                let s = e.buffer.iter_at_offset(a);
+                let t = e.buffer.iter_at_offset(b);
+                (
+                    e.buffer
+                        .text(&s, &t, false)
+                        .replace('\u{2028}', " ")
+                        .to_string(),
+                    String::new(),
+                )
+            }
+        };
+        dialogs::link(
+            self.window.upcast_ref(),
+            &label,
+            &url,
+            existing.is_some(),
+            move |label, url| {
+                e.set_link(&label, url.as_deref());
+                e.view.grab_focus();
+            },
+        );
+    }
+    fn insert_image(self: &Rc<Self>) {
+        #[allow(deprecated)]
+        let d = gtk::FileChooserNative::new(
+            Some("Insert picture"),
+            Some(&self.window),
+            gtk::FileChooserAction::Open,
+            Some("_Insert"),
+            Some("_Cancel"),
+        );
+        let f = gtk::FileFilter::new();
+        f.set_name(Some("Pictures (*.png, *.jpg, *.jpeg)"));
+        for ext in ["png", "jpg", "jpeg"] {
+            f.add_suffix(ext);
+        }
+        d.add_filter(&f);
+        let me = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            if r == gtk::ResponseType::Accept {
+                if let (Some(app), Some(path)) = (me.upgrade(), d.file().and_then(|f| f.path())) {
+                    let e = app.active();
+                    match std::fs::metadata(&path) {
+                        Ok(m) if m.len() > 32 * 1024 * 1024 => {
+                            app.message("Pictures are limited to 32 MiB.")
+                        }
+                        _ => match files::read(&path)
+                            .and_then(|data| crate::pages::picture(data, false))
+                        {
+                            Ok(p) => {
+                                if !e.insert_picture(p) {
+                                    app.message("Cannot decode the picture.");
+                                }
+                            }
+                            Err(err) => app.message(&err),
+                        },
+                    }
+                }
+            }
+            d.destroy();
+        });
+        d.show();
+        DIALOGS.with(|v| v.borrow_mut().push(d.upcast()));
+    }
+    fn picture_action(&self, cmd: &str) {
+        let e = self.active();
+        let Some((at, p)) = e.pictures_here().pop() else {
+            return self.flash("Place the cursor in a paragraph with a picture.");
+        };
+        let Some(mut pic) = p.picture() else { return };
+        match cmd {
+            "side" => pic.right = !pic.right,
+            "left" => pic.right = false,
+            "right" => pic.right = true,
+            "larger" | "smaller" => {
+                let k = if cmd == "larger" { 1.25 } else { 0.8 };
+                let w = ((pic.width as f64 * k) as i32).clamp(120, 31000);
+                pic.height = ((pic.height as f64 * w as f64 / pic.width.max(1) as f64) as i32)
+                    .clamp(60, 31000);
+                pic.width = w;
+            }
+            "remove" => {
+                e.replace_picture(at, None);
+                return;
+            }
+            _ => return,
+        }
+        e.replace_picture(at, Some(pic));
+        if cmd == "side" {
+            self.flash(if p.picture().is_some_and(|p| p.right) {
+                "Picture on the left"
+            } else {
+                "Picture on the right"
+            });
+        }
+    }
+    fn page_setup(&self) {
+        let (settings, setup) = self.printing.borrow().clone();
+        let settings = settings.unwrap_or_default();
+        let setup = gtk::print_run_page_setup_dialog(Some(&self.window), setup.as_ref(), &settings);
+        self.printing.borrow_mut().1 = Some(setup);
+    }
+    /// Embed a copy of a file as an OLE package, as Object → Browse does on Windows.
+    fn browse_object(self: &Rc<Self>) {
+        #[allow(deprecated)]
+        let d = gtk::FileChooserNative::new(
+            Some("Embed file as OLE object"),
+            Some(&self.window),
+            gtk::FileChooserAction::Open,
+            Some("_Embed"),
+            Some("_Cancel"),
+        );
+        let me = Rc::downgrade(self);
+        d.connect_response(move |d, r| {
+            if r == gtk::ResponseType::Accept {
+                if let (Some(app), Some(path)) = (me.upgrade(), d.file().and_then(|f| f.path())) {
+                    match super::package::embed(&path) {
+                        Ok((label, attachment)) => {
+                            app.active().insert_attachment(&label, attachment)
+                        }
+                        Err(e) => app.message(&e),
+                    }
+                }
+            }
+            d.destroy();
+        });
+        d.show();
+        DIALOGS.with(|v| v.borrow_mut().push(d.upcast()));
+    }
+    /// Embedded parts stored in the original DOCX or ODT package.
+    fn package_objects(&self) -> Vec<(String, String)> {
+        let Some(source) = self.source.borrow().clone() else {
+            return vec![];
+        };
+        super::package::stored(&source.bytes, &source.ext)
+    }
+}
+
+thread_local! {
+    // File choosers must stay alive while they are shown.
+    static DIALOGS: RefCell<Vec<glib::Object>> = const { RefCell::new(Vec::new()) };
+}
+
+fn read_size() -> Option<(i32, i32)> {
+    let data = std::fs::read_to_string(crate::size_file()?).ok()?;
+    let (w, h) = data.trim().split_once(' ')?;
+    let size: (i32, i32) = (w.parse().ok()?, h.parse().ok()?);
+    matches!(size, (500..=32768, 400..=32768)).then_some(size)
+}
+
+/// Confirm before opening a link in the browser.
+pub fn open_link(widget: &impl IsA<gtk::Widget>, url: String) {
+    let Some(parent) = widget.root().and_then(|r| r.downcast::<gtk::Window>().ok()) else {
+        return;
+    };
+    if !crate::links::valid(&url) {
+        return;
+    }
+    let target = url.clone();
+    dialogs::ask(
+        &parent,
+        "Open this link in your browser?",
+        Some(&url),
+        &["Open link", "Cancel"],
+        1,
+        move |r| {
+            if r == Some(0) {
+                let _ =
+                    gio::AppInfo::launch_default_for_uri(&target, None::<&gio::AppLaunchContext>);
+            }
+        },
+    );
+}
+
+pub fn open_window(application: &gtk::Application, file: Option<PathBuf>) -> Rc<App> {
+    let app = App::new(application);
+    // Keep the state alive for the lifetime of the window.
+    let keep = RefCell::new(Some(app.clone()));
+    app.window.connect_destroy(move |_| {
+        if let Some(app) = keep.take() {
+            app.stop_timer();
+            let _ = app.autosave.join();
+        }
+    });
+    match file {
+        Some(path) => app.perform(Action::Open(path)),
+        None => {
+            app.resume_draft(None);
+        }
+    }
+    app.window.present();
+    app
+}

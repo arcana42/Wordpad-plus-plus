@@ -1,0 +1,686 @@
+//! OneNote section (.one) import.
+//!
+//! A section holds pages. Each page becomes its own document, shown on a tab
+//! in place of the ruler. The page title and date come first, then the
+//! page's outlines, pictures, drawings and attached files in reading order.
+//! Text formatting, lists, indents, links and tables are kept. Ink drawings
+//! and handwriting become pictures.
+
+use std::io::Read;
+use std::sync::Arc;
+
+use gtk::glib;
+use onenote_parser::contents::{Content, EmbeddedFile, Image, Ink, OutlineElement, OutlineItem, RichText};
+use onenote_parser::page::{Page as OnePage, PageContent};
+use onenote_parser::property::common::ColorRef;
+use onenote_parser::Parser;
+
+use crate::files::Result;
+use crate::layout::{self, Extra};
+use crate::edit::{BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE};
+use crate::odt::{Attachment, Block, Font, Layout, Paragraph, Table};
+
+/// One OneNote page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub title: String,
+    /// Subpage level: 0 for a page, 1 or 2 for subpages.
+    pub level: i32,
+    pub blocks: Vec<Block>,
+}
+
+/// Indent per outline level, in twips (a quarter inch).
+const INDENT: i32 = 360;
+/// OneNote's default text: Calibri 11 pt.
+const BODY: i32 = 220;
+
+/// OneNote section files start with this GUID ({7B5C52E4-D88C-4DA7-AEB1-5378D02996D3}).
+pub const SECTION: [u8; 16] = [
+    0xe4, 0x52, 0x5c, 0x7b, 0x8c, 0xd8, 0xa7, 0x4d, 0xae, 0xb1, 0x53, 0x78, 0xd0, 0x29, 0x96, 0xd3,
+];
+/// Table of contents files ({43FF2FA1-EFD9-4C76-9EE2-10EA5722765F}).
+pub const TOC: [u8; 16] = [
+    0xa1, 0x2f, 0xff, 0x43, 0xd9, 0xef, 0x76, 0x4c, 0x9e, 0xe2, 0x10, 0xea, 0x57, 0x22, 0x76, 0x5f,
+];
+
+pub fn is_onenote(data: &[u8]) -> bool {
+    data.starts_with(&SECTION) || data.starts_with(&TOC)
+}
+
+/// Reads a OneNote section into pages.
+pub fn import(data: &[u8], name: &str) -> Result<Vec<Page>> {
+    if data.starts_with(&TOC) {
+        return Err("This is a OneNote notebook's table of contents (.onetoc2). Open one of the notebook's section files (.one) instead.".into());
+    }
+    // The parser checks its input, but guard against a panic in a damaged file.
+    let data = data.to_vec();
+    let name = name.to_owned();
+    let section = std::panic::catch_unwind(move || {
+        Parser::new().parse_section_buffer(&data, name.as_str().into())
+    })
+    .map_err(|_| "This OneNote section is damaged and could not be read.".to_owned())?
+    .map_err(|e| format!("This OneNote section could not be read. {e}"))?;
+    let mut pages = Vec::new();
+    for series in section.page_series() {
+        for page in series.pages() {
+            pages.push(convert_page(page));
+        }
+    }
+    if pages.is_empty() {
+        pages.push(Page {
+            title: "Untitled page".into(),
+            level: 0,
+            blocks: vec![Block::Para(Paragraph::default())],
+        });
+    }
+    Ok(pages)
+}
+
+fn convert_page(page: &OnePage) -> Page {
+    let title = page
+        .title_text()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "Untitled page".into());
+    let mut out = Vec::new();
+    // Title, then the date and time it was created, as OneNote shows them.
+    let mut heading = Paragraph::default();
+    heading.runs.push((
+        Font {
+            face: "Calibri Light".into(),
+            size: 400,
+            ..Default::default()
+        },
+        title.clone(),
+    ));
+    out.push(Block::Para(heading));
+    let created = page.created_time().unix_timestamp();
+    if let Some(date) = glib::DateTime::from_unix_utc(created)
+        .and_then(|d| d.to_local())
+        .ok()
+        .and_then(|d| d.format("%A, %B %-e, %Y   %-l:%M %p").ok())
+    {
+        let mut p = Paragraph::default();
+        p.layout.after = 240;
+        p.runs.push((
+            Font {
+                size: 180,
+                color: Some(0x767676),
+                ..Default::default()
+            },
+            date.to_string(),
+        ));
+        out.push(Block::Para(p));
+    }
+    // OneNote places blocks freely on the page; read them top to bottom.
+    // Drawings close together, such as the strokes of handwritten words,
+    // become one picture.
+    enum Item<'a> {
+        Content(&'a PageContent),
+        Drawing(Vec<&'a Ink>),
+    }
+    let mut items: Vec<(f32, Item)> = Vec::new();
+    let mut inks: Vec<(f32, f32, &Ink)> = Vec::new();
+    for c in page.contents() {
+        match c {
+            PageContent::Ink(ink) => {
+                let mut v = Vec::new();
+                strokes(ink, 0., 0., &mut v);
+                let ys = v.iter().flat_map(|s| s.points.iter().map(|p| p.1));
+                let (top, bottom) = ys.fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
+                if top <= bottom {
+                    inks.push((top, bottom, ink));
+                }
+            }
+            _ => items.push((position(c), Item::Content(c))),
+        }
+    }
+    inks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut group: Option<(f32, f32, Vec<&Ink>)> = None;
+    for (top, bottom, ink) in inks {
+        match &mut group {
+            Some((_, end, list)) if top <= *end + INK_PER_INCH / 2. => {
+                *end = end.max(bottom);
+                list.push(ink);
+            }
+            _ => {
+                if let Some((start, _, list)) = group.take() {
+                    items.push((start, Item::Drawing(list)));
+                }
+                group = Some((top, bottom, vec![ink]));
+            }
+        }
+    }
+    if let Some((start, _, list)) = group {
+        items.push((start, Item::Drawing(list)));
+    }
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, item) in items {
+        match item {
+            Item::Drawing(list) => {
+                if let Some(p) = drawing(&list) {
+                    out.push(Block::Para(p));
+                }
+            }
+            Item::Content(PageContent::Outline(o)) => outline(o.items(), 0, &mut out),
+            Item::Content(PageContent::Image(i)) => {
+                if let Some(p) = picture(i) {
+                    out.push(Block::Para(p));
+                }
+            }
+            Item::Content(PageContent::EmbeddedFile(f)) => out.push(Block::Para(attachment(f))),
+            Item::Content(_) => {}
+        }
+    }
+    if out.len() == 1 {
+        out.push(Block::Para(Paragraph::default()));
+    }
+    Page {
+        title,
+        level: page.level(),
+        blocks: out,
+    }
+}
+
+/// Vertical position in ink units, from offsets in half inches.
+fn position(c: &PageContent) -> f32 {
+    match c {
+        PageContent::Outline(o) => o.offset_vertical(),
+        PageContent::Image(i) => i.offset_vertical(),
+        _ => None,
+    }
+    .map_or(f32::MAX, |v| v * INK_PER_INCH / 2.)
+}
+
+fn outline(items: &[OutlineItem], depth: i32, out: &mut Vec<Block>) {
+    for item in items {
+        match item {
+            OutlineItem::Group(g) => outline(g.outlines(), depth + 1, out),
+            OutlineItem::Element(e) => element(e, depth, out),
+        }
+    }
+}
+
+fn element(e: &OutlineElement, depth: i32, out: &mut Vec<Block>) {
+    let list = e.list_contents().first().map(list_style).unwrap_or(0);
+    for (i, content) in e.contents().iter().enumerate() {
+        match content {
+            Content::RichText(t) => {
+                let mut p = paragraph(t);
+                p.layout.left += depth * INDENT;
+                if i == 0 && list > 0 {
+                    p.layout.list = list;
+                    if let Some(n) = e.list_contents().first().and_then(|l| l.list_restart()) {
+                        p.layout.list_start = n.clamp(1, u16::MAX as i32) as u16;
+                    }
+                    p.layout.left += INDENT;
+                    p.layout.first = -INDENT;
+                }
+                out.push(Block::Para(p));
+            }
+            Content::Table(t) => out.push(Block::Table(table(t))),
+            Content::Image(img) => {
+                if let Some(mut p) = picture(img) {
+                    p.layout.left += depth * INDENT;
+                    out.push(Block::Para(p));
+                }
+            }
+            Content::EmbeddedFile(f) => {
+                let mut p = attachment(f);
+                p.layout.left += depth * INDENT;
+                out.push(Block::Para(p));
+            }
+            Content::Ink(ink) => {
+                if let Some(mut p) = drawing(&[ink]) {
+                    p.layout.left += depth * INDENT;
+                    out.push(Block::Para(p));
+                }
+            }
+            _ => {}
+        }
+    }
+    outline(e.children(), depth + 1, out);
+}
+
+/// Wordpad list styles: 1 bullet, 2 1., 3 a., 4 A., 5 i., 6 I.
+fn list_style(l: &onenote_parser::contents::List) -> u16 {
+    let format = l.list_format();
+    // A numbered list holds U+FFFD followed by the number format.
+    match format.iter().position(|&c| c == '\u{fffd}') {
+        Some(i) => match format.get(i + 1).map(|&c| c as u32) {
+            Some(1) => 6,
+            Some(2) => 5,
+            Some(3) => 4,
+            Some(4) => 3,
+            _ => 2,
+        },
+        None => 1,
+    }
+}
+
+fn color(c: Option<ColorRef>) -> Option<u32> {
+    match c? {
+        ColorRef::Manual { r, g, b } => Some((r as u32) << 16 | (g as u32) << 8 | b as u32),
+        ColorRef::Auto => None,
+    }
+}
+
+fn paragraph(t: &RichText) -> Paragraph {
+    let base = t.paragraph_style();
+    let heading = base.style_id().and_then(|s| {
+        let level = s.strip_prefix('h')?.parse::<usize>().ok()?;
+        (1..=6).contains(&level).then_some(level)
+    });
+    let mut layout = Layout {
+        align: match t.paragraph_alignment() {
+            onenote_parser::property::rich_text::ParagraphAlignment::Center => 2,
+            onenote_parser::property::rich_text::ParagraphAlignment::Right => 3,
+            _ => 1,
+        },
+        ..Default::default()
+    };
+    // Spacing is in half-inch units: 720 twips.
+    layout.before = (t.paragraph_space_before() * 720.).round().clamp(0., 7200.) as i32;
+    layout.after = (t.paragraph_space_after() * 720.).round().clamp(0., 7200.) as i32;
+    let font_for = |s: &onenote_parser::contents::ParagraphStyling| {
+        let mut f = Font {
+            face: s
+                .font()
+                .or(base.font())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if base.style_id() == Some("code") {
+                        "Consolas".into()
+                    } else {
+                        "Calibri".into()
+                    }
+                }),
+            size: s
+                .font_size()
+                .or(base.font_size())
+                .map(|h| h as i32 * 10)
+                .unwrap_or_else(|| match heading {
+                    Some(1) => 320,
+                    Some(2) => 280,
+                    Some(3 | 4) => 240,
+                    Some(_) => 220,
+                    None => BODY,
+                })
+                .clamp(80, 1600),
+            color: color(s.font_color()).or(color(base.font_color())),
+            back: color(s.highlight()),
+            ..Default::default()
+        };
+        let flags = [
+            (s.bold() || base.bold() || heading.is_some_and(|h| h >= 3), BOLD),
+            (s.italic() || base.italic(), ITALIC),
+            (s.underline(), UNDERLINE),
+            (s.strikethrough(), STRIKE),
+            (s.superscript(), SUPERSCRIPT),
+            (s.subscript(), SUBSCRIPT),
+        ];
+        for (on, flag) in flags {
+            if on {
+                f.effects |= flag;
+            }
+        }
+        f
+    };
+    let text = t.text();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let total = units.len() as u32;
+    let links = t.hyperlinks();
+    let styles = t.text_run_formatting();
+    let indices = t.text_run_indices();
+    let mut runs: Vec<(Font, String)> = Vec::new();
+    let mut push = |font: Font, start: u32, end: u32| {
+        if start >= end {
+            return;
+        }
+        // Split the run at link boundaries.
+        let mut cuts = vec![start, end];
+        for l in &links {
+            for v in [l.start(), l.end()] {
+                if v > start && v < end {
+                    cuts.push(v);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let piece = String::from_utf16_lossy(&units[w[0] as usize..w[1] as usize])
+                .replace(['\r', '\n'], "\u{000b}");
+            let mut f = font.clone();
+            if let Some(l) = links.iter().find(|l| l.start() <= w[0] && w[1] <= l.end()) {
+                f.link = Some(l.target().to_owned());
+            }
+            match runs.last_mut() {
+                Some((last, s)) if *last == f => s.push_str(&piece),
+                _ => runs.push((f, piece)),
+            }
+        }
+    };
+    if styles.is_empty() {
+        push(font_for(base), 0, total);
+    } else {
+        let mut start = 0;
+        for (i, s) in styles.iter().enumerate() {
+            let end = indices.get(i).copied().unwrap_or(total).min(total).max(start);
+            // Hidden runs carry link targets and other markers.
+            if !s.hidden() {
+                push(font_for(s), start, end);
+            }
+            start = end;
+        }
+    }
+    Paragraph {
+        extra: Extra::default(),
+        layout,
+        runs,
+    }
+}
+
+fn table(t: &onenote_parser::contents::Table) -> Table {
+    let mut rows = Vec::new();
+    for row in t.contents() {
+        let mut cells = Vec::new();
+        for cell in row.contents() {
+            let mut blocks = Vec::new();
+            for e in cell.contents() {
+                element(e, 0, &mut blocks);
+            }
+            let mut paragraphs: Vec<Paragraph> = blocks
+                .into_iter()
+                .map(|b| match b {
+                    Block::Para(p) => p,
+                    Block::Table(t) => layout::nested(t),
+                })
+                .collect();
+            if paragraphs.is_empty() {
+                paragraphs.push(Paragraph::default());
+            }
+            if let Some(fill) = cell.background_color() {
+                let (r, g, b) = (fill.r(), fill.g(), fill.b());
+                paragraphs[0].layout.cell_fill = Some((r as u32) << 16 | (g as u32) << 8 | b as u32);
+            }
+            cells.push(paragraphs);
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1);
+    for row in &mut rows {
+        row.resize_with(columns, || vec![Paragraph::default()]);
+    }
+    if rows.is_empty() {
+        rows.push(vec![vec![Paragraph::default()]]);
+    }
+    // Column widths are in half-inch units.
+    let widths: Vec<usize> = t
+        .col_widths()
+        .iter()
+        .map(|w| (w * 720.).round().clamp(1., 30000.) as usize)
+        .collect();
+    Table {
+        widths: if widths.len() == columns { widths } else { vec![] },
+        rows,
+    }
+}
+
+fn picture(i: &Image) -> Option<Paragraph> {
+    let mut data = Vec::new();
+    i.read()?.take(32 << 20).read_to_end(&mut data).ok()?;
+    if !layout::supported(&data) {
+        return None;
+    }
+    let mut pic = crate::pages::picture(data, false).ok()?;
+    // Displayed size, in half-inch units.
+    if let (Some(w), Some(h)) = (i.layout_max_width(), i.layout_max_height()) {
+        if w > 0. && h > 0. {
+            pic.width = (w * 720.).round().clamp(60., 31000.) as i32;
+            pic.height = (h * 720.).round().clamp(60., 31000.) as i32;
+        }
+    }
+    let mut p = Paragraph::default();
+    p.extra.images.push(pic);
+    Some(p)
+}
+
+/// Ink units are 0.01 mm; page offsets are half inches.
+const INK_PER_INCH: f32 = 2540.;
+
+struct Stroke {
+    points: Vec<(f32, f32)>,
+    width: f32,
+    color: u32,
+}
+
+fn strokes(ink: &Ink, ox: f32, oy: f32, out: &mut Vec<Stroke>) {
+    let ox = ox + ink.offset_horizontal().unwrap_or(0.) * INK_PER_INCH / 2.;
+    let oy = oy + ink.offset_vertical().unwrap_or(0.) * INK_PER_INCH / 2.;
+    for s in ink.ink_strokes() {
+        let points: Vec<(f32, f32)> = s
+            .absolute_path()
+            .iter()
+            .map(|p| (p.x() + ox, p.y() + oy))
+            .filter(|p| p.0.is_finite() && p.1.is_finite())
+            .collect();
+        if !points.is_empty() {
+            out.push(Stroke {
+                points,
+                width: s.width().max(s.height()),
+                color: s.color().unwrap_or(0),
+            });
+        }
+    }
+    for child in ink.child_groups() {
+        strokes(child, ox, oy, out);
+    }
+}
+
+/// Draws ink strokes into a picture, on white so that it reads in dark mode.
+fn drawing(inks: &[&Ink]) -> Option<Paragraph> {
+    let mut all = Vec::new();
+    for ink in inks {
+        strokes(ink, 0., 0., &mut all);
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let pen = |s: &Stroke| if s.width > 0. && s.width < 2000. { s.width } else { 35. };
+    let pad = all.iter().map(pen).fold(0., f32::max) + 50.;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in all.iter().flat_map(|s| &s.points) {
+        x0 = x0.min(p.0);
+        y0 = y0.min(p.1);
+        x1 = x1.max(p.0);
+        y1 = y1.max(p.1);
+    }
+    let (x0, y0) = (x0 - pad, y0 - pad);
+    let (w, h) = ((x1 + pad - x0).max(100.), (y1 + pad - y0).max(100.));
+    // 150 dpi, at most 2400 pixels on a side.
+    let mut scale = 150. / INK_PER_INCH;
+    scale = scale.min(2400. / w).min(2400. / h);
+    let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, pw.max(1), ph.max(1)).ok()?;
+    {
+        let cr = gtk::cairo::Context::new(&surface).ok()?;
+        cr.set_source_rgb(1., 1., 1.);
+        cr.paint().ok()?;
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        for s in &all {
+            // COLORREF: 0x00BBGGRR.
+            let c = s.color;
+            cr.set_source_rgb(
+                (c & 255) as f64 / 255.,
+                (c >> 8 & 255) as f64 / 255.,
+                (c >> 16 & 255) as f64 / 255.,
+            );
+            cr.set_line_width(((pen(s) * scale) as f64).max(1.));
+            let at = |p: &(f32, f32)| (((p.0 - x0) * scale) as f64, ((p.1 - y0) * scale) as f64);
+            let (sx, sy) = at(&s.points[0]);
+            cr.move_to(sx, sy);
+            if s.points.len() == 1 {
+                cr.line_to(sx + 0.01, sy);
+            }
+            for p in &s.points[1..] {
+                let (x, y) = at(p);
+                cr.line_to(x, y);
+            }
+            let _ = cr.stroke();
+        }
+    }
+    let mut png = Vec::new();
+    surface.write_to_png(&mut png).ok()?;
+    let mut pic = crate::pages::picture(png, false).ok()?;
+    // The drawing's real size, at most the width of a page.
+    let tw = w / INK_PER_INCH * 1440.;
+    let th = h / INK_PER_INCH * 1440.;
+    let fit = (9360. / tw).min(1.);
+    pic.width = (tw * fit).round().clamp(60., 31000.) as i32;
+    pic.height = (th * fit).round().clamp(60., 31000.) as i32;
+    let mut p = Paragraph::default();
+    p.extra.images.push(pic);
+    Some(p)
+}
+
+fn attachment(f: &EmbeddedFile) -> Paragraph {
+    let name = f.filename().to_owned();
+    let mut raw = Vec::new();
+    let _ = f.read().take(16 << 20).read_to_end(&mut raw);
+    let mut p = Paragraph::default();
+    let mut font = Font::default();
+    if let Ok(data) = super::package::compound(&super::package::native(&name, &raw)) {
+        font.attachment = Some(Arc::new(Attachment {
+            class: "Package".into(),
+            data,
+        }));
+    }
+    p.runs.push((font, format!("[{name}]")));
+    p
+}
+
+/// All pages as one document, each page starting on a new page.
+pub fn combine(pages: &[Vec<Block>]) -> Vec<Block> {
+    let mut out = Vec::new();
+    for (i, blocks) in pages.iter().enumerate() {
+        for (j, b) in blocks.iter().enumerate() {
+            let mut b = b.clone();
+            if i > 0 && j == 0 {
+                match &mut b {
+                    Block::Para(p) => p.extra.page_before = true,
+                    Block::Table(_) => {
+                        let mut p = Paragraph::default();
+                        p.extra.page_before = true;
+                        out.push(Block::Para(p));
+                    }
+                }
+            }
+            out.push(b);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples() -> Vec<std::path::PathBuf> {
+        let Some(dir) = std::env::var_os("WORDPADPP_ONENOTE") else {
+            return vec![];
+        };
+        let mut v: Vec<_> = walk(std::path::Path::new(&dir));
+        v.sort();
+        v
+    }
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else if p.extension().is_some_and(|e| e == "one") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn detects_sections() {
+        let mut data = SECTION.to_vec();
+        data.extend([0; 64]);
+        assert!(is_onenote(&data));
+        assert!(!is_onenote(b"plain text"));
+        assert!(import(&TOC, "x.onetoc2").is_err());
+        assert!(import(&data, "broken.one").is_err());
+    }
+
+    #[test]
+    fn pages_save_as_one_document() {
+        let page = |t: &str| {
+            let mut p = Paragraph::default();
+            p.runs.push((Font::default(), t.to_owned()));
+            vec![Block::Para(p)]
+        };
+        let doc = combine(&[page("One"), page("Two"), vec![Block::Table(Table::default())]]);
+        let breaks: Vec<bool> = doc
+            .iter()
+            .map(|b| matches!(b, Block::Para(p) if p.extra.page_before))
+            .collect();
+        assert_eq!(breaks, [false, true, true, false]);
+    }
+
+    #[test]
+    fn page_breaks_survive_docx_and_odt() {
+        let page = |t: &str| {
+            let mut p = Paragraph::default();
+            p.runs.push((Font::default(), t.to_owned()));
+            vec![Block::Para(p)]
+        };
+        let doc = combine(&[page("One"), page("Two")]);
+        for (data, odt) in [(crate::docx::encode(&doc).unwrap(), false), (crate::odt::encode(&doc).unwrap(), true)] {
+            let back = if odt { crate::odt::decode(&data) } else { crate::docx::decode(&data) }.unwrap();
+            let two = back
+                .iter()
+                .find_map(|b| match b {
+                    // ODT marks the break as a hard break; pagination treats both alike.
+                    Block::Para(p) if p.runs.iter().any(|r| r.1 == "Two") => {
+                        Some(p.extra.page_before || p.extra.placement.hard)
+                    }
+                    _ => None,
+                });
+            assert_eq!(two, Some(true), "odt={odt}");
+        }
+    }
+
+    /// Set WORDPADPP_ONENOTE to a folder of .one files to check them all.
+    #[test]
+    #[ignore = "reads sample sections from WORDPADPP_ONENOTE"]
+    fn sample_sections() {
+        for path in samples() {
+            let data = std::fs::read(&path).unwrap();
+            match import(&data, &path.file_name().unwrap().to_string_lossy()) {
+                Ok(pages) => {
+                    let words: usize = pages
+                        .iter()
+                        .flat_map(|p| &p.blocks)
+                        .map(|b| match b {
+                            Block::Para(p) => p.runs.iter().map(|r| r.1.split_whitespace().count()).sum(),
+                            Block::Table(t) => t.rows.len(),
+                        })
+                        .sum();
+                    println!("OK {} pages={} words={} | {}", pages.len(), pages.len(), words, path.display());
+                    for p in &pages {
+                        println!("   - {} (level {})", p.title, p.level);
+                    }
+                }
+                Err(e) => println!("ERR {e} | {}", path.display()),
+            }
+        }
+    }
+}

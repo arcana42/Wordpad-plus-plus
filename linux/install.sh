@@ -1,0 +1,44 @@
+#!/bin/sh
+# Build Wordpad++ for Linux and install it for the current user, or under
+# PREFIX (for example PREFIX=/usr/local with sudo). Run from any folder.
+#   ./linux/install.sh            build and install
+#   ./linux/install.sh --test     run the test suite first
+#   ./linux/install.sh --uninstall
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+prefix=${PREFIX:-"$HOME/.local"}
+id=io.github.arcana42.WordpadPlusPlus
+
+if [ "${1:-}" = "--uninstall" ]; then
+    rm -f "$prefix/bin/wordpad-plus-plus" "$prefix/share/applications/$id.desktop"
+    find "$prefix/share/icons/hicolor" -name "$id.png" -delete 2>/dev/null || true
+    echo "Removed Wordpad++ from $prefix. Drafts and settings remain in ${XDG_DATA_HOME:-$HOME/.local/share}/Wordpad++."
+    exit 0
+fi
+
+cd "$root"
+if [ "${1:-}" = "--test" ]; then
+    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xvfb-run >/dev/null; then
+        xvfb-run -a cargo test --release --locked
+    else
+        cargo test --release --locked
+    fi
+fi
+cargo build --release --locked
+
+install -Dm755 target/release/wordpad-plus-plus "$prefix/bin/wordpad-plus-plus"
+mkdir -p "$prefix/share/applications"
+# Use the full path, so the menu entry and "Open with" work even when
+# $prefix/bin is not on the desktop session's PATH.
+sed "s|^Exec=wordpad-plus-plus |Exec=\"$prefix/bin/wordpad-plus-plus\" |" "linux/$id.desktop" > "$prefix/share/applications/$id.desktop"
+chmod 644 "$prefix/share/applications/$id.desktop"
+"$prefix/bin/wordpad-plus-plus" --export-icons "$prefix/share/icons/hicolor"
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
+if [ -f "$prefix/share/icons/hicolor/index.theme" ] && command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -q "$prefix/share/icons/hicolor" 2>/dev/null || true
+fi
+echo "Installed Wordpad++ to $prefix/bin/wordpad-plus-plus"
+case ":$PATH:" in
+    *":$prefix/bin:"*) ;;
+    *) echo "Add $prefix/bin to PATH to start it from a terminal." ;;
+esac

@@ -1,0 +1,31 @@
+[package]
+name = "wordpad-plus-plus"
+version = "0.3.0"
+edition = "2021"
+description = "Wordpad++ rich-text editor for Windows and Linux"
+
+[dependencies]
+crc32fast = "1"
+flate2 = { version="1", default-features=false, features=["zlib-rs"] }
+roxmltree = "0.21"
+tempfile = "=3.14.0"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+  "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls",
+  "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_Registry"
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+pangocairo = "0.20"
+cairo-rs = { version = "0.20", features = ["png"] }
+cfb = "0.10"
+onenote_parser = "2.1"
+uuid = "1"
+
+[profile.release]
+strip = true
