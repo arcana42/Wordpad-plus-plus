@@ -11,6 +11,11 @@ mod layout_tests;
 mod links;
 mod margins;
 mod odt;
+mod onenote;
+// Embedded files in OneNote pages; the Windows editor reads the rest itself.
+#[path = "linux/package.rs"]
+#[allow(dead_code)]
+mod package;
 mod pages;
 mod pdf;
 mod preserve;
@@ -147,6 +152,7 @@ enum Task {
 }
 enum Outcome {
     Open(Content, Option<Vec<u8>>),
+    Notebook(Vec<onenote::Section>),
     Saved { preserved: bool },
     ConfirmRebuild(Content),
 }
@@ -191,6 +197,15 @@ struct App {
     finding: Cell<bool>,
     stats: RefCell<String>,
     note: RefCell<String>,
+    /// An open OneNote notebook: sections, with their pages.
+    notebook: RefCell<Vec<ui::notebook::NoteSection>>,
+    section: Cell<usize>,
+    /// Whether the notebook's tabs are shown (View → Tabs).
+    tabs: Cell<bool>,
+    page_scroll: Cell<i32>,
+    sidebar_shown: Cell<bool>,
+    /// How far the window was widened for the page tabs.
+    widened: Cell<i32>,
     dpi: i32,
 }
 
@@ -254,6 +269,12 @@ impl App {
             finding: Cell::default(),
             stats: RefCell::default(),
             note: RefCell::default(),
+            notebook: RefCell::default(),
+            section: Cell::new(0),
+            tabs: Cell::new(true),
+            page_scroll: Cell::new(0),
+            sidebar_shown: Cell::new(false),
+            widened: Cell::new(0),
             dpi,
         }))
     }
@@ -275,15 +296,15 @@ impl App {
         }
         self.path
             .borrow()
-            .as_ref()
-            .and_then(|p| p.file_name())
+            .as_deref()
+            .and_then(onenote::display_name)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into())
     }
     unsafe fn title(&self) -> String {
         format!(
             "{}{}{}  —  Wordpad++",
-            if self.edit.get().dirty() { "*" } else { "" },
+            if self.dirty() { "*" } else { "" },
             self.name(),
             if self.autosave.failed.get() {
                 "  ·  Auto save failed"
@@ -324,7 +345,9 @@ impl App {
         } else if save {
             filters.to_string()
         } else {
-            format!("Documents\0*.docx;*.odt;*.rtf;*.txt\0{filters}")
+            format!(
+                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0"
+            )
         });
         ofn.lpstrFilter = filter.as_ptr();
         ofn.nFilterIndex = if save && !pdf { 2 } else { 1 };
@@ -338,7 +361,13 @@ impl App {
                         _ => 1,
                     };
                 }
-                for (c, v) in buf.iter_mut().take(32767).zip(p.file_stem()?.encode_wide()) {
+                // A notebook's table of contents suggests the notebook's name.
+                let stem = if extension(p) == "onetoc2" {
+                    onenote::display_name(p)
+                } else {
+                    p.file_stem()
+                };
+                for (c, v) in buf.iter_mut().take(32767).zip(stem?.encode_wide()) {
                     *c = v;
                 }
             }
@@ -408,7 +437,10 @@ impl App {
         let target = path.clone();
 
         let worker = std::thread::spawn(move || match data {
-            None => files::open(&target).map(|(c, b)| Outcome::Open(c, b)),
+            None => match onenote::open(&target) {
+                Some(notebook) => notebook.map(Outcome::Notebook),
+                None => files::open(&target).map(|(c, b)| Outcome::Open(c, b)),
+            },
             Some(content) => {
                 if let (Some(source), Content::Document(doc)) = (source, &content) {
                     if source.ext == extension(&target) {
@@ -449,6 +481,7 @@ impl App {
                 self.message(&err, MB_ICONERROR);
             }
             Ok(Outcome::Open(content,bytes))=>self.install(Some(path),content,bytes),
+            Ok(Outcome::Notebook(sections)) => self.install_notebook(path, sections),
             Ok(Outcome::ConfirmRebuild(content))=>{
                 if self.message("Save a simplified document?\n\nThese changes require rebuilding the document. Advanced layout, images, embedded objects, comments, and other unsupported content may be lost. Choose No to cancel and use Save As to keep the original.",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES{
                     self.launch(path,task,Some(content),None);
@@ -464,7 +497,7 @@ impl App {
                         self.note.replace("Saved with original layout".into());
                         SetTimer(self.hwnd,3,3000,None);
                     }else{self.source.take();}
-                    self.edit.get().msg(EM_SETMODIFY, 0, 0);
+                    self.set_clean();
                     then = action;
                 }
                 Task::Pdf => {
@@ -495,6 +528,7 @@ impl App {
                 self.message(&err, MB_ICONERROR);
             }
             Ok(e) => {
+                self.leave_notebook();
                 DestroyWindow(self.edit.replace(e).0);
                 self.objects.replace(objects);
                 self.wheel_delta.set(0);
@@ -546,6 +580,9 @@ impl App {
         }
     }
     unsafe fn capture(&self, ext: &str) -> files::Result<Content> {
+        if self.in_notebook() {
+            return self.capture_notebook(ext);
+        }
         let mut content = self.edit.get().export_for(ext)?;
         if let Content::Document(doc) = &mut content {
             tools::capture_objects(self.edit.get(), doc)?;
@@ -558,7 +595,9 @@ impl App {
     }
     unsafe fn save_as(&self, as_new: bool, pdf: bool, after: Option<Action>, format: Option<u32>) {
         let current = self.path.borrow().clone();
-        let Some(path) = (if as_new || pdf || current.is_none() {
+        // OneNote files are read only: saving asks for a new file.
+        let read_only = current.as_deref().is_some_and(onenote::is_path);
+        let Some(path) = (if as_new || pdf || current.is_none() || read_only {
             self.dialog(true, pdf, format)
         } else {
             current.clone()
@@ -591,11 +630,11 @@ impl App {
         if self.job.borrow().is_some() {
             return;
         }
-        if matches!(action, Action::Close) && self.edit.get().dirty() && self.keep_on_close() {
+        if matches!(action, Action::Close) && self.dirty() && self.keep_on_close() {
             self.perform(action);
             return;
         }
-        if self.edit.get().dirty() {
+        if self.dirty() {
             match self.message(
                 &format!("Save changes to {}?", self.name()),
                 MB_YESNOCANCEL | MB_ICONQUESTION,
@@ -623,7 +662,7 @@ impl App {
                 }
             }
             Action::Close => {
-                if !self.edit.get().dirty() {
+                if !self.dirty() {
                     self.reset_draft(None);
                 }
                 DestroyWindow(self.hwnd);
@@ -815,17 +854,23 @@ impl App {
                 );
                 self.layout();
             }
+            RULER if self.in_notebook() => self.toggle_tabs(),
             RULER => {
                 self.ruler.set(!self.ruler.get());
                 self.layout();
             }
+            SECTION_FIRST..=SECTION_LAST => self.show_section((id - SECTION_FIRST) as usize),
+            PAGE_FIRST..=PAGE_LAST => {
+                self.show_page(self.section.get(), (id - PAGE_FIRST) as usize)
+            }
+            NEXT_PAGE | PREVIOUS_PAGE => self.step_page(id == NEXT_PAGE),
             ABOUT => {
                 self.message("Wordpad++  0.3\n\nA Windows rich-text editor written in Rust.\nDOCX, ODT and PDF export are built in.\n\nUse Save As for complex documents to preserve the original.",MB_ICONINFORMATION);
             }
             _ => return,
         }
         if IsWindow(self.hwnd) != 0 {
-            if self.edit.get().dirty() {
+            if self.dirty() {
                 self.schedule_draft()
             }
             SetFocus(self.edit.get().0);
@@ -1000,7 +1045,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             }
         }
         WM_QUERYENDSESSION => {
-            if app.edit.get().dirty() && !app.keep_on_close() {
+            if app.dirty() && !app.keep_on_close() {
                 return 0;
             }
             return 1;
@@ -1023,6 +1068,10 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
         if app.ribbon_snapshot.take().is_some() {
             app.redraw();
         }
+    }
+    // The wheel over the OneNote page tabs scrolls them.
+    if m.message == WM_MOUSEWHEEL && !ctrl && app.wheel_pages(m) {
+        return true;
     }
     if m.message == WM_MOUSEWHEEL && ctrl {
         app.command(if (m.wParam as i32) > 0 { PLUS } else { MINUS });
@@ -1099,6 +1148,9 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
         70 => FIND,
         72 => REPLACE_OPEN,
         VK_F1 => FOLD,
+        // Ctrl+Page Down and Ctrl+Page Up move between OneNote pages.
+        VK_NEXT if app.in_notebook() => NEXT_PAGE,
+        VK_PRIOR if app.in_notebook() => PREVIOUS_PAGE,
         _ if field => return false,
         75 => LINK,
         49 => SINGLE,
@@ -1357,6 +1409,133 @@ mod tests {
             DestroyWindow(h);
             OleUninitialize();
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_onenote_notebook() {
+    use ui::notebook::SIDEBAR;
+    let _desktop = DESKTOP_TEST.lock().unwrap();
+    unsafe {
+        OleInitialize(null());
+        LoadLibraryW(w!("Msftedit.dll"));
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: w!("WordpadPlusPlusNotebookTest"),
+            ..zeroed()
+        };
+        RegisterClassW(&class);
+        let h = CreateWindowExW(
+            0,
+            class.lpszClassName,
+            null(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            0,
+            0,
+            1000,
+            700,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        let mut app = App::create(h).unwrap();
+        let drafts = tempfile::tempdir().unwrap();
+        app.autosave = autosave::AutoSave::at(Some(drafts.path().to_path_buf()));
+        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+        app.layout();
+        let para = |text: &str| {
+            let mut p = odt::Paragraph::default();
+            p.runs.push((odt::Font::default(), text.to_owned()));
+            odt::Block::Para(p)
+        };
+        let page = |title: &str, text: &str| onenote::Page {
+            title: title.into(),
+            level: 1,
+            blocks: vec![para(title), para(text)],
+        };
+        let sections = vec![
+            onenote::Section {
+                name: "Alpha".into(),
+                color: Some(0x8aa8e4),
+                pages: vec![page("One", "first"), page("Two", "second"), page("Three", "third")],
+            },
+            onenote::Section {
+                name: "Beta".into(),
+                color: None,
+                pages: vec![page("Only", "beta text")],
+            },
+        ];
+        let width = |h| {
+            let mut r: RECT = zeroed();
+            GetWindowRect(h, &mut r);
+            r.right - r.left
+        };
+        let before = width(h);
+        app.install_notebook(PathBuf::from(r"C:\Notes\Field notes\Open Notebook.onetoc2"), sections);
+        assert!(app.in_notebook());
+        assert_eq!(app.name(), "Field notes");
+        // Section tabs replace the ruler; the first section has three pages.
+        assert_eq!(app.bars(), (true, true));
+        assert!(!app.ruler_shown());
+        assert!(width(h) > before && width(h) <= before + app.px(SIDEBAR));
+        let shown = |app: &App| app.edit.get().visible_text().unwrap();
+        assert!(shown(&app).contains("first"));
+        app.command(PAGE_FIRST + 2);
+        assert!(shown(&app).contains("third"));
+        app.command(NEXT_PAGE);
+        assert!(shown(&app).contains("first"));
+        app.command(PREVIOUS_PAGE);
+        assert!(shown(&app).contains("third"));
+        app.edit.get().msg(EM_REPLACESEL, 1, wide("Edited ").as_ptr() as _);
+        assert!(app.dirty());
+        // A section with one page has no page tabs, and the window narrows.
+        app.command(SECTION_FIRST + 1);
+        assert!(shown(&app).contains("beta text"));
+        assert_eq!(app.bars(), (true, false));
+        assert_eq!(width(h), before);
+        assert!(app.dirty(), "changes on other pages count");
+        // Sections remember their page.
+        app.command(SECTION_FIRST);
+        assert!(shown(&app).contains("Edited"));
+        // View → Tabs hides and shows the tabs.
+        app.command(RULER);
+        assert_eq!(app.bars(), (false, false));
+        app.command(RULER);
+        assert_eq!(app.bars(), (true, true));
+        // Saving writes every page, each starting on a new page.
+        let Content::Document(doc) = app.capture("odt").unwrap() else {
+            panic!("expected a document");
+        };
+        let text: Vec<String> = doc
+            .iter()
+            .filter_map(|b| match b {
+                odt::Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect()),
+                _ => None,
+            })
+            .collect();
+        for word in ["first", "second", "Edited", "third", "beta text"] {
+            assert!(text.iter().any(|t| t.contains(word)), "{word} missing from {text:?}");
+        }
+        let breaks = doc
+            .iter()
+            .filter(|b| matches!(b, odt::Block::Para(p) if p.extra.page_before))
+            .count();
+        assert_eq!(breaks, 3);
+        assert!(matches!(app.capture("rtf").unwrap(), Content::Rich(_)));
+        // OneNote files are read only.
+        assert!(onenote::is_path(app.path.borrow().as_deref().unwrap()));
+        // A new document leaves the notebook and brings the ruler setting back.
+        app.set_clean();
+        app.perform(Action::New);
+        assert!(!app.in_notebook());
+        assert_eq!(app.bars(), (false, false));
+        DestroyWindow(h);
+        DeleteObject(app.small_font);
+        OleUninitialize();
     }
 }
 

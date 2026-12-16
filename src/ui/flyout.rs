@@ -252,7 +252,12 @@ impl<'a> Menu<'a> {
             (0, PLUS, "\u{e8a3}", "Zoom in", "", false),
             (1, MINUS, "\u{e71f}", "Zoom out", "", false),
             (2, RESET, "\u{e9a6}", "Reset zoom", zoom.as_str(), false),
-            (3, RULER, "\u{ed5e}", "Ruler", "", app.ruler.get()),
+            // With a OneNote notebook open, section tabs take the ruler's place.
+            if app.in_notebook() {
+                (3, RULER, "\u{e8a9}", "Tabs", "", app.tabs.get())
+            } else {
+                (3, RULER, "\u{ed5e}", "Ruler", "", app.ruler.get())
+            },
             (4, STATUS, "\u{e9e9}", "Status bar", "", app.status.get()),
             (
                 5,

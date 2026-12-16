@@ -8,6 +8,7 @@ mod files;
 mod layout;
 mod margins;
 mod odt;
+mod onenote;
 mod pages;
 mod pdf;
 mod preserve;

@@ -9,7 +9,6 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use gtk::glib;
 use onenote_parser::contents::{Content, EmbeddedFile, Image, Ink, OutlineElement, OutlineItem, RichText};
 use onenote_parser::page::{Page as OnePage, PageContent};
 use onenote_parser::property::common::ColorRef;
@@ -19,6 +18,10 @@ use crate::files::Result;
 use crate::layout::{self, Extra};
 use crate::edit::{BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE};
 use crate::odt::{Attachment, Block, Font, Layout, Paragraph, Table};
+#[cfg(target_os = "linux")]
+use crate::linux::package;
+#[cfg(windows)]
+use crate::package;
 
 /// One OneNote page.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +83,39 @@ pub fn import(data: &[u8], name: &str) -> Result<Vec<Section>> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| section.display_name().to_owned());
     Ok(vec![convert_section(&section, title)])
+}
+
+/// OneNote files: sections, notebook tables of contents and packages.
+pub fn is_path(path: &std::path::Path) -> bool {
+    matches!(crate::files::extension(path).as_str(), "one" | "onetoc2" | "onepkg")
+}
+
+/// The name to show for a file. Tables of contents have generic names
+/// ("Open Notebook.onetoc2"), so a notebook shows its folder's name.
+pub fn display_name(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
+    if crate::files::extension(path) == "onetoc2" {
+        path.parent().and_then(std::path::Path::file_name)
+    } else {
+        path.file_name()
+    }
+}
+
+/// Reads `path` if it is a OneNote file, by its extension or its first
+/// bytes. Returns None for other files.
+pub fn open(path: &std::path::Path) -> Option<Result<Vec<Section>>> {
+    let ext = crate::files::extension(path);
+    let mut head = [0; 16];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..n];
+    if ext == "onetoc2" || ext == "onepkg" || head.starts_with(&TOC) {
+        Some(import_notebook(path))
+    } else if ext == "one" || head.starts_with(&SECTION) {
+        Some(import_section(path))
+    } else {
+        None
+    }
 }
 
 /// Reads a section file (.one) from disk. The parser reads it as needed, so
@@ -236,12 +272,7 @@ fn convert_page(page: &OnePage) -> Page {
         title.clone(),
     ));
     out.push(Block::Para(heading));
-    let created = page.created_time().unix_timestamp();
-    if let Some(date) = glib::DateTime::from_unix_utc(created)
-        .and_then(|d| d.to_local())
-        .ok()
-        .and_then(|d| d.format("%A, %B %-e, %Y   %-l:%M %p").ok())
-    {
+    if let Some(date) = local(page.created_time().unix_timestamp()).map(date_line) {
         let mut p = Paragraph::default();
         p.layout.after = 240;
         p.runs.push((
@@ -645,38 +676,42 @@ fn drawing(inks: &[&Ink]) -> Option<Paragraph> {
     // 150 dpi, at most 2400 pixels on a side.
     let mut scale = 150. / INK_PER_INCH;
     scale = scale.min(2400. / w).min(2400. / h);
-    let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
-    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, pw.max(1), ph.max(1)).ok()?;
-    {
-        let cr = gtk::cairo::Context::new(&surface).ok()?;
-        cr.set_source_rgb(1., 1., 1.);
-        cr.paint().ok()?;
-        cr.set_line_cap(gtk::cairo::LineCap::Round);
-        cr.set_line_join(gtk::cairo::LineJoin::Round);
-        for s in &all {
-            // COLORREF: 0x00BBGGRR.
-            let c = s.color;
-            cr.set_source_rgb(
-                (c & 255) as f64 / 255.,
-                (c >> 8 & 255) as f64 / 255.,
-                (c >> 16 & 255) as f64 / 255.,
-            );
-            cr.set_line_width(((pen(s) * scale) as f64).max(1.));
-            let at = |p: &(f32, f32)| (((p.0 - x0) * scale) as f64, ((p.1 - y0) * scale) as f64);
-            let (sx, sy) = at(&s.points[0]);
-            cr.move_to(sx, sy);
-            if s.points.len() == 1 {
-                cr.line_to(sx + 0.01, sy);
+    let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+    let mut pixmap = tiny_skia::Pixmap::new(pw.max(1), ph.max(1))?;
+    pixmap.fill(tiny_skia::Color::WHITE);
+    for s in &all {
+        // COLORREF: 0x00BBGGRR.
+        let c = s.color;
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(c as u8, (c >> 8) as u8, (c >> 16) as u8, 255);
+        paint.anti_alias = true;
+        let width = (pen(s) * scale).max(1.);
+        let at = |p: &(f32, f32)| ((p.0 - x0) * scale, (p.1 - y0) * scale);
+        let (sx, sy) = at(&s.points[0]);
+        if s.points.len() == 1 {
+            // A dot.
+            if let Some(path) = tiny_skia::PathBuilder::from_circle(sx, sy, width / 2.) {
+                pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
             }
-            for p in &s.points[1..] {
-                let (x, y) = at(p);
-                cr.line_to(x, y);
-            }
-            let _ = cr.stroke();
+            continue;
+        }
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(sx, sy);
+        for p in &s.points[1..] {
+            let (x, y) = at(p);
+            pb.line_to(x, y);
+        }
+        if let Some(path) = pb.finish() {
+            let stroke = tiny_skia::Stroke {
+                width,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
         }
     }
-    let mut png = Vec::new();
-    surface.write_to_png(&mut png).ok()?;
+    let png = pixmap.encode_png().ok()?;
     let mut pic = crate::pages::picture(png, false).ok()?;
     // The drawing's real size, at most the width of a page.
     let tw = w / INK_PER_INCH * 1440.;
@@ -695,7 +730,7 @@ fn attachment(f: &EmbeddedFile) -> Paragraph {
     let _ = f.read().take(16 << 20).read_to_end(&mut raw);
     let mut p = Paragraph::default();
     let mut font = Font::default();
-    if let Ok(data) = super::package::compound(&super::package::native(&name, &raw)) {
+    if let Ok(data) = package::compound(&package::native(&name, &raw)) {
         font.attachment = Some(Arc::new(Attachment {
             class: "Package".into(),
             data,
@@ -703,6 +738,72 @@ fn attachment(f: &EmbeddedFile) -> Paragraph {
     }
     p.runs.push((font, format!("[{name}]")));
     p
+}
+
+/// Local time: year, month, day, weekday (0 = Sunday), hour, minute.
+#[cfg(target_os = "linux")]
+fn local(unix: i64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let d = gtk::glib::DateTime::from_unix_utc(unix).ok()?.to_local().ok()?;
+    Some((
+        d.year(),
+        d.month() as u32,
+        d.day_of_month() as u32,
+        d.day_of_week() as u32 % 7,
+        d.hour() as u32,
+        d.minute() as u32,
+    ))
+}
+
+/// Local time: year, month, day, weekday (0 = Sunday), hour, minute.
+#[cfg(windows)]
+fn local(unix: i64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    // 100 ns intervals since 1601.
+    let ticks = u64::try_from(unix.checked_add(11_644_473_600)?.checked_mul(10_000_000)?).ok()?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: plain conversions between stack structures.
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut here: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut here) == 0
+        {
+            return None;
+        }
+        Some((
+            here.wYear as i32,
+            here.wMonth as u32,
+            here.wDay as u32,
+            here.wDayOfWeek as u32,
+            here.wHour as u32,
+            here.wMinute as u32,
+        ))
+    }
+}
+
+/// "Tuesday, October 27, 2020   6:47 AM", as OneNote shows a page's date.
+fn date_line((year, month, day, weekday, hour, minute): (i32, u32, u32, u32, u32, u32)) -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    ];
+    let clock = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!(
+        "{}, {} {day}, {year}   {clock}:{minute:02} {}",
+        DAYS[weekday as usize % 7],
+        MONTHS[(month as usize).clamp(1, 12) - 1],
+        if hour < 12 { "AM" } else { "PM" }
+    )
 }
 
 /// All pages as one document, each page starting on a new page.
@@ -761,6 +862,13 @@ mod tests {
         assert!(import(&TOC, "x.onetoc2").is_err());
         assert!(import_notebook(std::path::Path::new("/nonexistent/Open Notebook.onetoc2")).is_err());
         assert!(import(&data, "broken.one").is_err());
+    }
+
+    #[test]
+    fn formats_dates_like_onenote() {
+        assert_eq!(date_line((2020, 10, 27, 2, 6, 47)), "Tuesday, October 27, 2020   6:47 AM");
+        assert_eq!(date_line((2024, 5, 1, 3, 0, 5)), "Wednesday, May 1, 2024   12:05 AM");
+        assert_eq!(date_line((2024, 5, 1, 3, 13, 0)), "Wednesday, May 1, 2024   1:00 PM");
     }
 
     #[test]

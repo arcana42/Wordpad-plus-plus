@@ -68,6 +68,10 @@ Choose **Object → Browse for file…** to insert a copy of a local file as a W
 - Save new embedded files as RTF, DOCX or ODT. RTF provides the most direct Windows object editing. Imported Office objects are preserved in the original package when Wordpad++ can save with the original layout. Rebuilding a document or changing formats can discard those original entries. Use **Save as** to keep a copy.
 - PDF and text exports do not carry the embedded file data.
 
+## OneNote
+
+OneNote files open read-only: sections (`.one`), notebooks (the `.onetoc2` table of contents, with the section files beside it) and notebook packages (`.onepkg`). Each section gets a tab along the top, in place of the ruler, in its OneNote colour; sections in section groups are named "Group › Section". When a section has more than one page, its pages appear as tabs on the left, and the window widens to make room for them (unless it is maximized). **View → Ruler** becomes **View → Tabs** to show or hide the tabs. **Ctrl+Page Down** and **Ctrl+Page Up** move between pages. Text formatting, lists, links, tables, pictures and attached files are kept, and ink drawings and handwriting become pictures. If a notebook's table of contents lists no section that is on this computer, Wordpad++ reads the section files in its folder instead. Saving asks for a new file, with every page in one DOCX, ODT, RTF or text document, each starting on a new page. Each page keeps its own undo history while the notebook is open. This works the same way on Windows and Linux.
+
 ## Native page layout
 
 Use **File → Print → Page preview** for the paginated view. The editing window stays continuous. The built-in renderer reads paper sizes, margins, section changes, table widths, row heights, merged cells, drawing positions and saved page boundaries. It can draw basic shapes and linked text frames, read standard WMF images, and lay out footnotes separately from headers. Preview, printing of composed pages and PDF export share the same layout code.
@@ -190,7 +194,6 @@ Settings and drafts follow the XDG base directories instead of `%LOCALAPPDATA%`:
 - The ribbon and menu icons are line drawings in the style of the Windows glyphs, drawn at the screen's scale so they stay sharp with any icon theme. Windows font names fall back to similar fonts.
 - Files open by their content as well as their extension, so text files with other names (README, `.md`, `.log`, `.csv`) and RTF files named `.doc` open too. Text in UTF-16 or Windows-1252 is read and saved back as UTF-8. Saving keeps the format the file was read as. Word 97–2003 `.doc` files and PDFs cannot be opened; Wordpad++ says so.
 - Windows metafile (WMF) pictures in imported documents are skipped.
-- OneNote files open read-only: sections (`.one`), notebooks (the `.onetoc2` table of contents, with the section files beside it) and notebook packages (`.onepkg`). Each section gets a tab along the top, in place of the ruler, in its OneNote colour; sections in section groups are named "Group › Section". When a section has more than one page, its pages appear as tabs on the left, and the window widens to make room for them (unless it is maximized). **View → Ruler** becomes **View → Tabs** to show or hide the tabs. **Ctrl+Page Down** and **Ctrl+Page Up** move between pages. Text formatting, lists, links, tables, pictures and attached files are kept, and ink drawings and handwriting become pictures. If a notebook's table of contents lists no section that is on this computer, Wordpad++ reads the section files in its folder instead. Saving asks for a new file, with every page in one DOCX, ODT, RTF or text document, each starting on a new page.
 
 ### Test on Linux
 

@@ -55,6 +55,13 @@ pub const BROWSE_OBJECT: u16 = 363;
 pub const HEADING_FIRST: u16 = 370;
 pub const HEADING_LAST: u16 = 376;
 pub const OBJECT_FIRST: u16 = 400;
+/// OneNote: next and previous page, section tabs and page tabs.
+pub const NEXT_PAGE: u16 = 2998;
+pub const PREVIOUS_PAGE: u16 = 2999;
+pub const SECTION_FIRST: u16 = 3000;
+pub const SECTION_LAST: u16 = 3999;
+pub const PAGE_FIRST: u16 = 4000;
+pub const PAGE_LAST: u16 = 5999;
 pub const SCROLL_HERE: u16 = 350;
 pub const SCROLL_TOP: u16 = 351;
 pub const SCROLL_BOTTOM: u16 = 352;

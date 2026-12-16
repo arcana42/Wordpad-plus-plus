@@ -6,7 +6,6 @@ pub mod dialogs;
 pub mod gdi;
 pub mod icons;
 pub mod menus;
-pub mod onenote;
 pub mod open;
 pub mod package;
 pub mod preview;

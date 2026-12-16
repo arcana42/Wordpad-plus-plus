@@ -75,7 +75,7 @@ struct NotePage {
 
 enum Outcome {
     Open(Content, Option<Vec<u8>>, String),
-    Notebook(Vec<super::onenote::Section>),
+    Notebook(Vec<crate::onenote::Section>),
     Saved { preserved: bool },
     ConfirmRebuild(Content),
 }
@@ -2227,11 +2227,7 @@ impl App {
         self.path
             .borrow()
             .as_deref()
-            .and_then(|p| match extension(p).as_str() {
-                // Tables of contents have generic names; show the notebook's.
-                "onetoc2" => p.parent().and_then(Path::file_name),
-                _ => p.file_name(),
-            })
+            .and_then(crate::onenote::display_name)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into())
     }
@@ -2514,9 +2510,13 @@ impl App {
         let current = self.path.borrow().clone();
         let stem = current
             .as_deref()
-            .and_then(|p| match extension(p).as_str() {
-                "onetoc2" => p.parent().and_then(Path::file_name),
-                _ => p.file_stem(),
+            .and_then(|p| {
+                // A notebook's table of contents suggests the notebook's name.
+                if extension(p) == "onetoc2" {
+                    crate::onenote::display_name(p)
+                } else {
+                    p.file_stem()
+                }
             })
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
@@ -2734,7 +2734,7 @@ impl App {
                     .unwrap_or_else(|| p.blocks.clone())
             })
             .collect();
-        Ok(crate::edit::content_for(super::onenote::combine(&docs), ext))
+        Ok(crate::edit::content_for(crate::onenote::combine(&docs), ext))
     }
     /// Unsaved changes in the document, or in any OneNote page.
     fn dirty(&self) -> bool {
@@ -2757,7 +2757,7 @@ impl App {
 
     // ----- OneNote notebooks -------------------------------------------------
 
-    fn install_notebook(self: &Rc<Self>, path: PathBuf, sections: Vec<super::onenote::Section>) {
+    fn install_notebook(self: &Rc<Self>, path: PathBuf, sections: Vec<crate::onenote::Section>) {
         let mut list: Vec<NoteSection> = sections
             .into_iter()
             .map(|s| NoteSection {
@@ -3324,7 +3324,7 @@ impl App {
         // Wordpad++ cannot write OneNote files, so a draft of one is restored
         // as a new document.
         let path = if unchanged {
-            draft.original.clone().filter(|p| !super::open::is_onenote_path(p))
+            draft.original.clone().filter(|p| !crate::onenote::is_path(p))
         } else {
             None
         };

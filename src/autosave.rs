@@ -340,7 +340,7 @@ impl App {
                 &format!("Could not change Auto save.\n\n{err}"),
                 MB_ICONWARNING,
             );
-        } else if on && self.edit.get().dirty() {
+        } else if on && self.dirty() {
             self.schedule_draft()
         } else if !on {
             KillTimer(self.hwnd, TIMER);
@@ -364,6 +364,7 @@ impl App {
         let office = {
             let objects = self.objects.borrow();
             matches!(ext.as_str(), "docx" | "odt")
+                || self.in_notebook()
                 || objects.margins.is_some()
                 || objects.columns.is_some()
                 || !objects.entries.is_empty()
@@ -402,7 +403,7 @@ impl App {
             KillTimer(self.hwnd, TIMER);
             return previous;
         }
-        if !self.edit.get().dirty() {
+        if !self.dirty() {
             KillTimer(self.hwnd, TIMER);
             return state.clear();
         }

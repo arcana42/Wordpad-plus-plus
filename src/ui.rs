@@ -1,6 +1,8 @@
 use super::*;
 pub(crate) mod dialogs;
 mod flyout;
+pub(crate) mod notebook;
+use notebook::{SIDEBAR, TABS_HEIGHT};
 mod picker;
 mod ribbon;
 
@@ -276,10 +278,20 @@ impl App {
             && pt.y < self.px(page.1 + page.3)
     }
     fn page(&self, w: i32, h: i32) -> Box2 {
+        // A OneNote notebook shows section tabs where the ruler goes, and
+        // page tabs on the left when the section has more than one page.
+        let (tabs, side) = self.bars();
         let top = self.ribbon_bottom()
-            + if self.ruler.get() { 28 } else { 0 }
+            + if tabs {
+                TABS_HEIGHT
+            } else if self.ruler_shown() {
+                28
+            } else {
+                0
+            }
             + if self.finding.get() { 46 } else { 0 };
-        Box2(0, top, w, h - top - if self.status.get() { 30 } else { 0 })
+        let left = if side { SIDEBAR } else { 0 };
+        Box2(left, top, w - left, h - top - if self.status.get() { 30 } else { 0 })
     }
     unsafe fn buttons(&self) -> Vec<(u16, Box2)> {
         let (w, h) = self.dimensions();
@@ -304,6 +316,7 @@ impl App {
         if !self.folded.get() {
             ribbon::add(&mut v, w);
         }
+        v.extend(self.notebook_buttons(w, self.page(w, h)));
         let row = self.ribbon_bottom() + 7;
         if self.finding.get() {
             v.extend([
@@ -322,7 +335,7 @@ impl App {
             .map_or(0, |(id, _)| id)
     }
     pub unsafe fn ruler_click(&self, point: POINT) {
-        if !self.ruler.get() || self.job.borrow().is_some() {
+        if !self.ruler_shown() || self.job.borrow().is_some() {
             return;
         }
         let (w, h) = self.dimensions();
@@ -496,7 +509,8 @@ impl App {
                 );
             }
         }
-        if self.ruler.get() {
+        self.draw_notebook(&c, w, page);
+        if self.ruler_shown() {
             let y = page.1 - 27;
             let step = 96 * self.zoom.get() / 100;
             let (major, ticks, label) = match self.units.get() {
@@ -556,13 +570,21 @@ impl App {
                 .into()
             } else if !self.note.borrow().is_empty() {
                 self.note.borrow().clone()
+            } else if let Some(name) = self.tab_name(self.hover.get()) {
+                name
             } else if self.hover.get() != 0 {
                 tool(self.hover.get()).1.into()
             } else {
                 self.path
                     .borrow()
                     .as_deref()
-                    .map(extension)
+                    .map(|p| {
+                        if onenote::is_path(p) {
+                            "OneNote".into()
+                        } else {
+                            extension(p)
+                        }
+                    })
                     .unwrap_or_else(|| "New document".into())
                     .to_uppercase()
             };
@@ -580,6 +602,10 @@ impl App {
         let buttons = self.buttons();
         let hovered = self.hover.get();
         for (id, b) in buttons {
+            // Notebook tabs are drawn above.
+            if (SECTION_FIRST..=PAGE_LAST).contains(&id) {
+                continue;
+            }
             let hot = hovered == id;
             let header = b.1 < 42;
             let hover = if header { caption.hover } else { hover };
