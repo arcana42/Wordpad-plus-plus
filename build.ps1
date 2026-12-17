@@ -27,6 +27,7 @@ try {
         Add-Type -Path (Join-Path $PSScriptRoot 'version.cs')
     }
     [WordpadFileVersion]::Stamp((Get-Item -LiteralPath $release).FullName, $version)
+    Write-Host "Built Wordpad++ $($version.ToString(2))"
     Get-Item -LiteralPath $release
 } finally {
     $env:Path = $oldPath

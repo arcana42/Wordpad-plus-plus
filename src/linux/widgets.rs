@@ -103,6 +103,8 @@ mod picture {
         pub texture: RefCell<Option<gdk::Texture>>,
         pub picture: RefCell<Option<layout::Picture>>,
         pub zoom: RefCell<Option<Rc<Cell<f64>>>>,
+        /// The editor's text width, in pixels.
+        pub line: RefCell<Option<Rc<Cell<i32>>>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for Picture {
@@ -121,21 +123,63 @@ mod picture {
                 .map_or((300, 300), |p| p.display_size());
             (w as f64 / 15. * zoom, h as f64 / 15. * zoom)
         }
+        /// The width the picture takes in the line: all of it for a picture
+        /// on the right, which then draws at the right end.
+        fn span(&self) -> f64 {
+            let w = self.size().0;
+            let right = self.picture.borrow().as_ref().is_some_and(|p| p.right);
+            let line = self.line.borrow().as_ref().map_or(0, |l| l.get()) as f64;
+            if right && line - 4. > w {
+                line - 4.
+            } else {
+                w
+            }
+        }
+    }
+    impl Picture {
+        /// A picture placed freely is shown over the page, not in the text:
+        /// in the text it is a placeholder that takes no room.
+        pub(super) fn placed(&self) -> bool {
+            self.picture.borrow().as_ref().is_some_and(|p| p.at.is_some())
+        }
     }
     impl PaintableImpl for Picture {
         fn intrinsic_width(&self) -> i32 {
-            self.size().0.round().max(1.) as i32
+            if self.placed() {
+                return 1;
+            }
+            self.span().round().max(1.) as i32
         }
         fn intrinsic_height(&self) -> i32 {
+            if self.placed() {
+                return 1;
+            }
             self.size().1.round().max(1.) as i32
         }
         fn intrinsic_aspect_ratio(&self) -> f64 {
-            let (w, h) = self.size();
-            w / h.max(1.)
+            if self.placed() {
+                return 1.;
+            }
+            self.span() / self.size().1.max(1.)
         }
         fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if self.placed() {
+                return;
+            }
             if let Some(t) = self.texture.borrow().as_ref() {
-                t.snapshot(snapshot, width, height);
+                // A picture on the right fills the end of its span.
+                let (w, h) = self.size();
+                let span = self.span();
+                if span > w + 0.5 {
+                    let scale = width / span.max(1.);
+                    let (pw, ph) = (w * scale, (h * scale).min(height));
+                    snapshot.save();
+                    snapshot.translate(&gtk::graphene::Point::new((width - pw) as f32, 0.));
+                    t.snapshot(snapshot, pw, ph);
+                    snapshot.restore();
+                } else {
+                    t.snapshot(snapshot, width, height);
+                }
             }
         }
     }
@@ -146,7 +190,7 @@ glib::wrapper! {
 impl Picture {
     /// A picture whose size follows the editor zoom. Returns None when the
     /// data cannot be decoded.
-    pub fn new(p: &layout::Picture, zoom: Rc<Cell<f64>>) -> Option<Self> {
+    pub fn new(p: &layout::Picture, zoom: Rc<Cell<f64>>, line: Rc<Cell<i32>>) -> Option<Self> {
         let pixbuf = super::canvas::decode(&p.data).ok()?;
         #[allow(deprecated)]
         let texture = gdk::Texture::for_pixbuf(&pixbuf);
@@ -154,10 +198,18 @@ impl Picture {
         obj.imp().texture.replace(Some(texture));
         obj.imp().picture.replace(Some(p.clone()));
         obj.imp().zoom.replace(Some(zoom));
+        obj.imp().line.replace(Some(line));
         Some(obj)
     }
     pub fn picture(&self) -> Option<layout::Picture> {
         self.imp().picture.borrow().clone()
+    }
+    pub fn texture(&self) -> Option<gdk::Texture> {
+        self.imp().texture.borrow().clone()
+    }
+    /// Whether the picture is placed freely on the page.
+    pub fn placed(&self) -> bool {
+        self.imp().placed()
     }
     pub fn set_picture(&self, p: layout::Picture) {
         self.imp().picture.replace(Some(p));

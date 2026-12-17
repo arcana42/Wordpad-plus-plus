@@ -126,7 +126,8 @@ impl<'a> Menu<'a> {
             (231, ABOUT, "\u{e946}", "About Wordpad++"),
             (267, EXIT, "\u{e8bb}", "Exit"),
         ] {
-            let split = matches!(id, AS | PRINT);
+            // New, Save as and Print also open a pane of choices.
+            let split = matches!(id, NEW | AS | PRINT);
             self.row(
                 Box2(6, y, if split { 163 } else { 194 }, 35),
                 Choice::Command(id),
@@ -145,15 +146,25 @@ impl<'a> Menu<'a> {
         if self.pane != 0 {
             self.headings.push((
                 Box2(222, 5, 214, 34),
-                if self.pane == AS { "Save as" } else { "Print" },
+                match self.pane {
+                    NEW => "New",
+                    AS => "Save as",
+                    _ => "Print",
+                },
             ));
             self.lines.push(Box2(222, 39, 214, 1));
-            let rows: &[(Choice, &str, &str)] = if self.pane == AS {
+            let rows: &[(Choice, &str, &str)] = if self.pane == NEW {
+                &[
+                    (Choice::Command(NEW), "Document", ""),
+                    (Choice::Command(NEW_NOTEBOOK), "Notebook", "OneNote"),
+                ]
+            } else if self.pane == AS {
                 &[
                     (Choice::SaveAs(1), "Word document", "DOCX"),
                     (Choice::SaveAs(2), "OpenDocument text", "ODT"),
                     (Choice::SaveAs(3), "Rich text", "RTF"),
                     (Choice::SaveAs(4), "Plain text", "TXT"),
+                    (Choice::SaveAs(6), "OneNote", "ONETOC2"),
                     (Choice::Command(PDF), "Export PDF", "PDF"),
                 ]
             } else {
@@ -172,6 +183,7 @@ impl<'a> Menu<'a> {
                         Choice::Command(PAGE_SETUP) => "\u{e8a4}",
                         Choice::Command(PREVIEW) => "\u{e8a1}",
                         Choice::Command(PDF) => "\u{ea90}",
+                        Choice::Command(NEW_NOTEBOOK) | Choice::SaveAs(6) => "\u{e7bc}",
                         _ => "\u{e8a5}",
                     },
                     name,
@@ -434,7 +446,7 @@ impl<'a> Menu<'a> {
                     return None;
                 }
                 if matches!(key, VK_UP | VK_DOWN)
-                    && matches!(item.choice, Choice::Expand(AS | PRINT))
+                    && matches!(item.choice, Choice::Expand(NEW | AS | PRINT))
                 {
                     return None;
                 }
@@ -520,7 +532,7 @@ impl<'a> Menu<'a> {
             if hot || self.id == VIEW && item.choice == Choice::Expand(self.pane) {
                 c.round(item.rect, hover, 4);
             }
-            if let Choice::Expand(AS | PRINT) = item.choice {
+            if let Choice::Expand(NEW | AS | PRINT) = item.choice {
                 c.fill(Box2(x, y + 4, 1, h - 8), line);
                 c.glyph(item.rect, "\u{e76c}", 11, accent);
                 continue;
@@ -761,18 +773,13 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                         && menu.hot.get().is_some_and(|i| {
                             matches!(
                                 menu.items[i].choice,
-                                Choice::Command(AS | PRINT) | Choice::Expand(AS | PRINT)
+                                Choice::Command(NEW | AS | PRINT) | Choice::Expand(NEW | AS | PRINT)
                             )
                         }) =>
                 {
-                    let current = menu.items[menu.hot.get().unwrap()].choice;
-                    result = Some(Choice::Expand(
-                        if matches!(current, Choice::Command(AS) | Choice::Expand(AS)) {
-                            AS
-                        } else {
-                            PRINT
-                        },
-                    ));
+                    if let Choice::Command(id) | Choice::Expand(id) = menu.items[menu.hot.get().unwrap()].choice {
+                        result = Some(Choice::Expand(id));
+                    }
                     break;
                 }
                 VK_SPACE | VK_RETURN => {

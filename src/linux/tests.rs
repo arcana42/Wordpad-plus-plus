@@ -55,6 +55,419 @@ fn editor_workflows() {
     embedded_files();
     files_by_content();
     prompt_answers_once();
+    notebook_edits();
+    notebook_pictures();
+    free_pictures();
+}
+
+/// On notebook pages a picture can be placed anywhere on the page: it
+/// leaves the text, shows over the page where it was put, moves, undoes,
+/// deletes, follows the zoom, and keeps its place in each OneNote format.
+fn free_pictures() {
+    use crate::onenote::{Page, Section};
+    let line = |t: &str| {
+        let mut p = Paragraph::default();
+        p.runs.push((crate::odt::Font::default(), t.to_owned()));
+        p
+    };
+    let png = {
+        let mut pixmap = tiny_skia::Pixmap::new(120, 80).unwrap();
+        pixmap.fill(tiny_skia::Color::from_rgba8(30, 90, 200, 255));
+        pixmap.encode_png().unwrap()
+    };
+    let mut with_picture = line("Picture here");
+    let mut pic = crate::pages::picture(png.clone(), false).unwrap();
+    pic.width = 1800;
+    pic.height = 1200;
+    with_picture.extra.images.push(pic);
+    let show = |blocks: Vec<Block>| {
+        let e = Editor::new(Content::Document(blocks)).unwrap();
+        e.set_free_pictures(true);
+        let window = gtk::Window::new();
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_child(Some(&e.view));
+        window.set_child(Some(&scroll));
+        window.set_default_size(800, 600);
+        window.present();
+        pump();
+        e.sync_floats();
+        pump();
+        (e, window)
+    };
+    let text = |e: &Editor| {
+        let (a, b) = e.buffer.bounds();
+        e.buffer.slice(&a, &b, true).to_string()
+    };
+    let placeholder = |e: &Editor| text(e).chars().position(|c| c == '\u{fffc}').map(|i| i as i32);
+    let placed = |doc: &[Block]| -> Vec<(i32, i32)> {
+        doc.iter()
+            .filter_map(|b| match b { Block::Para(p) => Some(&p.extra.images), _ => None })
+            .flatten()
+            .filter_map(|p| p.at)
+            .collect()
+    };
+    // Where the floating pictures are drawn, in buffer pixels, with size.
+    let shown = |e: &Editor| -> Vec<(i32, i32, i32, i32)> {
+        e.sync_floats();
+        pump();
+        e.float_boxes()
+    };
+    let expect = |e: &Editor, at: (i32, i32)| {
+        let z = e.zoom();
+        let x = 22 + (at.0 as f64 / 15. * z).round() as i32;
+        let y = (at.1 as f64 / 15. * z).round() as i32;
+        let (w, h) = ((1800. / 15. * z).round() as i32, (1200. / 15. * z).round() as i32);
+        (x, y, w, h)
+    };
+
+    let (e, window) = show(vec![Block::Para(line("Top")), Block::Para(with_picture), Block::Para(line("Bottom"))]);
+    assert!(shown(&e).is_empty(), "a picture in the text is not placed");
+    let height = e.view.line_yrange(&e.buffer.end_iter()).0;
+    // Drag it out of the text: it is placed where it was dropped.
+    let off = placeholder(&e).unwrap();
+    e.place_picture(off, Some((2880, 1440)));
+    assert_eq!(placed(&e.document()), [(2880, 1440)]);
+    assert_eq!(shown(&e), [expect(&e, (2880, 1440))]);
+    assert!(e.view.line_yrange(&e.buffer.end_iter()).0 < height, "the text closes up");
+    // Move it again: one picture, at the new place.
+    e.place_picture(placeholder(&e).unwrap(), Some((4320, 720)));
+    assert_eq!(shown(&e), [expect(&e, (4320, 720))]);
+    // Undo and redo step through the moves.
+    e.undo();
+    assert_eq!(shown(&e), [expect(&e, (2880, 1440))]);
+    e.undo();
+    assert!(shown(&e).is_empty(), "back in the text");
+    assert!(placed(&e.document()).is_empty());
+    e.redo();
+    e.redo();
+    assert_eq!(shown(&e), [expect(&e, (4320, 720))]);
+    // The picture follows the zoom.
+    e.set_zoom(2.);
+    pump();
+    assert_eq!(shown(&e), [expect(&e, (4320, 720))]);
+    e.set_zoom(1.);
+    pump();
+    // A placed picture just moved is chosen. Typing does not delete it: it
+    // lets it go. Delete removes a chosen one; undo brings it back.
+    e.place_picture(placeholder(&e).unwrap(), Some((4320, 720)));
+    assert!(e.has_chosen());
+    assert!(!e.float_key(gtk::gdk::Key::a), "a letter is typed as usual");
+    assert!(!e.has_chosen());
+    assert_eq!(shown(&e).len(), 1, "typing keeps the picture");
+    e.place_picture(placeholder(&e).unwrap(), Some((4320, 720)));
+    assert!(e.float_key(gtk::gdk::Key::Delete));
+    assert!(shown(&e).is_empty(), "Delete removes the chosen picture");
+    e.undo();
+    assert_eq!(shown(&e), [expect(&e, (4320, 720))]);
+    // Selected in the text and deleted, it goes; undo brings it back.
+    let off = placeholder(&e).unwrap();
+    e.select(off, off + 1);
+    e.view.emit_delete_from_cursor(gtk::DeleteType::Chars, 1);
+    assert!(shown(&e).is_empty(), "deleted");
+    e.undo();
+    assert_eq!(shown(&e), [expect(&e, (4320, 720))]);
+    let doc = e.document();
+    window.destroy();
+
+    // Saved and opened again, in each OneNote format, it is where it was.
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["one", "onetoc2", "onepkg"] {
+        let sections = vec![Section {
+            name: "Free".into(),
+            color: None,
+            pages: vec![Page { title: "Free page".into(), level: 1, blocks: doc.clone() }],
+        }];
+        let opened = crate::onenote_write::save_as(&dir.path().join(format!("Free {ext}.{ext}")), ext, &sections).unwrap();
+        let back = crate::onenote::open(&opened).unwrap().unwrap();
+        let blocks = back.into_iter().flat_map(|s| s.pages).next().unwrap().blocks;
+        assert_eq!(placed(&blocks), [(4320, 720)], "{ext}");
+        let (e, window) = show(blocks);
+        assert_eq!(shown(&e), [expect(&e, (4320, 720))], "{ext}: shown where it was");
+        assert!(text(&e).contains("Picture here") && text(&e).contains("Bottom"), "{ext}");
+        window.destroy();
+    }
+}
+
+/// Creates pictures on a OneNote page (one drawn with the Draw dialog's pen,
+/// one as if inserted from a file), moves them (to the other side, and by
+/// cut and paste into another paragraph) and resizes one. Saves the page in
+/// each OneNote format and opens it again; then moves the pictures again on
+/// the reopened page, saves, and opens it once more.
+fn notebook_pictures() {
+    use crate::onenote::{Page, Section};
+    let line = |t: &str| {
+        let mut p = Paragraph::default();
+        p.runs.push((crate::odt::Font::default(), t.to_owned()));
+        Block::Para(p)
+    };
+    // A drawing, made the way the Draw dialog makes it, and a file picture.
+    let strokes: Vec<super::dialogs::Stroke> = vec![
+        (0xc00000, 3.0, vec![(20., 20.), (180., 100.), (300., 40.)]),
+        (0x1254b8, 3.0, vec![(40., 150.), (260., 150.)]),
+    ];
+    let drawn = super::dialogs::sketch_png(&strokes, 320, 180).unwrap();
+    let file = {
+        let mut pixmap = tiny_skia::Pixmap::new(90, 60).unwrap();
+        pixmap.fill(tiny_skia::Color::from_rgba8(34, 177, 76, 255));
+        pixmap.encode_png().unwrap()
+    };
+    assert_ne!(drawn, file);
+
+    // Shows `blocks` in an editor in a window.
+    let show = |blocks: Vec<Block>| {
+        let e = Editor::new(Content::Document(blocks)).unwrap();
+        let window = gtk::Window::new();
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_child(Some(&e.view));
+        window.set_child(Some(&scroll));
+        window.set_default_size(800, 600);
+        window.present();
+        pump();
+        (e, window)
+    };
+    // The cursor at the end of the paragraph with this text.
+    let cursor_at = |e: &Editor, text: &str| {
+        // Count in the buffer's text, where each picture is one character.
+        let (a, b) = e.buffer.bounds();
+        let all = e.buffer.slice(&a, &b, true).to_string();
+        let at = all.find(text).expect(text) + text.len();
+        let at = all[..at].chars().count() as i32;
+        e.select(at, at);
+    };
+    // Every picture in the buffer, by offset and picture.
+    let pictures = |e: &Editor| {
+        let mut out = vec![];
+        let mut it = e.buffer.start_iter();
+        loop {
+            if let Some(p) = it.paintable().and_then(|p| p.downcast::<super::widgets::Picture>().ok()) {
+                out.push((it.offset(), p.picture().unwrap()));
+            }
+            if !it.forward_char() {
+                break;
+            }
+        }
+        out
+    };
+    // Cuts the picture at `at` and pastes it at the end of `text`.
+    let move_to = |e: &Editor, at: i32, text: &str| {
+        e.select(at, at + 1);
+        e.view.emit_cut_clipboard();
+        pump();
+        cursor_at(e, text);
+        e.paste(false);
+        pump();
+    };
+    // The page as a list: "text" for paragraphs, and "drawn"/"file" with
+    // "(right)" for pictures, in order, with pictures placed after a
+    // paragraph's text after it.
+    let outline = |doc: &[Block]| -> Vec<String> {
+        let mut out = vec![];
+        for b in doc {
+            let Block::Para(p) = b else { continue };
+            let name = |pic: &crate::layout::Picture| {
+                let what = if *pic.data == *drawn { "drawn" } else if *pic.data == *file { "file" } else { "other" };
+                format!("{what}{}", if pic.right { " (right)" } else { "" })
+            };
+            for (i, pic) in p.extra.images.iter().enumerate() {
+                if !crate::layout::trails(p, i) {
+                    out.push(name(pic));
+                }
+            }
+            let t: String = p.runs.iter().map(|r| r.1.as_str()).collect();
+            if !t.trim().is_empty() {
+                out.push(t);
+            }
+            for (i, pic) in p.extra.images.iter().enumerate() {
+                if crate::layout::trails(p, i) {
+                    out.push(name(pic));
+                }
+            }
+        }
+        out
+    };
+    let size_of = |doc: &[Block], data: &[u8]| {
+        doc.iter()
+            .filter_map(|b| match b { Block::Para(p) => Some(&p.extra.images), _ => None })
+            .flatten()
+            .find(|p| *p.data == *data)
+            .map(|p| (p.width, p.height))
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let save_and_open = |name: &str, ext: &str, blocks: Vec<Block>| -> Vec<Block> {
+        let sections = vec![Section {
+            name: "Pictures".into(),
+            color: None,
+            pages: vec![Page { title: "Moved pictures".into(), level: 1, blocks }],
+        }];
+        let opened = crate::onenote_write::save_as(&dir.path().join(format!("{name} {ext}.{ext}")), ext, &sections).unwrap();
+        let back = crate::onenote::open(&opened).unwrap().unwrap();
+        let page = back.into_iter().flat_map(|s| s.pages).find(|p| p.title == "Moved pictures").unwrap();
+        // Drop the title and date lines that the reader adds.
+        page.blocks
+            .into_iter()
+            .filter(|b| !matches!(b, Block::Para(p) if p.runs.first().is_some_and(|r| r.1 == "Moved pictures" || r.0.color == Some(0x767676))))
+            .collect()
+    };
+
+    for ext in ["one", "onetoc2", "onepkg"] {
+        // Create: the drawing goes in "Intro", the file picture in "End".
+        let (e, window) = show(vec![line("Intro"), line("Middle"), line("End")]);
+        cursor_at(&e, "Intro");
+        assert!(e.insert_picture(crate::pages::picture(drawn.clone(), false).unwrap()));
+        cursor_at(&e, "End");
+        assert!(e.insert_picture(crate::pages::picture(file.clone(), false).unwrap()));
+        assert_eq!(pictures(&e).len(), 2);
+        // Move the drawing to the right side, as Switch picture side does.
+        let (at, mut pic) = pictures(&e).into_iter().find(|(_, p)| *p.data == *drawn).unwrap();
+        pic.right = !pic.right;
+        e.replace_picture(at, Some(pic));
+        // Move the file picture from "End" up to after "Middle", and make it larger.
+        let (at, _) = pictures(&e).into_iter().find(|(_, p)| *p.data == *file).unwrap();
+        move_to(&e, at, "Middle");
+        let (at, mut pic) = pictures(&e).into_iter().find(|(_, p)| *p.data == *file).unwrap();
+        pic.width = pic.width * 5 / 4;
+        pic.height = pic.height * 5 / 4;
+        let larger = (pic.width, pic.height);
+        e.replace_picture(at, Some(pic));
+        let edited = e.document();
+        assert_eq!(outline(&edited), ["drawn (right)", "Intro", "Middle", "file", "End"], "{ext}: in the editor");
+        window.destroy();
+
+        // Save and open again: the pictures are where they were moved to.
+        let back = save_and_open("First", ext, edited);
+        assert_eq!(outline(&back), ["drawn (right)", "Intro", "Middle", "file", "End"], "{ext}: reopened");
+        assert_eq!(size_of(&back, &file), larger, "{ext}: the larger size is kept");
+
+        // Move them again on the reopened page: the drawing back to the left
+        // and down after "End"; the file picture up to after "Intro".
+        let (e, window) = show(back);
+        let (at, mut pic) = pictures(&e).into_iter().find(|(_, p)| *p.data == *drawn).unwrap();
+        pic.right = false;
+        e.replace_picture(at, Some(pic));
+        let (at, _) = pictures(&e).into_iter().find(|(_, p)| *p.data == *drawn).unwrap();
+        move_to(&e, at, "End");
+        let (at, _) = pictures(&e).into_iter().find(|(_, p)| *p.data == *file).unwrap();
+        move_to(&e, at, "Intro");
+        let edited = e.document();
+        assert_eq!(outline(&edited), ["Intro", "file", "Middle", "End", "drawn"], "{ext}: moved again");
+        window.destroy();
+        let back = save_and_open("Second", ext, edited);
+        assert_eq!(outline(&back), ["Intro", "file", "Middle", "End", "drawn"], "{ext}: reopened again");
+        assert_eq!(size_of(&back, &file), larger, "{ext}: still the larger size");
+    }
+}
+
+/// Edits a OneNote page in the editor: changes text, deletes a picture and
+/// a table, adds a picture and a table. Saves the page in each OneNote format
+/// and as an Obsidian vault, opens each again, and checks the edits are there.
+fn notebook_edits() {
+    use crate::odt::Table;
+    use crate::onenote::{Page, Section};
+    let line = |t: &str| {
+        let mut p = Paragraph::default();
+        p.runs.push((crate::odt::Font::default(), t.to_owned()));
+        p
+    };
+    let png = crate::raster::png_for_tests();
+    let mut picture = Paragraph::default();
+    picture.extra.images.push(crate::pages::picture(png.clone(), false).unwrap());
+    let old_table = Table {
+        widths: vec![1440, 1440],
+        rows: vec![vec![vec![line("old a")], vec![line("old b")]]],
+    };
+    let blocks = vec![
+        Block::Para(line("Keep this")),
+        Block::Para(line("Change me")),
+        Block::Para(picture),
+        Block::Table(old_table),
+        Block::Para(line("End")),
+    ];
+    let e = Editor::new(Content::Document(blocks)).unwrap();
+    let window = gtk::Window::new();
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_child(Some(&e.view));
+    window.set_child(Some(&scroll));
+    window.set_default_size(800, 600);
+    window.present();
+    pump();
+    // Change text.
+    assert_eq!(e.replace_all("Change me", "Changed text"), 1);
+    // Delete the picture.
+    let at = {
+        let mut it = e.buffer.start_iter();
+        let mut found = None;
+        loop {
+            if it.paintable().is_some() {
+                found = Some(it.offset());
+                break;
+            }
+            if !it.forward_char() {
+                break;
+            }
+        }
+        found.expect("picture in the buffer")
+    };
+    e.replace_picture(at, None);
+    assert!(!e.document().iter().any(|b| matches!(b, Block::Para(p) if !p.extra.images.is_empty())));
+    // Delete the table.
+    let t = crate::edit::table_offsets_for_tests(&e)[0];
+    e.action(|| {
+        let mut a = e.buffer.iter_at_offset(t);
+        let mut b = e.buffer.iter_at_offset(t + 1);
+        e.buffer.delete(&mut a, &mut b);
+    });
+    assert!(!e.document().iter().any(|b| matches!(b, Block::Table(_))));
+    // Add a picture and a table at the end.
+    let end = e.buffer.end_iter().offset();
+    e.select(end, end);
+    assert!(e.insert_picture(crate::pages::picture(png, false).unwrap()));
+    e.insert_table(3, 2);
+    pump();
+    let cells = crate::edit::cells_for_tests(&e);
+    assert_eq!(cells.len(), 6);
+    type_text(&cells[0], "new a");
+    type_text(&cells[5], "new f");
+    let edited = e.document();
+    let sections = vec![Section {
+        name: "Edits".into(),
+        color: None,
+        pages: vec![Page { title: "Edited page".into(), level: 1, blocks: edited }],
+    }];
+    let check = |what: &str, sections: &[Section]| {
+        let page = sections.iter().flat_map(|s| &s.pages).find(|p| p.title == "Edited page")
+            .unwrap_or_else(|| panic!("{what}: page missing"));
+        let doc = &page.blocks;
+        let all = text(doc);
+        for want in ["Keep this", "Changed text", "End", "new a", "new f"] {
+            assert!(all.contains(want), "{what}: {want} missing from {all:?}");
+        }
+        for gone in ["Change me", "old a", "old b"] {
+            assert!(!all.contains(gone), "{what}: {gone} still in {all:?}");
+        }
+        let pictures: usize = doc.iter().map(|b| match b { Block::Para(p) => p.extra.images.len(), _ => 0 }).sum();
+        assert_eq!(pictures, 1, "{what}: one picture, the new one");
+        let tables: Vec<&Table> = doc.iter().filter_map(|b| match b { Block::Table(t) => Some(t), _ => None }).collect();
+        assert_eq!(tables.len(), 1, "{what}: one table, the new one");
+        assert_eq!((tables[0].rows.len(), tables[0].rows[0].len()), (2, 3), "{what}: 2 rows of 3");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["one", "onetoc2", "onepkg", "vault"] {
+        let path = dir.path().join(format!("Saved {ext}.{ext}"));
+        let opened = crate::onenote_write::save_as(&path, ext, &sections).unwrap();
+        let back = match ext {
+            "vault" => crate::obsidian::open(&opened).unwrap().unwrap().sections,
+            _ => crate::onenote::open(&opened).unwrap().unwrap(),
+        };
+        check(ext, &back);
+        // Reopen what was read and save it again: nothing is lost on the way.
+        if ext != "vault" {
+            let again = dir.path().join(format!("Again {ext}.{ext}"));
+            let opened = crate::onenote_write::save_as(&again, ext, &back).unwrap();
+            check(&format!("{ext} twice"), &crate::onenote::open(&opened).unwrap().unwrap());
+        }
+    }
+    window.destroy();
 }
 
 /// Choosing a button in "Save changes?" reports that button only. Closing a

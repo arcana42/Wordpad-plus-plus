@@ -351,9 +351,48 @@ pub fn table_picker(done: impl Fn(usize, usize) + 'static) -> gtk::Box {
 
 /// A small sketch canvas. Choose a pen, draw with the mouse, then insert the
 /// drawing as a PNG picture.
+/// A pen stroke in the Draw dialog: colour, width and points.
+pub type Stroke = (u32, f64, Vec<(f64, f64)>);
+
+fn paint_strokes(cr: &gtk::cairo::Context, strokes: &[Stroke]) {
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+    cr.set_line_join(gtk::cairo::LineJoin::Round);
+    for (color, width, points) in strokes {
+        cr.set_source_rgb(
+            (color >> 16 & 255) as f64 / 255.,
+            (color >> 8 & 255) as f64 / 255.,
+            (color & 255) as f64 / 255.,
+        );
+        cr.set_line_width(*width);
+        for (i, (x, y)) in points.iter().enumerate() {
+            if i == 0 {
+                cr.move_to(*x, *y);
+                cr.line_to(*x + 0.01, *y);
+            } else {
+                cr.line_to(*x, *y);
+            }
+        }
+        let _ = cr.stroke();
+    }
+}
+
+/// The drawing as a PNG, at twice the size of the canvas.
+pub fn sketch_png(strokes: &[Stroke], width: i32, height: i32) -> Option<Vec<u8>> {
+    let (w, h) = (width.max(1), height.max(1));
+    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, w * 2, h * 2).ok()?;
+    if let Ok(cr) = gtk::cairo::Context::new(&surface) {
+        cr.set_source_rgb(1., 1., 1.);
+        let _ = cr.paint();
+        cr.scale(2., 2.);
+        paint_strokes(&cr, strokes);
+    }
+    let mut png = Vec::new();
+    surface.write_to_png(&mut png).ok()?;
+    Some(png)
+}
+
 pub fn draw(parent: &gtk::Window, done: impl Fn(Vec<u8>) + 'static) {
     use std::cell::RefCell;
-    type Stroke = (u32, f64, Vec<(f64, f64)>);
     let (w, body, buttons) = dialog(parent, "Draw");
     w.set_resizable(true);
     let strokes: Rc<RefCell<Vec<Stroke>>> = Rc::default();
@@ -396,27 +435,7 @@ pub fn draw(parent: &gtk::Window, done: impl Fn(Vec<u8>) + 'static) {
     let frame = gtk::Frame::new(None);
     frame.set_child(Some(&area));
     body.append(&frame);
-    let paint = |cr: &gtk::cairo::Context, strokes: &[Stroke]| {
-        cr.set_line_cap(gtk::cairo::LineCap::Round);
-        cr.set_line_join(gtk::cairo::LineJoin::Round);
-        for (color, width, points) in strokes {
-            cr.set_source_rgb(
-                (color >> 16 & 255) as f64 / 255.,
-                (color >> 8 & 255) as f64 / 255.,
-                (color & 255) as f64 / 255.,
-            );
-            cr.set_line_width(*width);
-            for (i, (x, y)) in points.iter().enumerate() {
-                if i == 0 {
-                    cr.move_to(*x, *y);
-                    cr.line_to(*x + 0.01, *y);
-                } else {
-                    cr.line_to(*x, *y);
-                }
-            }
-            let _ = cr.stroke();
-        }
-    };
+    let paint = paint_strokes;
     {
         let strokes = strokes.clone();
         area.set_draw_func(move |_, cr, _, _| {
@@ -479,20 +498,7 @@ pub fn draw(parent: &gtk::Window, done: impl Fn(Vec<u8>) + 'static) {
                 w.close();
                 return;
             }
-            let (aw, ah) = (area.width().max(1), area.height().max(1));
-            let Ok(surface) =
-                gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, aw * 2, ah * 2)
-            else {
-                return;
-            };
-            if let Ok(cr) = gtk::cairo::Context::new(&surface) {
-                cr.set_source_rgb(1., 1., 1.);
-                let _ = cr.paint();
-                cr.scale(2., 2.);
-                paint(&cr, &strokes);
-            }
-            let mut png = Vec::new();
-            if surface.write_to_png(&mut png).is_ok() {
+            if let Some(png) = sketch_png(&strokes, area.width(), area.height()) {
                 done(png);
             }
             w.close();

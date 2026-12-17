@@ -53,3 +53,52 @@ pub unsafe fn png(width: i32, height: i32, paint: impl FnOnce(HDC)) -> files::Re
     chunk(b"IEND", &[]);
     Ok(data)
 }
+
+/// Whether this is Wine rather than Windows. Wine's Rich Edit shows only
+/// bitmap and metafile pictures, so pictures go to it as bitmaps there.
+pub fn wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll"));
+        !ntdll.is_null() && GetProcAddress(ntdll, b"wine_get_version\0".as_ptr()).is_some()
+    })
+}
+
+/// A packed device-independent bitmap (header and 32-bit rows, bottom up)
+/// of a drawing on white.
+pub unsafe fn dib(width: i32, height: i32, paint: impl FnOnce(HDC)) -> files::Result<Vec<u8>> {
+    assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
+    let mut info: BITMAPINFO = zeroed();
+    let b = &mut info.bmiHeader;
+    b.biSize = size_of::<BITMAPINFOHEADER>() as _;
+    b.biWidth = width;
+    b.biHeight = height;
+    b.biPlanes = 1;
+    b.biBitCount = 32;
+    let dc = CreateCompatibleDC(null_mut());
+    let mut pixels = null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+    if bitmap.is_null() || dc.is_null() {
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        return Err("Insufficient memory for this picture.".into());
+    }
+    let previous = SelectObject(dc, bitmap);
+    PatBlt(dc, 0, 0, width, height, WHITENESS);
+    paint(dc);
+    GdiFlush();
+    let stride = (width * 4) as usize;
+    let mut out = Vec::with_capacity(40 + stride * height as usize);
+    let header = &info.bmiHeader;
+    out.extend(header.biSize.to_le_bytes());
+    out.extend(header.biWidth.to_le_bytes());
+    out.extend(header.biHeight.to_le_bytes());
+    out.extend(header.biPlanes.to_le_bytes());
+    out.extend(header.biBitCount.to_le_bytes());
+    out.extend([0u8; 24]);
+    out.extend_from_slice(std::slice::from_raw_parts(pixels as *const u8, stride * height as usize));
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    Ok(out)
+}

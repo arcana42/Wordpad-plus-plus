@@ -204,6 +204,60 @@ pub fn raster_image(data: &[u8], crop: [f32; 4], degrees: f32) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// Draws a picture, keeping the last few decoded so a page that is
+/// scrolled or edited does not decode them again.
+#[cfg(windows)]
+pub unsafe fn draw_picture(dc: HDC, data: &std::sync::Arc<[u8]>, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+    thread_local! {
+        static DECODED: std::cell::RefCell<Vec<(std::sync::Arc<[u8]>, Image)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    DECODED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let i = match cache.iter().position(|(d, _)| std::sync::Arc::ptr_eq(d, data)) {
+            Some(i) => i,
+            None => {
+                let (img, _, _) = Image::read(data)?;
+                if cache.len() >= 12 {
+                    cache.remove(0);
+                }
+                cache.push((data.clone(), img));
+                cache.len() - 1
+            }
+        };
+        let mut g = null_mut();
+        if GdipCreateFromHDC(dc, &mut g) != 0 {
+            return Err("Cannot draw picture".into());
+        }
+        let status = GdipDrawImageRectI(g, cache[i].1.image, x, y, w, h);
+        GdipDeleteGraphics(g);
+        if status != 0 {
+            return Err("Could not draw the picture.".into());
+        }
+        Ok(())
+    })
+}
+/// A picture as a packed bitmap at most 1600 pixels across, for Rich Edit
+/// versions that show no PNG or JPEG pictures.
+#[cfg(windows)]
+pub fn dib_picture(data: &[u8]) -> Result<Vec<u8>> {
+    let (img, w, h) = Image::read(data)?;
+    let scale = (1600. / w.max(h) as f32).min(1.);
+    let (dw, dh) = (((w as f32 * scale).round() as i32).max(1), ((h as f32 * scale).round() as i32).max(1));
+    let mut drawn = false;
+    let bytes = unsafe {
+        raster::dib(dw, dh, |dc| {
+            let mut g = null_mut();
+            if GdipCreateFromHDC(dc, &mut g) == 0 {
+                drawn = GdipDrawImageRectI(g, img.image, 0, 0, dw, dh) == 0;
+                GdipDeleteGraphics(g);
+            }
+        })?
+    };
+    if !drawn {
+        return Err("Cannot convert the picture.".into());
+    }
+    Ok(bytes)
+}
 #[cfg(windows)]
 pub unsafe fn draw_embedded(dc: HDC, data: &[u8], x: i32, y: i32, w: i32, h: i32) -> Result<()> {
     let (img, _, _) = Image::read(data)?;
@@ -234,6 +288,7 @@ pub fn picture(data: Vec<u8>, right: bool) -> Result<Picture> {
         width,
         height: ((width as f64 * h as f64 / w as f64) as i32).clamp(60, 31000),
         y: 0,
+        at: None,
     })
 }
 #[cfg(windows)]
@@ -518,12 +573,7 @@ impl Flow {
         let mut before = px(l.before).max(0);
         let mut trailing = vec![];
         for (idx, pic) in p.extra.images.iter().enumerate() {
-            if p.extra
-                .placement
-                .inline_at
-                .get(idx)
-                .is_some_and(|&i| i > 0 && i >= p.runs.iter().map(|r| r.1.len()).sum())
-            {
+            if layout::trails(p, idx) {
                 trailing.push(pic);
                 continue;
             }

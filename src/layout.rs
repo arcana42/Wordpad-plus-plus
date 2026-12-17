@@ -31,6 +31,9 @@ pub struct Picture {
     pub height: i32,
     pub right: bool,
     pub y: i32,
+    /// Where a picture placed freely on a OneNote page sits, in twips from
+    /// the top left of the page's text; such a picture is not in the text.
+    pub at: Option<(i32, i32)>,
 }
 impl Picture {
     pub fn display_size(&self) -> (i32, i32) {
@@ -145,6 +148,15 @@ pub fn nested(table: Table) -> Paragraph {
         ..Default::default()
     }
 }
+/// Whether the paragraph's picture `index` comes after all of its text.
+pub fn trails(p: &Paragraph, index: usize) -> bool {
+    p.extra
+        .placement
+        .inline_at
+        .get(index)
+        .is_some_and(|&i| i > 0 && i >= p.runs.iter().map(|r| r.1.len()).sum())
+}
+
 pub fn head(b: &Block) -> Option<&Paragraph> {
     match b {
         Block::Para(p) => Some(p),
@@ -976,6 +988,7 @@ impl Media {
                         height: size("cy"),
                         right,
                         y: offset("positionV").clamp(0, 14400),
+                        at: None,
                     },
                     crop,
                     deg,
@@ -1017,6 +1030,7 @@ impl Media {
                     height: size("height", 2160).max(60),
                     right: pos == Some("right") || size("x", 0) > 1800,
                     y: size("y", 0),
+                    at: None,
                 },
                 [0.; 4],
                 deg,

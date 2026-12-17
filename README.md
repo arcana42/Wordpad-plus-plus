@@ -13,6 +13,7 @@ Wordpad++ is a rich-text editor for Windows 10/11 x64 and Linux, written in Rust
 - **Ctrl+S** still writes the document to disk. The asterisk marks changes that have not been saved to the document. Saving successfully removes the window’s recovery copy.
 - Launch Wordpad++ to restore the newest available draft and its text selection. Opening a named file looks for its matching draft. Each window uses its own copy. If several drafts are waiting, open additional Wordpad++ windows to restore them.
 - A file changed or moved outside Wordpad++, or one that needed a layout rebuild, can reopen as **Recovered copy of …**. Save it under a new name. A layout rebuild has the same limitations as a regular simplified save.
+- A OneNote notebook or Obsidian vault is kept whole: it comes back with its section and page tabs and its placed pictures, as **Recovered copy of …**. Saving it asks where, with OneNote section as the suggested format.
 - To discard a draft, choose **File → New** and answer **No** to the Save prompt. Opening a different document also prompts before replacing the current work. Turning off Auto save removes the active recovery copy, keeps the editor contents, and restores the usual close prompt. The setting is remembered on this PC.
 - Drafts are stored locally under `%LOCALAPPDATA%\Wordpad++\Drafts`. They contain document data and are not encrypted by Wordpad++. The 64 MiB document limit applies to recovery, too. If the title shows **Auto save failed**, save manually before closing.
 
@@ -70,7 +71,30 @@ Choose **Object → Browse for file…** to insert a copy of a local file as a W
 
 ## OneNote
 
-OneNote files open read-only: sections (`.one`), notebooks (the `.onetoc2` table of contents, with the section files beside it) and notebook packages (`.onepkg`). Each section gets a tab along the top, in place of the ruler, in its OneNote colour; sections in section groups are named "Group › Section". When a section has more than one page, its pages appear as tabs on the left, and the window widens to make room for them (unless it is maximized). **View → Ruler** becomes **View → Tabs** to show or hide the tabs. **Ctrl+Page Down** and **Ctrl+Page Up** move between pages. Text formatting, lists, links, tables, pictures and attached files are kept, and ink drawings and handwriting become pictures. If a notebook's table of contents lists no section that is on this computer, Wordpad++ reads the section files in its folder instead. Saving asks for a new file, with every page in one DOCX, ODT, RTF or text document, each starting on a new page. Each page keeps its own undo history while the notebook is open. This works the same way on Windows and Linux.
+OneNote sections (`.one`), notebooks (the `.onetoc2` table of contents, with the section files beside it) and notebook packages (`.onepkg`) open as notebooks. Each section gets a tab along the top, in place of the ruler, in its OneNote colour; sections in section groups are named "Group › Section". When a section has more than one page, its pages appear as tabs on the left, and the window widens to make room for them (unless it is maximized). **View → Ruler** becomes **View → Tabs** to show or hide the tabs. **Ctrl+Page Down** and **Ctrl+Page Up** move between pages. Text formatting, lists, links, tables, pictures and attached files are kept, and ink drawings and handwriting become pictures. If a notebook's table of contents lists no section that is on this computer, Wordpad++ reads the section files in its folder instead. Each page keeps its own undo history while the notebook is open.
+
+**New notebooks.** Choose **File → New → Notebook** (the arrow beside **New**) to start an empty notebook with one section and one page, ready for typing below the page title. **File → New** itself, or **New → Document**, still starts an ordinary document. Saving a new notebook asks for a file name and suggests a OneNote section.
+
+**Placing pictures anywhere.** On a notebook page, press a picture in the text and drag it: it leaves the text and stays wherever you drop it on the page, over the text, as pictures do in OneNote. Click a placed picture to select it (it is outlined), drag it to move it, press Delete to remove it, and Ctrl+Z to undo. Placed pictures scroll and zoom with the page, and the OneNote formats save them at their place on the page. Pictures that OneNote itself placed on a page open where OneNote put them. Other formats keep a placed picture with the page's first paragraph; an Obsidian vault keeps it at the top of its note.
+
+**File → Save as → OneNote** saves any document as a OneNote notebook (`.onetoc2`): an ordinary document becomes one section with one page, both named after it, and then opens as a notebook. The file dialog offers all the notebook formats below for any document.
+
+Saving a notebook asks for a new file. Pictures keep their size, their side (Switch picture side) and their place before or after a paragraph's text. Besides DOCX, ODT, RTF and text (every page in one document, each starting on a new page), a notebook can be saved as:
+
+- **OneNote section (`.one`)**: every page in one section.
+- **OneNote notebook (`.onetoc2`)**: a folder named after the notebook, with one `.one` file per section, a folder for each section group, and an `Open Notebook.onetoc2` table of contents.
+- **OneNote package (`.onepkg`)**: the same notebook in one file.
+- **Obsidian vault (folder)**: a folder with one Markdown note per page, a subfolder per section, and pictures and attached files in `attachments`.
+
+The OneNote sections, notebooks and packages Wordpad++ writes open in Microsoft OneNote (tested with OneNote for Microsoft 365 on Windows 11): text and its formatting, links, bullet and numbered lists, tables, pictures (in the text and placed on the page), attached files and sub-pages all show. When OneNote first opens a notebook saved by Wordpad++, it lists the sections in alphabetical order rather than Wordpad++'s order. Wordpad++ also reads the files back with its own OneNote reader, including files that OneNote has since changed.
+
+## Obsidian vaults
+
+Open any note (`.md`) inside an Obsidian vault, or drop the vault folder on the window, or pass the folder on the command line, and the whole vault opens like a OneNote notebook: the vault folder and each subfolder get a tab along the top (subfolders are named "Folder › Subfolder"), and the notes in a folder appear as tabs on the left. The note you opened is shown first. Headings, bold, italic, strikethrough, inline code and code blocks, quotes, bullet, numbered and task lists, tables, links, `[[wiki links]]` and embedded pictures (`![[picture.png]]` or `![](picture.png)`) are shown. Front matter is kept as it is.
+
+**Save** writes the notes you changed back to their files, in Markdown. Pictures already in the vault keep their links; a new picture is saved as `Pasted image <date and time>.png` in the vault's attachment folder (set in Obsidian's settings). **Save As** can save the vault as a OneNote section, notebook or package, as another vault, or as one DOCX, ODT, RTF or text document.
+
+This works the same way on Windows and Linux.
 
 ## Native page layout
 
@@ -205,6 +229,15 @@ xvfb-run -a cargo test --release --locked -- --include-ignored   # also the Libr
 ```
 
 The optional LibreOffice checks look for `soffice` in `/usr/bin`, `/usr/local/bin` or `/opt/libreoffice/program`, or use `WORDPADPP_SOFFICE`.
+
+## Running the Windows version in Wine
+
+`Wordpad++.exe` runs in Wine 9 on Linux. Two settings matter:
+
+- Wine 9.0 stops at once with `free(): invalid pointer` when the `TMPDIR` environment variable is set, before any program starts. Run it with `TMPDIR` unset: `env -u TMPDIR wine Wordpad++.exe`.
+- Use a UTF-8 locale (for example `LANG=C.UTF-8`) so files whose names are not plain ASCII open and save.
+
+Wine's Rich Edit shows bitmaps but not PNG or JPEG pictures, so in Wine Wordpad++ gives pictures to it as bitmaps; the files you save keep the original pictures. Wine has no Segoe MDL2 Assets font, so toolbar icons show as boxes, and some Rich Edit features Wordpad++ uses on Windows (tables, links, reading formatting back) are incomplete in Wine.
 
 ## Build and test on Windows
 

@@ -1,6 +1,6 @@
 [package]
 name = "wordpad-plus-plus"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Wordpad++ rich-text editor for Windows and Linux"
 
@@ -13,7 +13,10 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 cfb = "0.10"
 onenote_parser = { version = "2.1", features = ["onepkg"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
-uuid = "1"
+md-5 = "0.10"
+pulldown-cmark = { version = "0.13", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+cab = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -29,4 +32,6 @@ pangocairo = "0.20"
 cairo-rs = { version = "0.20", features = ["png"] }
 
 [profile.release]
+lto = true
+codegen-units = 1
 strip = true

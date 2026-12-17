@@ -126,6 +126,7 @@ const SHARED: &str = r#"
 
 {p} .wordpad-page-area { background: @paper; box-shadow: inset 0 1px @page-edge; }
 {p} textview.wordpad-page, {p} textview.wordpad-page text { background-color: @paper; color: @text; }
+{p} picture.wordpad-float.selected { outline: 2px solid @accent; outline-offset: 1px; }
 {p} textview.wordpad-cell, {p} textview.wordpad-cell text { background-color: transparent; color: @text; }
 {p} .wordpad-header-summary { background: @paper; color: @header-ink; font-size: 13px; padding: 0 18px; min-height: 31px; box-shadow: inset 0 -1px @header-line; }
 {p} .wordpad-table-cell { border: 1px solid @cell-border; margin-right: -1px; margin-bottom: -1px; }

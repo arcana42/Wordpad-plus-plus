@@ -22,13 +22,22 @@ pub struct NotePage {
     pub editor: Option<Editor>,
     /// Layout kept outside the editor, while the page is not shown.
     pub objects: layout::Objects,
+    /// The note file, for a page of an Obsidian vault.
+    pub note: Option<crate::obsidian::Note>,
+    /// Pictures placed freely on the page, once its editor is made, and
+    /// earlier states of them to undo, each with the paragraph to restore
+    /// when a picture was taken out of the text: where it is and its layout.
+    pub floats: Vec<layout::Picture>,
+    pub float_undo: Vec<(Vec<layout::Picture>, Option<(usize, layout::Extra)>)>,
 }
 
 /// Height of the section tabs and width of the page tabs, in 96 dpi pixels.
 pub const TABS_HEIGHT: i32 = 34;
 pub const SIDEBAR: i32 = 210;
-const ROW: i32 = 30;
+// Sizes follow the Linux version's tabs.
+const ROW: i32 = 34;
 const ROW_GAP: i32 = 4;
+const TAB_GAP: i32 = 4;
 
 impl App {
     /// Unsaved changes in the document, or in any OneNote page.
@@ -64,10 +73,20 @@ impl App {
         (tabs, tabs && pages > 1)
     }
 
-    pub unsafe fn install_notebook(&self, path: PathBuf, sections: Vec<onenote::Section>) {
+    /// Shows a notebook's sections and pages. `notes` are the vault files of
+    /// an Obsidian vault's pages; `focus` is the section and page to show.
+    pub unsafe fn install_notebook(
+        &self,
+        path: Option<PathBuf>,
+        sections: Vec<onenote::Section>,
+        notes: Option<Vec<Vec<crate::obsidian::Note>>>,
+        focus: (usize, usize),
+    ) {
+        let mut notes = notes.map(|n| n.into_iter().map(|s| s.into_iter()).collect::<Vec<_>>());
         let mut list: Vec<NoteSection> = sections
             .into_iter()
-            .map(|s| NoteSection {
+            .enumerate()
+            .map(|(i, s)| NoteSection {
                 name: s.name,
                 color: s.color,
                 current: 0,
@@ -80,14 +99,21 @@ impl App {
                         blocks: p.blocks,
                         editor: None,
                         objects: layout::Objects::default(),
+                        note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
+                        floats: vec![],
+                        float_undo: vec![],
                     })
                     .collect(),
             })
             .collect();
-        let Some(first) = list.first_mut().and_then(|s| s.pages.first_mut()) else {
+        let focus = if list.get(focus.0).is_some_and(|s| focus.1 < s.pages.len()) { focus } else { (0, 0) };
+        if let Some(s) = list.get_mut(focus.0) {
+            s.current = focus.1;
+        }
+        let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else {
             return;
         };
-        let (e, objects) = match Self::make_editor(self.hwnd, &first.blocks) {
+        let (e, objects, floats) = match Self::make_editor(self.hwnd, &first.blocks) {
             Ok(v) => v,
             Err(err) => {
                 self.message(&err, MB_ICONERROR);
@@ -95,20 +121,24 @@ impl App {
             }
         };
         first.editor = Some(e);
+        first.floats = floats;
+        self.reset_floats();
         let count = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
         self.ribbon_snapshot.set(None);
         self.leave_notebook();
         DestroyWindow(self.edit.replace(e).0);
         self.objects.replace(objects);
         self.notebook.replace(list);
-        self.section.set(0);
+        self.section.set(focus.0);
         self.page_scroll.set(0);
         self.wheel_delta.set(0);
         self.finding.set(false);
         self.source.replace(None);
-        self.recent.borrow_mut().remember(&path);
-        self.reset_draft(Some(&path));
-        self.path.replace(Some(path));
+        if let Some(p) = &path {
+            self.recent.borrow_mut().remember(p);
+        }
+        self.reset_draft(path.as_deref());
+        self.path.replace(path);
         let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
         self.note.replace(format!(
             "{}, {}",
@@ -118,6 +148,7 @@ impl App {
         SetTimer(self.hwnd, 3, 4000, None);
         self.fit_sidebar();
         self.layout();
+        self.reveal_page(focus.1);
         SetFocus(e.0);
         self.update();
     }
@@ -133,15 +164,24 @@ impl App {
             }
         }
         self.notebook.borrow_mut().clear();
+        self.vault.replace(None);
         self.section.set(0);
         self.page_scroll.set(0);
         self.fit_sidebar();
     }
-    unsafe fn make_editor(parent: HWND, blocks: &odt::Text) -> files::Result<(Editor, layout::Objects)> {
+    /// A page's editor, its layout, and its pictures placed freely, which
+    /// are shown over the page rather than in the text.
+    unsafe fn make_editor(
+        parent: HWND,
+        blocks: &odt::Text,
+    ) -> files::Result<(Editor, layout::Objects, Vec<layout::Picture>)> {
         let mut doc = blocks.clone();
+        let floats = super::floats::take_placed(&mut doc);
         let mut objects = layout::Objects::default();
         objects.project(&mut doc)?;
-        Ok((Editor::create(parent, Content::Document(doc))?, objects))
+        let e = Editor::create(parent, Content::Document(doc))?;
+        super::floats::attach(e);
+        Ok((e, objects, floats))
     }
     /// Shows page `page` of section `section`.
     pub unsafe fn show_page(&self, section: usize, page: usize) {
@@ -169,10 +209,11 @@ impl App {
         let mut sections = self.notebook.borrow_mut();
         if let Some(made) = made {
             match made {
-                Ok((e, objects)) => {
+                Ok((e, objects, floats)) => {
                     let p = &mut sections[section].pages[page];
                     p.editor = Some(e);
                     p.objects = objects;
+                    p.floats = floats;
                 }
                 Err(err) => {
                     drop(sections);
@@ -193,6 +234,7 @@ impl App {
         drop(sections);
         let old = self.edit.replace(e);
         ShowWindow(old.0, SW_HIDE);
+        self.reset_floats();
         self.ribbon_snapshot.set(None);
         if section != from.0 {
             self.page_scroll.set(0);
@@ -291,18 +333,21 @@ impl App {
     /// Section tabs: their width follows the name, shrinking when many share
     /// the window.
     fn section_boxes(&self, w: i32, page: Box2) -> Vec<(u16, Box2)> {
+        // With page tabs shown, the section tabs start over the page, not
+        // over the page tabs.
+        let left = if self.bars().1 { SIDEBAR } else { 0 };
         let sections = self.notebook.borrow();
         let wants: Vec<i32> = sections
             .iter()
             .map(|s| {
-                let chars = s.name.chars().count() as i32;
-                (chars * 7 + 34 + if s.color.is_some() { 16 } else { 0 }).clamp(72, 240)
+                // The name, 14 pixels each side, and the color dot.
+                (unsafe { label_width(&s.name) } + 28 + if s.color.is_some() { 16 } else { 0 }).clamp(48, 240)
             })
             .collect();
-        let room = (w - 28 - 3 * wants.len() as i32).max(1);
+        let room = (w - left - 28 - TAB_GAP * wants.len() as i32).max(1);
         let total: i32 = wants.iter().sum();
         let scale = if total > room { room as f64 / total as f64 } else { 1. };
-        let mut x = 14;
+        let mut x = left + 14;
         let y = page.1 - 27;
         wants
             .iter()
@@ -310,7 +355,7 @@ impl App {
             .map(|(i, &want)| {
                 let width = ((want as f64 * scale) as i32).max(36);
                 let b = (SECTION_FIRST + i as u16, Box2(x, y, width, 27));
-                x += width + 3;
+                x += width + TAB_GAP;
                 b
             })
             .take((SECTION_LAST - SECTION_FIRST) as usize + 1)
@@ -412,6 +457,8 @@ impl App {
         if !tabs {
             return;
         }
+        // The Linux version's palette and shapes: each tab is outlined in
+        // the line color, the active one in the accent color and on paper.
         let dark = self.dark.get();
         let pick = |a, b| if dark { a } else { b };
         let ink = pick(0xfafafa, 0xe9f0fc);
@@ -421,7 +468,6 @@ impl App {
         let line = pick(0x414141, 0x26334b);
         let hover = pick(0x414141, 0x26334b);
         let accent = pick(0x76caff, 0x71a7ff);
-        let dim = pick(0xd9d9d9, 0x9aabc3);
         let hot = self.hover.get();
         let sections = self.notebook.borrow();
         let shown = self.section.get();
@@ -429,7 +475,6 @@ impl App {
             let i = (id - SECTION_FIRST) as usize;
             let Some(s) = sections.get(i) else { continue };
             let active = i == shown;
-            // Square bottom corners: the active tab joins the page.
             let fill = if active {
                 paper
             } else if hot == id {
@@ -437,25 +482,23 @@ impl App {
             } else {
                 field
             };
-            c.round(b, fill, 6);
-            c.fill(Box2(b.0, b.1 + b.3 - 6, b.2, 6), fill);
-            if active {
-                c.fill(Box2(b.0 + 4, b.1, b.2 - 8, 2), accent);
+            let edge = if active { accent } else { line };
+            // Rounded top, square bottom, no bottom edge: the tab stands on
+            // the strip's border, and the active one joins the page.
+            c.round(b, edge, 6);
+            c.fill(Box2(b.0, b.1 + b.3 - 6, b.2, 6), edge);
+            c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 2, b.3 - 1), fill, 5);
+            c.fill(Box2(b.0 + 1, b.1 + b.3 - 6, b.2 - 2, 6), fill);
+            if !active {
+                c.fill(Box2(b.0, b.1 + b.3 - 1, b.2, 1), line);
             }
-            let mut x = b.0 + 10;
+            // The color dot and the name, centered together.
+            let dot = if s.color.is_some() { 16 } else { 0 };
+            let text = Box2(b.0 + 14 + dot, b.1, b.2 - 28 - dot, b.3);
             if let Some(color) = s.color {
-                c.round(Box2(x, b.1 + 9, 10, 10), color, 5);
-                x += 16;
+                c.round(Box2(b.0 + 12, b.1 + b.3 / 2 - 5, 10, 10), color, 5);
             }
-            c.text(
-                Box2(x, b.1 + 1, b.0 + b.2 - x - 8, b.3),
-                &s.name,
-                12,
-                if active { paper_ink } else { ink },
-                400,
-                "Segoe UI",
-                DT_LEFT,
-            );
+            c.text(text, &s.name, 12, if active { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
         }
         if !side {
             return;
@@ -478,51 +521,114 @@ impl App {
             } else {
                 field
             };
-            c.round(b, fill, 6);
-            c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), fill);
-            if active {
-                c.fill(Box2(b.0, b.1 + 4, 2, b.3 - 8), accent);
-            }
+            let edge = if active { accent } else { line };
+            // Rounded left, square right, no right edge: the tab joins the
+            // page when active.
+            c.round(b, edge, 6);
+            c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), edge);
+            c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 1, b.3 - 2), fill, 5);
+            c.fill(Box2(b.0 + b.2 - 6, b.1 + 1, 6, b.3 - 2), fill);
             let indent = 14 * (p.level - 1).clamp(0, 2);
-            c.text(
-                Box2(b.0 + 12 + indent, b.1, b.2 - 20 - indent, b.3),
-                &p.title,
-                12,
-                if active {
-                    paper_ink
-                } else if p.level > 1 {
-                    dim
-                } else {
-                    ink
-                },
-                400,
-                "Segoe UI",
-                DT_LEFT,
-            );
+            let text = Box2(b.0 + 12 + indent, b.1, b.2 - 20 - indent, b.3);
+            let color = if active { paper_ink } else { ink };
+            if p.level > 1 {
+                c.italic(text, &p.title, 12, color, DT_LEFT);
+            } else {
+                c.text(text, &p.title, 12, color, 400, "Segoe UI", DT_LEFT);
+            }
         }
         RestoreDC(dc, saved);
     }
 
     /// Every page as one document, each page starting on a new page.
     pub unsafe fn capture_notebook(&self, ext: &str) -> files::Result<Content> {
-        let shown = self.edit.get().0;
         let mut docs = vec![];
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
-            docs.push(match p.editor {
-                Some(e) if e.0 == shown => Self::capture_editor(e, &self.objects.borrow())?,
-                Some(e) => Self::capture_editor(e, &p.objects)?,
-                None => p.blocks.clone(),
-            });
+            docs.push(self.page_blocks(p)?);
         }
-        let doc = onenote::combine(&docs);
+        let mut doc = onenote::combine(&docs);
         if matches!(ext, "docx" | "odt") {
             return Ok(Content::Document(doc));
         }
-        // RTF and text come from Rich Edit: convert through a hidden one.
-        let (e, _) = Self::make_editor(self.hwnd, &doc)?;
+        // RTF and text come from Rich Edit: convert through a hidden one,
+        // with placed pictures in the text.
+        for b in doc.iter_mut() {
+            if let odt::Block::Para(p) = b {
+                for pic in &mut p.extra.images {
+                    pic.at = None;
+                }
+            }
+        }
+        let (e, _, _) = Self::make_editor(self.hwnd, &doc)?;
         let out = e.export_for(ext);
         DestroyWindow(e.0);
         out
+    }
+    /// The notebook's sections with each page as it is now. An ordinary
+    /// document is one section with one page, both named after the document.
+    pub unsafe fn capture_sections(&self) -> files::Result<Vec<onenote::Section>> {
+        if !self.in_notebook() {
+            // A recovered copy is named after the file it came from.
+            let named = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone());
+            let name = named
+                .as_deref()
+                .and_then(onenote::save_name)
+                .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+            let doc = Self::capture_editor(self.edit.get(), &self.objects.borrow())?;
+            return Ok(onenote::one_page(&name, &name, doc));
+        }
+        let mut out = vec![];
+        for s in self.notebook.borrow().iter() {
+            let mut pages = vec![];
+            for p in &s.pages {
+                let blocks = self.page_blocks(p)?;
+                pages.push(onenote::Page { title: p.title.clone(), level: p.level, blocks });
+            }
+            out.push(onenote::Section { name: s.name.clone(), color: s.color, pages });
+        }
+        Ok(out)
+    }
+    /// Writes the vault's changed notes back to their files.
+    pub unsafe fn save_vault_notes(&self) -> bool {
+        let Some(root) = self.vault.borrow().clone() else { return false };
+        let mut saved = 0;
+        for s in self.notebook.borrow().iter() {
+            for p in &s.pages {
+                let (Some(e), Some(note)) = (p.editor, &p.note) else { continue };
+                if !e.dirty() {
+                    continue;
+                }
+                let doc = self.page_blocks(p);
+                let written = doc
+                    .and_then(|doc| crate::obsidian::write_note(&doc, note, &root))
+                    .and_then(|text| files::write_bytes(&note.path, text.as_bytes()));
+                if let Err(err) = written {
+                    self.message(&format!("{}: {err}", note.path.display()), MB_ICONERROR);
+                    return false;
+                }
+                e.msg(EM_SETMODIFY, 0, 0);
+                saved += 1;
+            }
+        }
+        self.reset_draft(Some(&root));
+        self.note.replace(match saved {
+            0 => "No notes changed".to_owned(),
+            1 => "Saved 1 note".to_owned(),
+            n => format!("Saved {n} notes"),
+        });
+        SetTimer(self.hwnd, 3, 3000, None);
+        self.update();
+        true
+    }
+    /// A page as it is now, its placed pictures included.
+    unsafe fn page_blocks(&self, p: &NotePage) -> files::Result<odt::Text> {
+        let mut doc = match p.editor {
+            Some(e) if e.0 == self.edit.get().0 => Self::capture_editor(e, &self.objects.borrow())?,
+            Some(e) => Self::capture_editor(e, &p.objects)?,
+            None => return Ok(p.blocks.clone()),
+        };
+        super::floats::give_placed(&mut doc, &p.floats);
+        Ok(doc)
     }
     unsafe fn capture_editor(e: Editor, objects: &layout::Objects) -> files::Result<odt::Text> {
         let Content::Document(mut doc) = e.export_for("odt")? else {
@@ -532,4 +638,28 @@ impl App {
         objects.restore(&mut doc)?;
         Ok(doc)
     }
+}
+
+/// How wide a section name is in the tab's font, in 96-DPI pixels. The tab
+/// boxes are worked out on every mouse move, so widths are remembered.
+unsafe fn label_width(name: &str) -> i32 {
+    thread_local! {
+        static WIDTHS: RefCell<std::collections::HashMap<String, i32>> = RefCell::default();
+    }
+    if let Some(w) = WIDTHS.with(|m| m.borrow().get(name).copied()) {
+        return w;
+    }
+    let dc = GetDC(null_mut());
+    let f = font(12, 400, "Segoe UI");
+    let old = SelectObject(dc, f);
+    let text = wide(name);
+    let mut size = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size);
+    SelectObject(dc, old);
+    DeleteObject(f);
+    ReleaseDC(null_mut(), dc);
+    // A pixel to spare, so the name is never cut short.
+    let w = size.cx + 2;
+    WIDTHS.with(|m| m.borrow_mut().insert(name.to_owned(), w));
+    w
 }

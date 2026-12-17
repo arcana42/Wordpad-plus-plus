@@ -7,6 +7,9 @@
 //! through edits. Pictures are paintables and tables are child widgets that
 //! contain one editor per cell. GTK's own undo does not track tags, so the
 //! editor keeps its own history of insertions, deletions and tag changes.
+#[path = "edit/floats.rs"]
+mod floats;
+
 use crate::linux::widgets::{Picture, View};
 use crate::{
     files::{Content, Result},
@@ -171,7 +174,8 @@ pub struct Inner {
     touched: Cell<Option<(i32, i32)>>,
     zoom: Rc<Cell<f64>>,
     dark: Rc<Cell<bool>>,
-    width: Cell<i32>,
+    /// The width of the text, in pixels; pictures on the right use it.
+    width: Rc<Cell<i32>>,
     numbering: RefCell<Option<HashMap<i32, String>>>,
     tables: RefCell<Vec<Rc<TableBox>>>,
     changed: RefCell<Vec<Box<dyn Fn()>>>,
@@ -184,6 +188,16 @@ pub struct Inner {
     replaced: RefCell<Option<(i32, Font, Option<gtk::TextTag>, Option<gtk::TextTag>)>>,
     /// Page margins of the view, in pixels. Paragraph indents add to them.
     base: i32,
+    /// Pictures can be placed anywhere on the page (OneNote pages).
+    free: Cell<bool>,
+    /// Pictures placed freely, shown over the page.
+    floats: RefCell<Vec<floats::Float>>,
+    float_pending: Cell<bool>,
+    /// A picture being dragged out of the text, and the faint copy shown.
+    drag: RefCell<Option<floats::Drag>>,
+    ghost: RefCell<Option<gtk::Picture>>,
+    /// The placed picture selected, apart from the text selection.
+    chosen: RefCell<Option<Picture>>,
 }
 
 #[derive(Clone)]
@@ -284,7 +298,7 @@ impl Editor {
             touched: Cell::new(None),
             zoom,
             dark,
-            width: Cell::new(600),
+            width: Rc::new(Cell::new(600)),
             numbering: RefCell::default(),
             tables: RefCell::default(),
             changed: RefCell::default(),
@@ -295,6 +309,12 @@ impl Editor {
             meta: RefCell::default(),
             replaced: RefCell::default(),
             base: if cell { 5 } else { MARGIN },
+            free: Cell::new(false),
+            floats: RefCell::default(),
+            float_pending: Cell::new(false),
+            drag: RefCell::default(),
+            ghost: RefCell::default(),
+            chosen: RefCell::default(),
         }));
         e.connect();
         e
@@ -643,6 +663,9 @@ impl Editor {
                 }
                 if matches!(name.as_deref(), Some("insert" | "selection_bound")) {
                     e.cursor_moved();
+                    if !e.floats.borrow().is_empty() {
+                        e.schedule_floats();
+                    }
                 }
             }
         });
@@ -650,8 +673,12 @@ impl Editor {
         b.connect_changed(move |_| {
             if let Some(e) = Editor::up(&w) {
                 e.notify();
+                if e.free.get() || !e.floats.borrow().is_empty() {
+                    e.schedule_floats();
+                }
             }
         });
+        self.connect_picture_drag();
         let w = self.weak();
         b.connect_modified_changed(move |_| {
             if let Some(e) = Editor::up(&w) {
@@ -744,6 +771,9 @@ impl Editor {
             };
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            if e.float_key(key) {
+                return glib::Propagation::Stop;
+            }
             match key {
                 gdk::Key::Return | gdk::Key::KP_Enter if shift && !ctrl => {
                     e.insert_text(&BREAK.to_string());
@@ -1220,7 +1250,7 @@ impl Editor {
         }
     }
     fn insert_picture_at(&self, it: &mut gtk::TextIter, pic: &layout::Picture) -> bool {
-        match Picture::new(pic, self.zoom.clone()) {
+        match Picture::new(pic, self.zoom.clone(), self.width.clone()) {
             Some(p) => {
                 self.buffer.insert_paintable(it, &p);
                 true
@@ -1262,8 +1292,10 @@ impl Editor {
             };
             let (layout, extra, images, len, font) = match item {
                 Item::Para(p) if p.extra.nested.is_none() => {
-                    for pic in &p.extra.images {
-                        self.insert_picture_at(it, pic);
+                    for (i, pic) in p.extra.images.iter().enumerate() {
+                        if !layout::trails(p, i) {
+                            self.insert_picture_at(it, pic);
+                        }
                     }
                     for (f, s) in &p.runs {
                         let s = to_buffer(s);
@@ -1274,6 +1306,12 @@ impl Editor {
                         self.buffer.insert(it, &s);
                         let a = self.buffer.iter_at_offset(start);
                         self.buffer.apply_tag(&self.font_tag(f), &a, it);
+                    }
+                    // Pictures placed after the text.
+                    for (i, pic) in p.extra.images.iter().enumerate() {
+                        if layout::trails(p, i) {
+                            self.insert_picture_at(it, pic);
+                        }
                     }
                     let mut extra = p.extra.clone();
                     extra.images.clear();
@@ -1429,6 +1467,8 @@ impl Editor {
             }
             let template = para.clone();
             let mut started = false;
+            // Where each picture is in the text, by bytes.
+            let mut picture_at = vec![];
             for piece in self.pieces(s, e) {
                 match piece {
                     Piece::Text(text, tags) => {
@@ -1444,11 +1484,15 @@ impl Editor {
                         started = true;
                     }
                     Piece::Picture(p, _) => {
+                        picture_at.push(para.runs.iter().map(|r| r.1.len()).sum::<usize>());
                         para.extra.images.push(p);
                         started = true;
                     }
                     Piece::Table(t, paragraph, _) => {
                         if started {
+                            if picture_at.len() == para.extra.images.len() && picture_at.iter().any(|&i| i > 0) {
+                                para.extra.placement.inline_at = std::mem::take(&mut picture_at);
+                            }
                             out.push(Item::Para(std::mem::replace(&mut para, template.clone())));
                             para.extra = Extra::default();
                         }
@@ -1463,6 +1507,7 @@ impl Editor {
                         }
                         para = template.clone();
                         para.extra = Extra::default();
+                        picture_at.clear();
                         started = false;
                         // Text after a table on the same line forms its own paragraph.
                         continue;
@@ -1478,6 +1523,10 @@ impl Editor {
                         para.extra.placement.inline_at.clear();
                     }
                 }
+            }
+            // A picture moved after the text keeps its place.
+            if picture_at.len() == para.extra.images.len() && picture_at.iter().any(|&i| i > 0) {
+                para.extra.placement.inline_at = picture_at;
             }
             let only_table = !started
                 && matches!(
@@ -1624,6 +1673,7 @@ impl Editor {
     pub fn set_zoom(&self, z: f64) {
         self.zoom.set(z.clamp(0.1, 5.));
         self.restyle();
+        self.schedule_floats();
     }
     fn restyle(&self) {
         for (f, t) in self.fonts.borrow().0.iter() {
@@ -1660,6 +1710,24 @@ impl Editor {
             let me = self.weak();
             glib::idle_add_local_once(move || {
                 if let Some(e) = Editor::up(&me) {
+                    // Pictures on the right span the line.
+                    let (a, b) = e.buffer.bounds();
+                    let text = e.buffer.slice(&a, &b, true);
+                    for (i, c) in text.chars().enumerate() {
+                        if c != OBJECT {
+                            continue;
+                        }
+                        if let Some(p) = e
+                            .buffer
+                            .iter_at_offset(i as i32)
+                            .paintable()
+                            .and_then(|p| p.downcast::<Picture>().ok())
+                        {
+                            if p.picture().is_some_and(|p| p.right) {
+                                p.invalidate_size();
+                            }
+                        }
+                    }
                     e.tables.borrow_mut().retain(|t| !t.anchor.is_deleted());
                     for t in e.tables.borrow().iter() {
                         t.layout(&e);
@@ -2279,14 +2347,28 @@ impl Editor {
             let Some(e) = Editor::up(&me) else { return };
             match content {
                 crate::linux::clipboard::Pasted::Text(t) => e.insert_text(&t),
-                crate::linux::clipboard::Pasted::Rich(doc) => e.insert_document(
+                crate::linux::clipboard::Pasted::Rich(mut doc) => {
+                    // Pictures can be placed anywhere only on notebook pages:
+                    // elsewhere a placed picture goes into the text.
+                    if !e.free.get() {
+                        for p in doc.iter_mut().flat_map(|b| match b {
+                            Block::Para(p) => vec![p],
+                            Block::Table(t) => t.rows.iter_mut().flatten().flatten().collect(),
+                        }) {
+                            for pic in &mut p.extra.images {
+                                pic.at = None;
+                            }
+                        }
+                    }
+                    e.insert_document(
                     doc.into_iter()
                         .map(|b| match b {
                             Block::Para(p) => Item::Para(p),
                             Block::Table(t) => Item::Table(t),
                         })
                         .collect(),
-                ),
+                    )
+                }
                 crate::linux::clipboard::Pasted::Picture(data) => {
                     if let Ok(p) = crate::linux::canvas::picture(data, false) {
                         e.insert_picture(p);

@@ -72,6 +72,8 @@ struct Snapshot {
     selection: edit::Range,
     data: Content,
     source: Option<Arc<preserve::Source>>,
+    /// A OneNote notebook or Obsidian vault, kept whole with its tabs.
+    pub notebook: Option<Vec<crate::onenote::Section>>,
 }
 struct Restored {
     original: Option<PathBuf>,
@@ -80,11 +82,16 @@ struct Restored {
     ext: String,
     content: Content,
     package: Option<Vec<u8>>,
+    /// The notebook, for a draft of a notebook.
+    pub notebook: Option<Vec<crate::onenote::Section>>,
 }
 impl Snapshot {
     fn write(self, target: &Path) -> Result<()> {
         let mut original = self.stamp;
         let (ext, bytes) = match self.data {
+            _ if self.notebook.is_some() => {
+                ("onepkg", crate::onenote_write::draft_package_bytes(self.notebook.as_deref().unwrap_or_default())?)
+            }
             Content::Rich(bytes) => ("rtf", bytes),
             Content::Document(doc) => {
                 let ext = if self.path.as_deref().is_some_and(|p| extension(p) == "docx") {
@@ -182,6 +189,7 @@ fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restored>> 
         "draft.rtf" => "rtf",
         "draft.docx" => "docx",
         "draft.odt" => "odt",
+        "draft.onepkg" => "onepkg",
         _ => return Err("Unsupported recovery format.".into()),
     };
     let mut bytes = Vec::new();
@@ -192,6 +200,19 @@ fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restored>> 
     if bytes.len() as u64 > MAX {
         return Err("Recovery copy is too large.".into());
     }
+    if ext == "onepkg" {
+        let dir = slot.path.parent().ok_or("Invalid recovery folder.")?;
+        let notebook = crate::onenote::import_package_bytes(&bytes, dir)?;
+        return Ok(Some(Restored {
+            original,
+            stamp,
+            selection,
+            ext: ext.into(),
+            content: Content::Plain(String::new()),
+            package: None,
+            notebook: Some(notebook),
+        }));
+    }
     let (content, package) = files::decode(bytes, ext)?;
     Ok(Some(Restored {
         original,
@@ -200,6 +221,7 @@ fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restored>> 
         ext: ext.into(),
         content,
         package,
+        notebook: None,
     }))
 }
 
@@ -356,6 +378,17 @@ impl App {
             .transpose()
             .map_err(error)?;
         let ext = path.as_deref().map(extension).unwrap_or_default();
+        // A notebook is kept whole, with its sections and pages.
+        if self.in_notebook() {
+            return Ok(Snapshot {
+                path: path.or_else(|| self.autosave.recovered.borrow().clone()),
+                stamp: Stamp::default(),
+                selection: edit::Range::default(),
+                data: Content::Plain(String::new()),
+                source: None,
+                notebook: Some(self.capture_sections()?),
+            });
+        }
         let e = self.edit.get();
         let mut selection = edit::Range::default();
         e.msg(WM_USER + 52, 0, mut_ptr(&mut selection));
@@ -381,6 +414,7 @@ impl App {
             selection,
             data,
             source: self.source.borrow().clone(),
+            notebook: None,
         })
     }
     unsafe fn checkpoint(&self, closing: bool) -> Result<()> {
@@ -455,6 +489,19 @@ impl App {
         let Some((slot, draft)) = self.autosave.available(requested)? else {
             return Ok(false);
         };
+        // A notebook comes back with its tabs, as a recovered copy: saving
+        // it asks where.
+        if let Some(sections) = draft.notebook {
+            self.install_notebook(None, sections, None, (0, 0));
+            if !self.in_notebook() {
+                return Err("Unable to load the saved session.".into());
+            }
+            self.autosave.slot.replace(Some(slot));
+            self.edit.get().msg(EM_SETMODIFY, 1, 0);
+            self.autosave.recovered.replace(draft.original);
+            self.update();
+            return Ok(true);
+        }
         let unchanged = draft.stamp.time != 0 && stamp(draft.original.as_deref()) == draft.stamp;
         let path = if unchanged {
             draft.original.clone()

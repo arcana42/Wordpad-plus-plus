@@ -1,3 +1,6 @@
 /target/
 /*.exe
 /Preview*.png
+# Release packages
+/*.tar.xz
+/wordpad-plus-plus-*-linux-x86_64/

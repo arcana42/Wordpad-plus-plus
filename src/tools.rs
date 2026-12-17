@@ -80,7 +80,7 @@ pub unsafe fn open(app: &App, id: u16) -> Result<()> {
 
 #[path = "ole.rs"]
 mod ole;
-pub use ole::{browse_object, capture_objects, embedded_objects, enable_storage};
+pub use ole::{browse_object, capture_objects, embedded_objects, enable_storage, object_positions};
 
 type Raw = *mut std::ffi::c_void;
 #[derive(Default)]

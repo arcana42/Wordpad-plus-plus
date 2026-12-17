@@ -1,5 +1,6 @@
 use super::*;
 pub(crate) mod dialogs;
+pub(crate) mod floats;
 mod flyout;
 pub(crate) mod notebook;
 use notebook::{SIDEBAR, TABS_HEIGHT};
@@ -82,6 +83,21 @@ impl Canvas<'_> {
         align: u32,
     ) {
         let f = font(self.app.px(size), weight, face);
+        let old = SelectObject(self.dc, f);
+        SetTextColor(self.dc, rgb(c));
+        DrawTextW(
+            self.dc,
+            wide(s).as_ptr(),
+            -1,
+            &mut self.rect(b),
+            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(self.dc, old);
+        DeleteObject(f);
+    }
+    /// Text in italic Segoe UI, as for sub-pages.
+    unsafe fn italic(&self, b: Box2, s: &str, size: i32, c: u32, align: u32) {
+        let f = CreateFontW(-self.app.px(size), 0, 0, 0, 400, 1, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
         let old = SelectObject(self.dc, f);
         SetTextColor(self.dc, rgb(c));
         DrawTextW(
@@ -463,7 +479,10 @@ impl App {
                 c.round(Box2(w - 14, top, 6, size), tint, 6);
             }
         }
-        c.fill(Box2(0, page.1 - 1, w, 1), pick(0x151515, 0xdddddd));
+        // Under notebook tabs the edge is the tab strip's border, as on
+        // Linux; the page tabs' strip has no light edge.
+        let tabs_shown = self.bars().0;
+        c.fill(Box2(0, page.1 - 1, w, 1), if tabs_shown { line } else { pick(0x151515, 0xdddddd) });
         let margins = self.objects.borrow();
         if let Some((text, align)) = &margins.header {
             let y = page.1;
@@ -575,18 +594,15 @@ impl App {
             } else if self.hover.get() != 0 {
                 tool(self.hover.get()).1.into()
             } else {
-                self.path
-                    .borrow()
-                    .as_deref()
-                    .map(|p| {
-                        if onenote::is_path(p) {
-                            "OneNote".into()
-                        } else {
-                            extension(p)
-                        }
-                    })
-                    .unwrap_or_else(|| "New document".into())
-                    .to_uppercase()
+                let path = self.path.borrow();
+                if self.vault.borrow().is_some() {
+                    "Obsidian vault".into()
+                } else if self.in_notebook() && path.as_deref().is_none_or(onenote::is_path) {
+                    "OneNote".into()
+                } else {
+                    path.as_deref().map(extension).unwrap_or_else(|| "New document".into())
+                }
+                .to_uppercase()
             };
             c.text(
                 Box2(w / 2, h - 30, w / 2 - if w >= 740 { 265 } else { 146 }, 30),
@@ -1127,7 +1143,7 @@ mod tests {
     #[test]
     #[ignore = "renders a preview using Windows fonts"]
     fn preview() {
-        let _desktop = DESKTOP_TEST.lock().unwrap();
+        let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             OleInitialize(null());
             LoadLibraryW(w!("Msftedit.dll"));

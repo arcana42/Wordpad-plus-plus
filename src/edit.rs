@@ -531,7 +531,7 @@ impl Editor {
         };
         let mut count = 0;
         let mask = self.msg(WM_USER + 69, 0, 0);
-        self.msg(WM_SETREDRAW, 0, 0);
+        let shown = self.pause_drawing();
         while self.msg(WM_USER + 124, 1, mut_ptr(&mut search)) >= 0 {
             self.msg(WM_USER + 55, 0, ptr(&search.found));
             self.msg(EM_REPLACESEL, 1, replace.as_ptr() as _);
@@ -544,9 +544,24 @@ impl Editor {
             count += 1;
         }
         self.msg(WM_USER + 69, 0, mask);
-        self.msg(WM_SETREDRAW, 1, 0);
+        self.resume_drawing(shown);
         InvalidateRect(self.0, null(), 0);
         count
+    }
+    /// Stops drawing a visible editor, and returns whether it was visible.
+    /// A hidden one is left alone: restarting drawing sets WS_VISIBLE,
+    /// which would show a hidden notebook page's editor over the shown one.
+    unsafe fn pause_drawing(self) -> bool {
+        let visible = GetWindowLongW(self.0, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        if visible {
+            self.msg(WM_SETREDRAW, 0, 0);
+        }
+        visible
+    }
+    unsafe fn resume_drawing(self, visible: bool) {
+        if visible {
+            self.msg(WM_SETREDRAW, 1, 0);
+        }
     }
     pub unsafe fn paragraph(self, id: u16) {
         let mut p = self.para();
@@ -624,12 +639,12 @@ impl Editor {
         self.msg(WM_USER + 52, 0, mut_ptr(&mut selection));
         self.msg(WM_USER + 221, 0, mut_ptr(&mut scroll));
         let mask = self.msg(WM_USER + 69, 0, 0);
-        self.msg(WM_SETREDRAW, 0, 0);
+        let shown = self.pause_drawing();
         let text = self.capture();
         self.msg(WM_USER + 55, 0, ptr(&selection));
         self.msg(WM_USER + 222, 0, ptr(&scroll));
         self.msg(WM_USER + 69, 0, mask);
-        self.msg(WM_SETREDRAW, 1, 0);
+        self.resume_drawing(shown);
         InvalidateRect(self.0, null(), 0);
         text.map(Content::Document)
     }
@@ -667,6 +682,14 @@ impl Editor {
             return Err("Unable to read all the document text.".into());
         }
         buf.truncate(len as usize);
+        // Wine's Rich Edit gives a picture as a space: mark it as Windows does.
+        if flags == 4 && crate::raster::wine() {
+            for cp in tools::object_positions(self) {
+                if let Some(u @ 32) = buf.get_mut(cp as usize) {
+                    *u = 0xfffc;
+                }
+            }
+        }
         Ok(buf)
     }
 
@@ -1415,7 +1438,7 @@ fn arrows_and_layout() {
 }
 #[test]
 fn table_menu_workflow() {
-    let _lock = DESKTOP_TEST.lock().unwrap();
+    let _lock = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         OleInitialize(null());
         LoadLibraryW(w!("Msftedit.dll"));

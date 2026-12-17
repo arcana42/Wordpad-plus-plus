@@ -7,6 +7,9 @@
 //! and handwriting become pictures.
 
 use std::io::Read;
+
+#[path = "cabinet.rs"]
+mod cabinet;
 use std::sync::Arc;
 
 use onenote_parser::contents::{Content, EmbeddedFile, Image, Ink, OutlineElement, OutlineItem, RichText};
@@ -100,6 +103,16 @@ pub fn display_name(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
     }
 }
 
+/// The name to save `path` under again, without its extension: a
+/// notebook's table of contents gives the notebook's name.
+pub fn save_name(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
+    if crate::files::extension(path) == "onetoc2" {
+        display_name(path)
+    } else {
+        path.file_stem()
+    }
+}
+
 /// Reads `path` if it is a OneNote file, by its extension or its first
 /// bytes. Returns None for other files.
 pub fn open(path: &std::path::Path) -> Option<Result<Vec<Section>>> {
@@ -116,6 +129,59 @@ pub fn open(path: &std::path::Path) -> Option<Result<Vec<Section>>> {
     } else {
         None
     }
+}
+
+/// Reads a notebook from the bytes of a OneNote package, unpacking it into
+/// a temporary folder in `dir`.
+pub fn import_package_bytes(bytes: &[u8], dir: &std::path::Path) -> Result<Vec<Section>> {
+    if let Some(unpacked) = unpack(bytes, dir)? {
+        return notebook_sections(&unpacked.1, true);
+    }
+    // A cabinet the one-pass reader leaves alone: let the parser read it.
+    let mut file = tempfile::Builder::new()
+        .suffix(".onepkg")
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, bytes).map_err(|e| e.to_string())?;
+    import_notebook(file.path())
+}
+
+/// Unpacks a OneNote package into a new temporary folder in `dir`, in one
+/// pass (see `cabinet`). Returns the folder, which is removed when dropped,
+/// and the notebook's table of contents in it; None for cabinets the parser
+/// must read itself.
+fn unpack(bytes: &[u8], dir: &std::path::Path) -> Result<Option<(tempfile::TempDir, std::path::PathBuf)>> {
+    let Some(files) = cabinet::unpack(bytes).map_err(|e| format!("This OneNote package could not be read. {e}"))? else {
+        return Ok(None);
+    };
+    let folder = tempfile::Builder::new()
+        .prefix("wordpad-notebook")
+        .tempdir_in(dir)
+        .map_err(|e| e.to_string())?;
+    // The shallowest table of contents is the notebook's own; deeper ones
+    // belong to section groups.
+    let mut toc: Option<(usize, std::path::PathBuf)> = None;
+    for (name, data) in files {
+        let parts: Vec<String> = name
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty())
+            .map(|p| p.replace(|c: char| c.is_control() || "<>:\"|?*".contains(c), "_"))
+            .collect();
+        // Never write outside the folder.
+        if parts.is_empty() || parts.iter().any(|p| p == "." || p == "..") {
+            continue;
+        }
+        let target = parts.iter().fold(folder.path().to_path_buf(), |p, c| p.join(c));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        crate::files::write_bytes(&target, &data)?;
+        if crate::files::extension(&target) == "onetoc2" && toc.as_ref().is_none_or(|t| parts.len() < t.0) {
+            toc = Some((parts.len(), target));
+        }
+    }
+    let toc = toc.ok_or("This OneNote package contains no notebook.")?.1;
+    Ok(Some((folder, toc)))
 }
 
 /// Reads a section file (.one) from disk. The parser reads it as needed, so
@@ -145,28 +211,45 @@ pub fn import_notebook(path: &std::path::Path) -> Result<Vec<Section>> {
                 f.read_exact(&mut magic).map(|_| magic == *b"MSCF")
             })
             .unwrap_or(false);
-    if package && std::fs::metadata(path).map_or(0, |m| m.len()) > PACKAGE_LIMIT {
+    if !package {
+        return notebook_sections(path, false);
+    }
+    if std::fs::metadata(path).map_or(0, |m| m.len()) > PACKAGE_LIMIT {
         return Err("This OneNote package is larger than 1 GiB and cannot be opened.".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // Unpacked in one pass; the folder is removed once the sections are read.
+    if let Some(unpacked) = unpack(&bytes, &std::env::temp_dir())? {
+        return notebook_sections(&unpacked.1, true);
     }
     let text = path
         .to_str()
         .ok_or("The notebook's path contains characters that cannot be read.")?
         .to_owned();
-    let notebook = if package {
-        guarded("OneNote package", move || {
-            Parser::new().parse_package(text.as_str().into())
-        })?
-    } else {
-        guarded("OneNote notebook", move || {
-            Parser::new().parse_notebook(text.as_str().into())
-        })?
-    };
+    let notebook = guarded("OneNote package", move || Parser::new().parse_package(text.as_str().into()))?;
+    finish_notebook(&notebook, path, true)
+}
+
+/// Reads the notebook whose table of contents is `toc`. `package` says it
+/// was unpacked from a OneNote package, for the messages.
+fn notebook_sections(toc: &std::path::Path, package: bool) -> Result<Vec<Section>> {
+    let text = toc
+        .to_str()
+        .ok_or("The notebook's path contains characters that cannot be read.")?
+        .to_owned();
+    let notebook = guarded(if package { "OneNote package" } else { "OneNote notebook" }, move || {
+        Parser::new().parse_notebook(text.as_str().into())
+    })?;
+    finish_notebook(&notebook, toc, package)
+}
+
+fn finish_notebook(notebook: &onenote_parser::notebook::Notebook, toc: &std::path::Path, package: bool) -> Result<Vec<Section>> {
     let mut sections = Vec::new();
     flatten(notebook.entries(), "", &mut sections);
     if sections.is_empty() && !package {
         // The table of contents names no section that is here, as happens
         // with partly synced notebooks: read the section files in its folder.
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = toc.parent() {
             let mut budget = 500;
             folder(dir, "", 0, &mut budget, &mut sections);
         }
@@ -254,14 +337,9 @@ fn convert_section(section: &onenote_parser::section::Section, name: String) -> 
     }
 }
 
-fn convert_page(page: &OnePage) -> Page {
-    let title = page
-        .title_text()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Untitled page".into());
+/// A page's title, then the date and time it was made, as OneNote shows them.
+fn page_head(title: &str, created: i64) -> Vec<Block> {
     let mut out = Vec::new();
-    // Title, then the date and time it was created, as OneNote shows them.
     let mut heading = Paragraph::default();
     heading.runs.push((
         Font {
@@ -269,10 +347,10 @@ fn convert_page(page: &OnePage) -> Page {
             size: 400,
             ..Default::default()
         },
-        title.clone(),
+        title.to_owned(),
     ));
     out.push(Block::Para(heading));
-    if let Some(date) = local(page.created_time().unix_timestamp()).map(date_line) {
+    if let Some(date) = local(created).map(date_line) {
         let mut p = Paragraph::default();
         p.layout.after = 240;
         p.runs.push((
@@ -285,6 +363,36 @@ fn convert_page(page: &OnePage) -> Page {
         ));
         out.push(Block::Para(p));
     }
+    out
+}
+
+/// A new notebook: one section with one empty page, made now.
+pub fn new_notebook() -> Vec<Section> {
+    one_page("New section", "Untitled page", vec![Block::Para(Paragraph::default())])
+}
+
+/// A notebook with one section holding one page, made now: `body` under the
+/// page's title and date. Ordinary documents are saved as OneNote this way.
+pub fn one_page(section: &str, title: &str, body: Vec<Block>) -> Vec<Section> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut blocks = page_head(title, now);
+    blocks.extend(body);
+    vec![Section {
+        name: section.into(),
+        color: None,
+        pages: vec![Page { title: title.into(), level: 1, blocks }],
+    }]
+}
+
+fn convert_page(page: &OnePage) -> Page {
+    let title = page
+        .title_text()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "Untitled page".into());
+    let mut out = page_head(&title, page.created_time().unix_timestamp());
     // OneNote places blocks freely on the page; read them top to bottom.
     // Drawings close together, such as the strokes of handwritten words,
     // become one picture.
@@ -337,7 +445,27 @@ fn convert_page(page: &OnePage) -> Page {
             }
             Item::Content(PageContent::Outline(o)) => outline(o.items(), 0, &mut out),
             Item::Content(PageContent::Image(i)) => {
-                if let Some(p) = picture(i) {
+                if let Some(mut p) = picture(i) {
+                    // A picture on the page itself, not in an outline, keeps
+                    // its place: it goes with the paragraph above it.
+                    if let (Some(x), Some(y), Some(pic)) =
+                        (i.offset_horizontal(), i.offset_vertical(), p.extra.images.first_mut())
+                    {
+                        pic.at = Some((
+                            ((x * 720.).round() as i32 - crate::onenote_write::TEXT_LEFT).max(0),
+                            ((y * 720.).round() as i32).max(0),
+                        ));
+                        pic.right = false;
+                        let pic = pic.clone();
+                        match out.iter_mut().rev().find_map(|b| match b {
+                            Block::Para(p) => Some(p),
+                            _ => None,
+                        }) {
+                            Some(above) => above.extra.images.push(pic),
+                            None => out.push(Block::Para(p)),
+                        }
+                        continue;
+                    }
                     out.push(Block::Para(p));
                 }
             }
@@ -616,6 +744,11 @@ fn picture(i: &Image) -> Option<Paragraph> {
             pic.height = (h * 720.).round().clamp(60., 31000.) as i32;
         }
     }
+    // A picture aligned right in its outline sits on the right.
+    pic.right = [i.layout_alignment_in_parent(), i.layout_alignment_self()]
+        .into_iter()
+        .flatten()
+        .any(|a| format!("{:?}", a.alignment_horizontal()) == "Right");
     let mut p = Paragraph::default();
     p.extra.images.push(pic);
     Some(p)
@@ -862,6 +995,60 @@ mod tests {
         assert!(import(&TOC, "x.onetoc2").is_err());
         assert!(import_notebook(std::path::Path::new("/nonexistent/Open Notebook.onetoc2")).is_err());
         assert!(import(&data, "broken.one").is_err());
+    }
+
+    #[test]
+    fn new_notebooks_save_and_reopen() {
+        let list = new_notebook();
+        assert_eq!((list.len(), list[0].pages.len()), (1, 1));
+        assert_eq!(list[0].pages[0].title, "Untitled page");
+        let path = std::env::temp_dir().join(format!("wpp-new-{}.one", std::process::id()));
+        crate::onenote_write::save_section(&path, &list).unwrap();
+        let back = import_section(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].pages.len(), 1);
+        assert_eq!(back[0].pages[0].title, "Untitled page");
+    }
+
+    /// An ordinary document saved as a OneNote notebook: a folder with the
+    /// table of contents and one section file, which opens again, also as a
+    /// package.
+    #[test]
+    fn documents_save_as_onenote_notebooks() {
+        let mut p = Paragraph::default();
+        p.runs.push((Font::default(), "Body text".into()));
+        let list = one_page("Report", "Report", vec![Block::Para(p)]);
+        let dir = tempfile::tempdir().unwrap();
+        let toc = crate::onenote_write::save_notebook(&dir.path().join("Report.onetoc2"), &list).unwrap();
+        assert_eq!(toc, dir.path().join("Report").join("Open Notebook.onetoc2"));
+        assert!(dir.path().join("Report").join("Report.one").is_file());
+        let text = |sections: &[Section]| -> String {
+            sections[0].pages[0]
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect::<String>()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let back = import_notebook(&toc).unwrap();
+        assert_eq!((back.len(), back[0].name.as_str(), back[0].pages[0].title.as_str()), (1, "Report", "Report"));
+        assert!(text(&back).contains("Body text"));
+        // A package, compressed or not, reads the same through the one-pass
+        // reader.
+        for bytes in [
+            crate::onenote_write::package_bytes(&list).unwrap(),
+            crate::onenote_write::draft_package_bytes(&list).unwrap(),
+        ] {
+            let back = import_package_bytes(&bytes, dir.path()).unwrap();
+            assert!(text(&back).contains("Body text"));
+        }
+        // The temporary folders are gone.
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("Report")]);
     }
 
     #[test]

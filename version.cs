@@ -43,6 +43,7 @@ public static class WordpadFileVersion {
         var resource = Block("VS_VERSION_INFO",false,info,
             Block("StringFileInfo",true,empty,
                 Block("040904B0",true,empty,
+                    Field("Comments","Free software under the GNU General Public License, version 2"),
                     Field("FileDescription","Wordpad++"),
                     Field("FileVersion",version),
                     Field("OriginalFilename",Path.GetFileName(path)),

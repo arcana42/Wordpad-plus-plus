@@ -86,6 +86,10 @@ pub fn run() -> glib::ExitCode {
             }
         };
     }
+    // Report the application ID as the window class too (X11 takes it from
+    // the program name), so desktops match windows to WordpadPlusPlus.desktop
+    // through its StartupWMClass under X11 and Wayland alike.
+    glib::set_prgname(Some(APP_ID));
     let app = gtk::Application::new(
         Some(APP_ID),
         gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE,

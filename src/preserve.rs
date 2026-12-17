@@ -330,7 +330,8 @@ fn segments<'a>(para: Node<'a, 'a>, word: bool) -> Option<Vec<(Range<usize>, Nod
     Some(out)
 }
 
-#[cfg(test)]
+// The round-trip tests drive Rich Edit, so they run on Windows only.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::*;

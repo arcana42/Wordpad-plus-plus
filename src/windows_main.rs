@@ -12,6 +12,8 @@ mod links;
 mod margins;
 mod odt;
 mod onenote;
+mod onenote_write;
+mod obsidian;
 // Embedded files in OneNote pages; the Windows editor reads the rest itself.
 #[path = "linux/package.rs"]
 #[allow(dead_code)]
@@ -57,6 +59,11 @@ use windows_sys::{
     },
 };
 
+/// The version shown to people: major and minor, as "0.4".
+fn version() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    v.splitn(3, '.').take(2).collect::<Vec<_>>().join(".")
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -82,6 +89,7 @@ const FILE: u16 = 1;
 const TEXT_CONTEXT: u16 = 2;
 const VIEW: u16 = 3;
 const NEW: u16 = 4;
+const NEW_NOTEBOOK: u16 = 43;
 const OPEN: u16 = 5;
 const SAVE: u16 = 6;
 const AS: u16 = 7;
@@ -142,6 +150,8 @@ const SIZES: [i32; 17] = [
 
 enum Action {
     New,
+    /// A new notebook, in notebook mode with its tabs.
+    NewNotebook,
     Open(PathBuf),
     Close,
 }
@@ -153,6 +163,7 @@ enum Task {
 enum Outcome {
     Open(Content, Option<Vec<u8>>),
     Notebook(Vec<onenote::Section>),
+    Vault(obsidian::Opened),
     Saved { preserved: bool },
     ConfirmRebuild(Content),
 }
@@ -199,6 +210,13 @@ struct App {
     note: RefCell<String>,
     /// An open OneNote notebook: sections, with their pages.
     notebook: RefCell<Vec<ui::notebook::NoteSection>>,
+    /// The placed picture selected on the shown page, one being moved, and
+    /// whether a change to the text is part of a placed picture's change.
+    float_selected: Cell<Option<usize>>,
+    float_drag: RefCell<Option<ui::floats::FloatDrag>>,
+    float_editing: Cell<bool>,
+    /// The folder of an open Obsidian vault.
+    vault: RefCell<Option<PathBuf>>,
     section: Cell<usize>,
     /// Whether the notebook's tabs are shown (View → Tabs).
     tabs: Cell<bool>,
@@ -270,6 +288,10 @@ impl App {
             stats: RefCell::default(),
             note: RefCell::default(),
             notebook: RefCell::default(),
+            float_selected: Cell::new(None),
+            float_drag: RefCell::default(),
+            float_editing: Cell::new(false),
+            vault: RefCell::default(),
             section: Cell::new(0),
             tabs: Cell::new(true),
             page_scroll: Cell::new(0),
@@ -285,7 +307,7 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
     }
     unsafe fn message(&self, msg: &str, flags: u32) -> i32 {
-        MessageBoxW(self.hwnd, wide(msg).as_ptr(), w!("Wordpad++"), flags)
+        ui::dialogs::message_box(self.hwnd, msg, "Wordpad++", flags)
     }
     fn name(&self) -> String {
         if let Some(p) = self.autosave.recovered.borrow().as_ref() {
@@ -340,40 +362,63 @@ impl App {
         ofn.lStructSize = size_of::<OPENFILENAMEW>() as _;
         ofn.hwndOwner = self.hwnd;
         let filters="Word document (*.docx)\0*.docx\0OpenDocument Text (*.odt)\0*.odt\0Rich text (*.rtf)\0*.rtf\0Plain text (*.txt)\0*.txt\0";
+        // Any document can also be saved as OneNote files or an Obsidian
+        // vault (filters 5 to 8).
+        let notebook = save && !pdf && self.in_notebook();
         let filter = wide(&if pdf {
             "PDF document (*.pdf)\0*.pdf\0".to_string()
         } else if save {
-            filters.to_string()
+            let mut f = filters.to_string();
+            for (ext, name) in onenote_write::NOTEBOOK_FORMATS {
+                let pattern = if ext == "vault" { "*.*".to_string() } else { format!("*.{ext}") };
+                f += &format!("{name}\0{pattern}\0");
+            }
+            f
         } else {
             format!(
-                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0"
+                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg;*.md\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Obsidian vault note (*.md)\0*.md\0"
             )
         });
         ofn.lpstrFilter = filter.as_ptr();
-        ofn.nFilterIndex = if save && !pdf { 2 } else { 1 };
+        // A notebook not yet saved (a recovered one) is saved as OneNote.
+        ofn.nFilterIndex = if notebook { 5 } else if save && !pdf { 2 } else { 1 };
         if save {
-            if let Some(p) = self.path.borrow().as_ref() {
-                if !pdf {
+            // A recovered copy suggests the name of the file it came from.
+            let recovered = self.path.borrow().is_none().then(|| self.autosave.recovered.borrow().clone()).flatten();
+            if let Some(p) = self.path.borrow().as_ref().or(recovered.as_ref()) {
+                if !pdf && recovered.is_none() {
                     ofn.nFilterIndex = match extension(p).as_str() {
+                        _ if notebook && self.vault.borrow().is_some() => 8,
+                        "one" => 5,
+                        "onetoc2" => 6,
+                        "onepkg" => 7,
                         "odt" => 2,
                         "rtf" => 3,
                         "txt" => 4,
                         _ => 1,
                     };
                 }
-                // A notebook's table of contents suggests the notebook's name.
-                let stem = if extension(p) == "onetoc2" {
-                    onenote::display_name(p)
-                } else {
-                    p.file_stem()
-                };
-                for (c, v) in buf.iter_mut().take(32767).zip(stem?.encode_wide()) {
+                for (c, v) in buf.iter_mut().take(32767).zip(onenote::save_name(p)?.encode_wide()) {
                     *c = v;
                 }
             }
         }
         if let Some(index) = format {
             ofn.nFilterIndex = index;
+        }
+        // Start in the document's folder (or, for a recovered copy, the
+        // folder of the file it came from).
+        let folder = self
+            .path
+            .borrow()
+            .clone()
+            .or_else(|| self.autosave.recovered.borrow().clone())
+            .and_then(|p| {
+                let dir = p.parent()?;
+                dir.is_dir().then(|| wide(&dir.to_string_lossy()))
+            });
+        if let Some(dir) = &folder {
+            ofn.lpstrInitialDir = dir.as_ptr();
         }
         ofn.lpstrFile = buf.as_mut_ptr();
         ofn.nMaxFile = buf.len() as _;
@@ -384,6 +429,10 @@ impl App {
                 2 => w!("odt"),
                 3 => w!("rtf"),
                 4 => w!("txt"),
+                5 => w!("one"),
+                6 => w!("onetoc2"),
+                7 => w!("onepkg"),
+                8 => null(),
                 _ => w!("docx"),
             }
         };
@@ -405,11 +454,20 @@ impl App {
         }
         let n = buf.iter().position(|v| *v == 0)?;
         let mut path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+        if save && !pdf && ofn.nFilterIndex == 8 {
+            // A vault is a folder: mark the choice for save_as.
+            let mut name = path.into_os_string();
+            name.push(".vault");
+            return Some(PathBuf::from(name));
+        }
         if save && path.extension().is_none() {
             path.set_extension(if pdf {
                 "pdf"
             } else {
-                ["docx", "odt", "rtf", "txt"][ofn.nFilterIndex as usize - 1]
+                ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg"]
+                    .get(ofn.nFilterIndex as usize - 1)
+                    .copied()
+                    .unwrap_or("docx")
             });
             if path.exists()
                 && self.message("Replace the existing file?", MB_YESNO | MB_DEFBUTTON2) != IDYES
@@ -439,7 +497,11 @@ impl App {
         let worker = std::thread::spawn(move || match data {
             None => match onenote::open(&target) {
                 Some(notebook) => notebook.map(Outcome::Notebook),
-                None => files::open(&target).map(|(c, b)| Outcome::Open(c, b)),
+                // A vault folder, or a note inside one, opens the whole vault.
+                None => match obsidian::open(&target) {
+                    Some(vault) => vault.map(Outcome::Vault),
+                    None => files::open(&target).map(|(c, b)| Outcome::Open(c, b)),
+                },
             },
             Some(content) => {
                 if let (Some(source), Content::Document(doc)) = (source, &content) {
@@ -481,7 +543,14 @@ impl App {
                 self.message(&err, MB_ICONERROR);
             }
             Ok(Outcome::Open(content,bytes))=>self.install(Some(path),content,bytes),
-            Ok(Outcome::Notebook(sections)) => self.install_notebook(path, sections),
+            Ok(Outcome::Notebook(sections)) => self.install_notebook(Some(path), sections, None, (0, 0)),
+            Ok(Outcome::Vault(v)) => {
+                let root = v.root.clone();
+                self.install_notebook(Some(v.root), v.sections, Some(v.notes), v.focus);
+                if self.in_notebook() {
+                    self.vault.replace(Some(root));
+                }
+            }
             Ok(Outcome::ConfirmRebuild(content))=>{
                 if self.message("Save a simplified document?\n\nThese changes require rebuilding the document. Advanced layout, images, embedded objects, comments, and other unsupported content may be lost. Choose No to cancel and use Save As to keep the original.",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES{
                     self.launch(path,task,Some(content),None);
@@ -595,6 +664,15 @@ impl App {
     }
     unsafe fn save_as(&self, as_new: bool, pdf: bool, after: Option<Action>, format: Option<u32>) {
         let current = self.path.borrow().clone();
+        // A vault saves its changed notes where they are.
+        if !as_new && !pdf && self.vault.borrow().is_some() {
+            if self.save_vault_notes() {
+                if let Some(a) = after {
+                    self.perform(a);
+                }
+            }
+            return;
+        }
         // OneNote files are read only: saving asks for a new file.
         let read_only = current.as_deref().is_some_and(onenote::is_path);
         let Some(path) = (if as_new || pdf || current.is_none() || read_only {
@@ -604,6 +682,9 @@ impl App {
         }) else {
             return;
         };
+        if !pdf && onenote_write::is_notebook_format(&extension(&path)) {
+            return self.save_notebook_to(path, after);
+        }
         if extension(&path)=="rtf" && (self.objects.borrow().margins.is_some()||!self.objects.borrow().entries.is_empty())
             && self.message("RTF saves the continuous editing view. Headers, columns and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
         let txt = extension(&path) == "txt";
@@ -624,6 +705,39 @@ impl App {
             Err(e) => {
                 self.message(&e, MB_ICONERROR);
             }
+        }
+    }
+    /// Saves the notebook as OneNote files or an Obsidian vault.
+    unsafe fn save_notebook_to(&self, path: PathBuf, after: Option<Action>) {
+        let ext = extension(&path);
+        let document = !self.in_notebook();
+        let written = self.capture_sections().and_then(|sections| {
+            let target = if ext == "vault" { path.with_extension("") } else { path.clone() };
+            onenote_write::save_as(&target, &ext, &sections)
+        });
+        let opened = match written {
+            Ok(p) => p,
+            Err(e) => {
+                self.message(&e, MB_ICONERROR);
+                return;
+            }
+        };
+        self.set_clean();
+        self.recent.borrow_mut().remember(&opened);
+        self.vault.replace(None);
+        if (ext == "vault" || document) && after.is_none() {
+            // Open the new vault, so its notes save where they now are, or
+            // the document's new notebook, with its tabs.
+            self.start(opened, Task::Read, None);
+            return;
+        }
+        self.reset_draft(Some(&opened));
+        self.path.replace(Some(opened));
+        self.note.replace("Saved".into());
+        SetTimer(self.hwnd, 3, 3000, None);
+        self.update();
+        if let Some(a) = after {
+            self.perform(a);
         }
     }
     unsafe fn request(&self, action: Action) {
@@ -656,6 +770,13 @@ impl App {
     unsafe fn perform(&self, action: Action) {
         match action {
             Action::New => self.install(None, Content::Plain(String::new()), None),
+            Action::NewNotebook => {
+                self.install_notebook(None, onenote::new_notebook(), None, (0, 0));
+                // Start typing below the page title and date.
+                let edit = self.edit.get().0;
+                SendMessageW(edit, EM_SETSEL, -1isize as usize, -1);
+                SetFocus(edit);
+            }
             Action::Open(path) => {
                 if !self.resume_draft(Some(&path)) {
                     self.start(path, Task::Read, None);
@@ -730,6 +851,7 @@ impl App {
                 self.layout();
             }
             NEW => self.request(Action::New),
+            NEW_NOTEBOOK => self.request(Action::NewNotebook),
             OPEN => {
                 if let Some(path) = self.dialog(false, false, None) {
                     self.request(Action::Open(path));
@@ -746,6 +868,7 @@ impl App {
                 self.request(Action::Close);
                 return;
             }
+            UNDO if self.undo_float() => {}
             UNDO | REDO | CUT | COPY | PASTE => {
                 e.msg(
                     match id {
@@ -865,7 +988,7 @@ impl App {
             }
             NEXT_PAGE | PREVIOUS_PAGE => self.step_page(id == NEXT_PAGE),
             ABOUT => {
-                self.message("Wordpad++  0.3\n\nA Windows rich-text editor written in Rust.\nDOCX, ODT and PDF export are built in.\n\nUse Save As for complex documents to preserve the original.",MB_ICONINFORMATION);
+                self.message(&format!("Wordpad++  {}\n\nA Windows rich-text editor written in Rust.\nDOCX, ODT and PDF export are built in.\n\nUse Save As for complex documents to preserve the original.", version()),MB_ICONINFORMATION);
             }
             _ => return,
         }
@@ -946,6 +1069,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                 app.redraw();
             }
             if l as HWND == app.edit.get().0 && (w >> 16) as u32 == EN_CHANGE {
+                app.text_changed();
                 app.schedule_draft();
                 SetTimer(h, 2, 180, None);
             }
@@ -1361,7 +1485,7 @@ mod tests {
     #[test]
 
     fn edit_save_reopen() {
-        let _desktop = DESKTOP_TEST.lock().unwrap();
+        let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             OleInitialize(null());
             assert!(!LoadLibraryW(w!("Msftedit.dll")).is_null());
@@ -1413,10 +1537,170 @@ mod tests {
 }
 
 #[cfg(test)]
+/// In a OneNote notebook a picture is dragged out of the text and placed on
+/// the page, drawn there, moved, deleted and undone, and keeps its place
+/// when the notebook is saved in each OneNote format and opened again.
+#[test]
+fn native_placed_pictures() {
+    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        OleInitialize(null());
+        LoadLibraryW(w!("Msftedit.dll"));
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: w!("WordpadPlusPlusPlacedTest"),
+            ..zeroed()
+        };
+        RegisterClassW(&class);
+        let h = CreateWindowExW(0, class.lpszClassName, null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 1000, 760, null_mut(), null_mut(), instance, null());
+        let mut app = App::create(h).unwrap();
+        let drafts = tempfile::tempdir().unwrap();
+        app.autosave = autosave::AutoSave::at(Some(drafts.path().to_path_buf()));
+        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+        ShowWindow(h, SW_SHOW);
+        app.layout();
+        let png = |r: u8, g: u8, b: u8| {
+            let mut pixmap = tiny_skia::Pixmap::new(120, 80).unwrap();
+            pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
+            pixmap.encode_png().unwrap()
+        };
+        let (red, blue) = (png(220, 30, 30), png(30, 90, 200));
+        let picture = |data: &[u8], at: Option<(i32, i32)>| {
+            let mut p = pages::picture(data.to_vec(), false).unwrap();
+            p.width = 1800;
+            p.height = 1200;
+            p.at = at;
+            p
+        };
+        let para = |text: &str| {
+            let mut p = odt::Paragraph::default();
+            p.runs.push((odt::Font::default(), text.to_owned()));
+            p
+        };
+        let mut inline = odt::Paragraph::default();
+        inline.extra.images.push(picture(&red, None));
+        let mut end = para("End");
+        end.extra.images.push(picture(&blue, Some((5760, 2880))));
+        let blocks = vec![odt::Block::Para(para("Intro")), odt::Block::Para(inline), odt::Block::Para(para("Caption")), odt::Block::Para(end)];
+        let sections = vec![onenote::Section {
+            name: "Pictures".into(),
+            color: None,
+            pages: vec![
+                onenote::Page { title: "Placed".into(), level: 1, blocks },
+                onenote::Page { title: "Other".into(), level: 1, blocks: vec![odt::Block::Para(para("Other page"))] },
+            ],
+        }];
+        app.install_notebook(Some(PathBuf::from(r"C:\Notes\Pictures.one")), sections, None, (0, 0));
+        let e = app.edit.get();
+        let floats = |app: &App| app.notebook.borrow()[0].pages[0].floats.clone();
+        let objects = |e: Editor| e.raw_text().unwrap().iter().filter(|v| **v == 0xfffc).count();
+        // The placed picture is over the page; the other is in the text.
+        assert_eq!(floats(&app).len(), 1);
+        assert_eq!(objects(e), 1);
+        let k = GetDpiForWindow(e.0).max(1) as f64 / 1440. * app.zoom.get() as f64 / 100.;
+        // Where the page's top left is, from the first line.
+        let mut origin = POINTL { x: 0, y: 0 };
+        e.msg(0xD6, mut_ptr(&mut origin) as _, 0);
+        let spot = |at: (i32, i32)| (origin.x + (at.0 as f64 * k) as i32 + 20, origin.y + (at.1 as f64 * k) as i32 + 20);
+        let lparam = |x: i32, y: i32| ((y as isize & 0xffff) << 16) | (x as isize & 0xffff);
+        let drag = |e: Editor, from: (i32, i32), by: (i32, i32)| {
+            SendMessageW(e.0, WM_LBUTTONDOWN, 1usize, lparam(from.0, from.1));
+            for step in 1..=4 {
+                let (x, y) = (from.0 + by.0 * step / 4, from.1 + by.1 * step / 4);
+                SendMessageW(e.0, WM_MOUSEMOVE, 1usize, lparam(x, y));
+            }
+            SendMessageW(e.0, WM_LBUTTONUP, 0, lparam(from.0 + by.0, from.1 + by.1));
+        };
+        // It is drawn where it is placed.
+        UpdateWindow(e.0);
+        InvalidateRect(e.0, null(), 0);
+        UpdateWindow(e.0);
+        let dc = GetDC(e.0);
+        let (x, y) = spot((5760, 2880));
+        assert_eq!(GetPixel(dc, x, y), 0xC85A1E, "the placed picture is drawn");
+        ReleaseDC(e.0, dc);
+        // Drag the picture out of the text.
+        let raw = e.raw_text().unwrap();
+        let c = raw.iter().position(|v| *v == 0xfffc).unwrap();
+        let mut top = POINTL { x: 0, y: 0 };
+        e.msg(0xD6, mut_ptr(&mut top) as _, c as _);
+        drag(e, (top.x + 10, top.y + 10), (300, 300));
+        let placed = floats(&app);
+        assert_eq!(placed.len(), 2, "dragged out of the text");
+        assert_eq!(objects(e), 0, "no longer in the text");
+        let moved = placed[1].at.unwrap();
+        let expected = (((top.x - origin.x + 300) as f64 / k) as i32, ((top.y - origin.y + 300) as f64 / k) as i32);
+        assert!((moved.0 - expected.0).abs() <= 30 && (moved.1 - expected.1).abs() <= 30, "{moved:?} {expected:?}");
+        assert!(e.dirty());
+        // Undo puts it back in the text; drag it out again.
+        app.command(UNDO);
+        assert_eq!((floats(&app).len(), objects(e)), (1, 1), "undone");
+        drag(e, (top.x + 10, top.y + 10), (300, 300));
+        assert_eq!((floats(&app).len(), objects(e)), (2, 0));
+        // Move the other placed picture.
+        drag(e, spot((5760, 2880)), (-60, 90));
+        let at = floats(&app)[0].at.unwrap();
+        assert!((at.0 - (5760 - (60. / k) as i32)).abs() <= 20 && (at.1 - (2880 + (90. / k) as i32)).abs() <= 20, "{at:?}");
+        // Select it and delete it; undo brings it back.
+        let (x, y) = spot(at);
+        drag(e, (x, y), (0, 0));
+        assert_eq!(app.float_selected.get(), Some(0));
+        // Another key lets it go without deleting it; select it again.
+        SendMessageW(e.0, WM_KEYDOWN, VK_RIGHT as _, 0);
+        assert_eq!(app.float_selected.get(), None);
+        SendMessageW(e.0, WM_KEYDOWN, VK_BACK as _, 0);
+        assert_eq!(floats(&app).len(), 2, "Backspace works on the text once the picture is let go");
+        drag(e, (x, y), (0, 0));
+        assert_eq!(app.float_selected.get(), Some(0));
+        SendMessageW(e.0, WM_KEYDOWN, VK_DELETE as _, 0);
+        assert_eq!(floats(&app).len(), 1, "deleted");
+        app.command(UNDO);
+        assert_eq!(floats(&app).len(), 2, "back again");
+        // Reading every page for saving leaves the hidden page hidden.
+        app.show_page(0, 1);
+        let other = app.edit.get();
+        app.show_page(0, 0);
+        assert_eq!(IsWindowVisible(other.0), 0);
+        // Saved and opened again, both keep their places.
+        let sections = app.capture_sections().unwrap();
+        assert_eq!(IsWindowVisible(other.0), 0, "a hidden page stays hidden");
+        assert_ne!(IsWindowVisible(app.edit.get().0), 0, "the shown page stays shown");
+        let placed_in = |sections: &[onenote::Section]| -> Vec<(i32, i32)> {
+            let mut v: Vec<(i32, i32)> = sections[0].pages[0]
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    odt::Block::Para(p) => Some(&p.extra.images),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|p| p.at)
+                .collect();
+            v.sort();
+            v
+        };
+        let now = placed_in(&sections);
+        assert_eq!(now.len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["one", "onetoc2", "onepkg"] {
+            let path = onenote_write::save_as(&dir.path().join(format!("Placed {ext}.{ext}")), ext, &sections).unwrap();
+            let back = onenote::open(&path).unwrap().unwrap();
+            assert_eq!(placed_in(&back), now, "{ext}");
+            app.install_notebook(Some(path), back, None, (0, 0));
+            assert_eq!(floats(&app).len(), 2, "{ext}: placed again");
+            assert_eq!(objects(app.edit.get()), 0, "{ext}: not in the text");
+        }
+        app.set_clean();
+        DestroyWindow(h);
+    }
+}
+
 #[test]
 fn native_onenote_notebook() {
     use ui::notebook::SIDEBAR;
-    let _desktop = DESKTOP_TEST.lock().unwrap();
+    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         OleInitialize(null());
         LoadLibraryW(w!("Msftedit.dll"));
@@ -1475,7 +1759,7 @@ fn native_onenote_notebook() {
             r.right - r.left
         };
         let before = width(h);
-        app.install_notebook(PathBuf::from(r"C:\Notes\Field notes\Open Notebook.onetoc2"), sections);
+        app.install_notebook(Some(PathBuf::from(r"C:\Notes\Field notes\Open Notebook.onetoc2")), sections, None, (0, 0));
         assert!(app.in_notebook());
         assert_eq!(app.name(), "Field notes");
         // Section tabs replace the ruler; the first section has three pages.
@@ -1526,6 +1810,31 @@ fn native_onenote_notebook() {
             .count();
         assert_eq!(breaks, 3);
         assert!(matches!(app.capture("rtf").unwrap(), Content::Rich(_)));
+        // The edited notebook saves as OneNote files and a vault, and opens again
+        // with its sections, pages and edit.
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["one", "onetoc2", "onepkg", "vault"] {
+            let sections = app.capture_sections().unwrap();
+            assert_eq!(sections.len(), 2);
+            let target = dir.path().join(format!("Saved {ext}"));
+            let opened = onenote_write::save_as(&target.with_extension(ext).with_extension(if ext == "vault" { "" } else { ext }), ext, &sections).unwrap();
+            let back = match ext {
+                "vault" => obsidian::open(&opened).unwrap().unwrap().sections,
+                _ => onenote::open(&opened).unwrap().unwrap(),
+            };
+            let all: String = back
+                .iter()
+                .flat_map(|s| &s.pages)
+                .map(|p| format!("{} {}", p.title, onenote::combine(&[p.blocks.clone()]).iter().filter_map(|b| match b {
+                    odt::Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect::<String>()),
+                    _ => None,
+                }).collect::<Vec<_>>().join(" ")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for word in ["first", "second", "Edited", "third", "beta text"] {
+                assert!(all.contains(word), "{ext}: {word} missing from {all:?}");
+            }
+        }
         // OneNote files are read only.
         assert!(onenote::is_path(app.path.borrow().as_deref().unwrap()));
         // A new document leaves the notebook and brings the ruler setting back.
@@ -1542,7 +1851,7 @@ fn native_onenote_notebook() {
 #[cfg(test)]
 #[test]
 fn native_window_workflow() {
-    let _desktop = DESKTOP_TEST.lock().unwrap();
+    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         OleInitialize(null());
         LoadLibraryW(w!("Msftedit.dll"));
@@ -1685,7 +1994,7 @@ static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 #[test]
 fn native_odt_rich_text() {
-    let _desktop = DESKTOP_TEST.lock().unwrap();
+    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         OleInitialize(null());
         LoadLibraryW(w!("Msftedit.dll"));

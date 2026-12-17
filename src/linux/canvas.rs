@@ -163,6 +163,7 @@ pub fn picture(data: Vec<u8>, right: bool) -> Result<Picture> {
         width,
         height: ((width as f64 * h as f64 / w as f64) as i32).clamp(60, 31000),
         y: 0,
+        at: None,
     })
 }
 

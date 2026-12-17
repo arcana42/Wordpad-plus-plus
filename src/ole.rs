@@ -450,6 +450,23 @@ pub unsafe fn enable_storage(e: Editor) {
     static CALLBACK: &Callbacks = &TABLE;
     e.msg(WM_USER + 70, 0, ptr(&CALLBACK));
 }
+/// Where each embedded object or picture is in the text.
+pub unsafe fn object_positions(e: Editor) -> Vec<i32> {
+    let Ok(ole) = interface(e) else { return vec![] };
+    let count: unsafe extern "system" fn(Raw) -> i32 = std::mem::transmute(ole.slot(4));
+    let get: unsafe extern "system" fn(Raw, i32, *mut ReObject, u32) -> i32 =
+        std::mem::transmute(ole.slot(6));
+    let mut out = vec![];
+    for i in 0..count(ole.0) {
+        let mut obj: ReObject = zeroed();
+        obj.cb = size_of::<ReObject>() as _;
+        // REO_GETOBJ_NO_INTERFACES: only the descriptor.
+        if get(ole.0, i, &mut obj, 0) >= 0 {
+            out.push(obj.cp);
+        }
+    }
+    out
+}
 // GetObject returns an AddRef'd IStorage when REO_GETOBJ_PSTG is set.
 // No IOleObject interface or activation is needed to inspect or copy data.
 unsafe fn storages(e: Editor) -> Result<Vec<(i32, GUID, ComPtr)>> {
@@ -466,7 +483,9 @@ unsafe fn storages(e: Editor) -> Result<Vec<(i32, GUID, ComPtr)>> {
         }
         let storage = ComPtr(obj.storage);
         // REO_STATIC is a regular picture handled by the image renderer.
-        if obj.flags & 0x40000000 == 0 {
+        // Wine does not mark its pictures so, but they have no storage.
+        let picture = obj.flags & 0x40000000 != 0 || (crate::raster::wine() && storage.0.is_null());
+        if !picture {
             objects.push((obj.cp, obj.class, storage));
         }
     }

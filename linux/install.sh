@@ -7,10 +7,14 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 prefix=${PREFIX:-"$HOME/.local"}
+# The icon keeps the application ID; the menu entry is WordpadPlusPlus.desktop.
 id=io.github.arcana42.WordpadPlusPlus
+entry="$prefix/share/applications/WordpadPlusPlus.desktop"
+# Wordpad++ 0.3 installed the menu entry under the application ID.
+old_entry="$prefix/share/applications/$id.desktop"
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$prefix/bin/wordpad-plus-plus" "$prefix/share/applications/$id.desktop"
+    rm -f "$prefix/bin/wordpad-plus-plus" "$entry" "$old_entry"
     find "$prefix/share/icons/hicolor" -name "$id.png" -delete 2>/dev/null || true
     echo "Removed Wordpad++ from $prefix. Drafts and settings remain in ${XDG_DATA_HOME:-$HOME/.local/share}/Wordpad++."
     exit 0
@@ -30,8 +34,9 @@ install -Dm755 target/release/wordpad-plus-plus "$prefix/bin/wordpad-plus-plus"
 mkdir -p "$prefix/share/applications"
 # Use the full path, so the menu entry and "Open with" work even when
 # $prefix/bin is not on the desktop session's PATH.
-sed "s|^Exec=wordpad-plus-plus |Exec=\"$prefix/bin/wordpad-plus-plus\" |" "linux/$id.desktop" > "$prefix/share/applications/$id.desktop"
-chmod 644 "$prefix/share/applications/$id.desktop"
+sed "s|^Exec=wordpad-plus-plus |Exec=\"$prefix/bin/wordpad-plus-plus\" |" linux/WordpadPlusPlus.desktop > "$entry"
+chmod 644 "$entry"
+rm -f "$old_entry"
 "$prefix/bin/wordpad-plus-plus" --export-icons "$prefix/share/icons/hicolor"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
 if [ -f "$prefix/share/icons/hicolor/index.theme" ] && command -v gtk-update-icon-cache >/dev/null; then

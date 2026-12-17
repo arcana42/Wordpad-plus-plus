@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Wordpad++
+GenericName=Word Processor
+Comment=Edit DOCX, ODT, RTF and text documents, open and save OneNote notebooks and Obsidian vaults, and export PDF
+Exec=wordpad-plus-plus %f
+Icon=io.github.arcana42.WordpadPlusPlus
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.arcana42.WordpadPlusPlus
+Categories=Office;WordProcessor;GTK;
+Keywords=wordpad;document;docx;odt;rtf;text;pdf;onenote;obsidian;notebook;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/onenote;application/msonenote;application/vnd.oasis.opendocument.text;application/rtf;text/rtf;text/plain;text/markdown;

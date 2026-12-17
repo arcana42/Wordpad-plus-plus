@@ -9,6 +9,21 @@ use windows_sys::Win32::{
 thread_local! {
     static OWNER:Cell<HWND>=const{Cell::new(null_mut())};
     static DARK_MODE:Cell<bool>=const{Cell::new(false)};
+    static MESSAGE:Cell<bool>=const{Cell::new(false)};
+}
+/// Subclass data: bit 0 is dark mode, bit 1 marks a message box, which is
+/// painted entirely in the dialog color (Windows paints a light band
+/// behind its buttons).
+const DARK_FLAG: usize = 1;
+const MESSAGE_BOX: usize = 2;
+
+/// A message box in the Wordpad++ colors, without an icon. Returns the
+/// button chosen, as MessageBoxW does.
+pub unsafe fn message_box(owner: HWND, text: &str, title: &str, flags: u32) -> i32 {
+    let previous = MESSAGE.replace(true);
+    let answer = MessageBoxW(owner, wide(text).as_ptr(), wide(title).as_ptr(), flags & !MB_ICONMASK);
+    MESSAGE.set(previous);
+    answer
 }
 pub fn set_mode(dark: bool) {
     DARK_MODE.set(dark)
@@ -52,7 +67,7 @@ unsafe extern "system" fn activate(code: i32, w: usize, l: isize) -> isize {
         if !FindWindowExW(h, null_mut(), w!("DirectUIHWND"), null()).is_null() {
             caption(h, dark);
         } else {
-            style(h, dark);
+            style_with(h, dark, MESSAGE.get());
         }
     }
     CallNextHookEx(null_mut(), code, w, l)
@@ -80,8 +95,12 @@ pub unsafe fn control_colors(dc: HDC, dark: bool, field: bool) -> isize {
     GetStockObject(DC_BRUSH) as _
 }
 pub unsafe fn style(h: HWND, dark: bool) {
+    style_with(h, dark, false)
+}
+unsafe fn style_with(h: HWND, dark: bool, message: bool) {
     caption(h, dark);
-    SetWindowSubclass(h, Some(dialog_proc), 1, dark as usize);
+    let mode = if dark { DARK_FLAG } else { 0 } | if message { MESSAGE_BOX } else { 0 };
+    SetWindowSubclass(h, Some(dialog_proc), 1, mode);
     let mut child = GetWindow(h, GW_CHILD);
     while !child.is_null() {
         let kind = class(child);
@@ -107,11 +126,28 @@ unsafe extern "system" fn dialog_proc(
     _: usize,
     mode: usize,
 ) -> isize {
+    let dark = mode & DARK_FLAG != 0;
     match msg {
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            control_colors(w as _, mode != 0, false)
+            control_colors(w as _, dark, false)
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => control_colors(w as _, mode != 0, true),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => control_colors(w as _, dark, true),
+        // A message box is one color, its button band included.
+        WM_ERASEBKGND if mode & MESSAGE_BOX != 0 => {
+            let mut r = zeroed();
+            GetClientRect(h, &mut r);
+            SetDCBrushColor(w as HDC, rgb(menu_colors(dark).panel));
+            FillRect(w as HDC, &r, GetStockObject(DC_BRUSH) as _);
+            1
+        }
+        WM_PAINT if mode & MESSAGE_BOX != 0 => {
+            let mut ps = zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            SetDCBrushColor(dc, rgb(menu_colors(dark).panel));
+            FillRect(dc, &ps.rcPaint, GetStockObject(DC_BRUSH) as _);
+            EndPaint(h, &ps);
+            0
+        }
         _ => DefSubclassProc(h, msg, w, l),
     }
 }

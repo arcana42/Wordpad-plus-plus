@@ -22,12 +22,17 @@ pub fn known(ext: &str) -> bool {
 pub enum Opened {
     File(Content, Option<Vec<u8>>, String),
     Notebook(Vec<crate::onenote::Section>),
+    Vault(crate::obsidian::Opened),
 }
 
 /// Reads any file Wordpad++ can open, including OneNote notebooks.
 pub fn open_any(path: &Path) -> Result<Opened> {
     if let Some(notebook) = crate::onenote::open(path) {
         return notebook.map(Opened::Notebook);
+    }
+    // A vault folder, or a note inside one, opens the whole vault.
+    if let Some(vault) = crate::obsidian::open(path) {
+        return vault.map(Opened::Vault);
     }
     let data = files::read(path)?;
     sniff(data, &extension(path)).map(|(c, b, k)| Opened::File(c, b, k))

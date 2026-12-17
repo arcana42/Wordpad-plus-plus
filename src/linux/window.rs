@@ -47,6 +47,8 @@ const MIN_HEIGHT: i32 = 430;
 
 pub enum Action {
     New,
+    /// A new notebook, in notebook mode with its tabs.
+    NewNotebook,
     Open(PathBuf),
     Close,
 }
@@ -71,11 +73,14 @@ struct NotePage {
     level: i32,
     blocks: Vec<crate::odt::Block>,
     editor: Option<Editor>,
+    /// The note file, for a page of an Obsidian vault.
+    note: Option<crate::obsidian::Note>,
 }
 
 enum Outcome {
     Open(Content, Option<Vec<u8>>, String),
     Notebook(Vec<crate::onenote::Section>),
+    Vault(crate::obsidian::Opened),
     Saved { preserved: bool },
     ConfirmRebuild(Content),
 }
@@ -138,6 +143,8 @@ pub struct App {
     tab_row: gtk::Box,
     sidebar: gtk::ScrolledWindow,
     page_list: gtk::Box,
+    /// The folder of an open Obsidian vault.
+    vault: RefCell<Option<PathBuf>>,
     /// How far the window was widened to make room for the page tabs.
     widened: Cell<i32>,
     show_scroll: Cell<bool>,
@@ -414,6 +421,7 @@ impl App {
             tab_row,
             sidebar,
             page_list,
+            vault: RefCell::default(),
             widened: Cell::new(0),
             show_scroll: Cell::new(false),
             dark: Cell::new(false),
@@ -847,6 +855,8 @@ impl App {
         };
         let left = &f.left;
         left.set_margin_top(4);
+        // New makes a document; its pane also offers a notebook.
+        let p = pane.clone();
         Flyout::row(
             left,
             menus::row(
@@ -857,7 +867,7 @@ impl App {
                 run(Box::new(|a| a.request(Action::New))),
             ),
             35,
-            None,
+            Some(Rc::new(move || p("new"))),
         );
         Flyout::row(
             left,
@@ -991,9 +1001,31 @@ impl App {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.set_vexpand(true);
         match which {
-            "save" | "print" => {
-                Flyout::heading(&body, if which == "save" { "Save as" } else { "Print" });
-                let rows: Vec<(&str, &str, &str, menus::Run)> = if which == "save" {
+            "new" | "save" | "print" => {
+                Flyout::heading(
+                    &body,
+                    match which {
+                        "new" => "New",
+                        "save" => "Save as",
+                        _ => "Print",
+                    },
+                );
+                let rows: Vec<(&str, &str, &str, menus::Run)> = if which == "new" {
+                    vec![
+                        (
+                            "Document",
+                            "",
+                            "document-new-symbolic",
+                            run(Box::new(|a| a.request(Action::New))),
+                        ),
+                        (
+                            "Notebook",
+                            "OneNote",
+                            "view-tabs",
+                            run(Box::new(|a| a.request(Action::NewNotebook))),
+                        ),
+                    ]
+                } else if which == "save" {
                     vec![
                         (
                             "Word document",
@@ -1025,6 +1057,14 @@ impl App {
                             "text-x-generic-symbolic",
                             run(Box::new(|a| {
                                 a.save_as(true, false, None, Some("txt".into()))
+                            })),
+                        ),
+                        (
+                            "OneNote",
+                            "ONETOC2",
+                            "view-tabs",
+                            run(Box::new(|a| {
+                                a.save_as(true, false, None, Some("onetoc2".into()))
                             })),
                         ),
                         (
@@ -2285,14 +2325,20 @@ impl App {
         } else if !self.hover.borrow().is_empty() {
             self.hover.borrow().to_string()
         } else {
-            self.path
-                .borrow()
-                .as_deref()
-                .map(extension)
-                .unwrap_or_else(|| "New document".into())
-                .to_uppercase()
+            self.document_type().to_uppercase()
         };
         self.status.set_text(&text);
+    }
+    /// What the open document is, for the status bar.
+    fn document_type(&self) -> String {
+        let path = self.path.borrow();
+        if self.vault.borrow().is_some() {
+            "Obsidian vault".into()
+        } else if self.in_notebook() && path.as_deref().is_none_or(crate::onenote::is_path) {
+            "OneNote".into()
+        } else {
+            path.as_deref().map(extension).unwrap_or_else(|| "New document".into())
+        }
     }
     fn update_ribbon(&self) {
         let e = self.active();
@@ -2425,8 +2471,8 @@ impl App {
             Some("_Cancel"),
         );
         let all = gtk::FileFilter::new();
-        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, OneNote, text files)"));
-        for ext in ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg"] {
+        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, OneNote, Obsidian notes, text files)"));
+        for ext in ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg", "md"] {
             all.add_suffix(ext);
         }
         for mime in [
@@ -2458,6 +2504,10 @@ impl App {
             onenote.add_suffix(ext);
         }
         d.add_filter(&onenote);
+        let vault = gtk::FileFilter::new();
+        vault.set_name(Some("Obsidian vault note (*.md)"));
+        vault.add_suffix("md");
+        d.add_filter(&vault);
         let any = gtk::FileFilter::new();
         any.set_name(Some("All files"));
         any.add_pattern("*");
@@ -2508,26 +2558,30 @@ impl App {
             Some("_Cancel"),
         );
         let current = self.path.borrow().clone();
-        let stem = current
-            .as_deref()
-            .and_then(|p| {
-                // A notebook's table of contents suggests the notebook's name.
-                if extension(p) == "onetoc2" {
-                    crate::onenote::display_name(p)
-                } else {
-                    p.file_stem()
-                }
-            })
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into());
+        // A recovered copy suggests the name of the file it came from.
+        let named = current.clone().or_else(|| self.autosave.recovered.borrow().clone());
+        let stem = self.save_name();
+        // Any document can also be saved as OneNote files or an Obsidian vault.
+        let notebook = !pdf && self.in_notebook();
+        let formats: Vec<(&'static str, &'static str)> =
+            FORMATS.iter().chain(&crate::onenote_write::NOTEBOOK_FORMATS).copied().collect();
         let current_ext = current
             .as_deref()
-            .map(|p| self.format_of(p))
-            .filter(|e| FORMATS.iter().any(|f| f.0 == e));
+            .map(|p| {
+                if self.vault.borrow().is_some() {
+                    "vault".into()
+                } else if crate::onenote::is_path(p) {
+                    extension(p)
+                } else {
+                    self.format_of(p)
+                }
+            })
+            .filter(|e| formats.iter().any(|f| f.0 == e));
+        // A notebook not yet saved (a recovered one) is saved as OneNote.
         let ext = format
             .clone()
             .or(current_ext)
-            .unwrap_or_else(|| "odt".into());
+            .unwrap_or_else(|| if notebook { "one".into() } else { "odt".into() });
         let mut filters = vec![];
         if pdf {
             let f = gtk::FileFilter::new();
@@ -2536,10 +2590,14 @@ impl App {
             d.add_filter(&f);
             filters.push(("pdf", f));
         } else {
-            for (e, name) in FORMATS {
+            for &(e, name) in &formats {
                 let f = gtk::FileFilter::new();
                 f.set_name(Some(name));
-                f.add_suffix(e);
+                if e == "vault" {
+                    f.add_pattern("*");
+                } else {
+                    f.add_suffix(e);
+                }
                 d.add_filter(&f);
                 if e == ext {
                     d.set_filter(&f);
@@ -2547,8 +2605,12 @@ impl App {
                 filters.push((e, f));
             }
         }
-        d.set_current_name(&format!("{stem}.{}", if pdf { "pdf" } else { &ext }));
-        if let Some(dir) = current.as_ref().and_then(|p| p.parent()) {
+        d.set_current_name(&if ext == "vault" {
+            stem.clone()
+        } else {
+            format!("{stem}.{}", if pdf { "pdf" } else { &ext })
+        });
+        if let Some(dir) = named.as_ref().and_then(|p| p.parent()).filter(|d| d.is_dir()) {
             let _ = d.set_current_folder(Some(&gio::File::for_path(dir)));
         }
         d.connect_response(move |d, r| {
@@ -2558,8 +2620,14 @@ impl App {
                         .filter()
                         .and_then(|f| filters.iter().find(|(_, g)| *g == f).map(|v| v.0))
                         .unwrap_or(if pdf { "pdf" } else { "odt" });
-                    let known = ["odt", "docx", "rtf", "txt", "pdf"];
-                    if !known.contains(&extension(&path).as_str())
+                    let known = ["odt", "docx", "rtf", "txt", "pdf", "one", "onetoc2", "onepkg"];
+                    // A typed extension wins over the chosen vault.
+                    if chosen == "vault" && !known.contains(&extension(&path).as_str()) {
+                        // A vault is a folder: mark the choice for save_to.
+                        let mut name = path.into_os_string();
+                        name.push(".vault");
+                        path = PathBuf::from(name);
+                    } else if !known.contains(&extension(&path).as_str())
                         || (pdf && extension(&path) != "pdf")
                     {
                         let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -2599,6 +2667,7 @@ impl App {
                     None => super::open::open_any(&target).map(|o| match o {
                         super::open::Opened::File(c, b, k) => Outcome::Open(c, b, k),
                         super::open::Opened::Notebook(pages) => Outcome::Notebook(pages),
+                        super::open::Opened::Vault(vault) => Outcome::Vault(vault),
                     }),
                     Some(content) => {
                         if let (Some(source), Content::Document(doc)) = (source, &content) {
@@ -2632,7 +2701,15 @@ impl App {
                 self.kind.replace(kind);
                 self.install(Some(path), content, bytes)
             }
-            Ok(Outcome::Notebook(sections)) => self.install_notebook(path, sections),
+            Ok(Outcome::Notebook(sections)) => self.install_notebook(Some(path), sections, None, (0, 0)),
+            Ok(Outcome::Vault(v)) => {
+                let root = v.root.clone();
+                self.install_notebook(Some(v.root), v.sections, Some(v.notes), v.focus);
+                if self.in_notebook() {
+                    self.vault.replace(Some(root));
+                    self.kind.replace("vault".into());
+                }
+            }
             Ok(Outcome::ConfirmRebuild(content)) => {
                 let me = Rc::downgrade(self);
                 let content = RefCell::new(Some(content));
@@ -2755,15 +2832,126 @@ impl App {
         }
     }
 
+    // ----- Saving notebooks ---------------------------------------------------
+
+    /// The notebook's sections with each page as it is now.
+    /// The name to save the document under, without an extension. A
+    /// recovered copy is named after the file it came from.
+    fn save_name(&self) -> String {
+        let named = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone());
+        named
+            .as_deref()
+            .and_then(crate::onenote::save_name)
+            .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned())
+    }
+    /// The notebook's sections as they are now. An ordinary document is one
+    /// section with one page, both named after the document.
+    fn capture_sections(&self) -> Vec<crate::onenote::Section> {
+        if !self.in_notebook() {
+            let name = self.save_name();
+            return crate::onenote::one_page(&name, &name, self.editor.borrow().document());
+        }
+        self.notebook
+            .borrow()
+            .iter()
+            .map(|s| crate::onenote::Section {
+                name: s.name.clone(),
+                color: s.color,
+                pages: s
+                    .pages
+                    .iter()
+                    .map(|p| crate::onenote::Page {
+                        title: p.title.clone(),
+                        level: p.level,
+                        blocks: p.editor.as_ref().map_or_else(|| p.blocks.clone(), Editor::document),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+    /// Writes the vault's changed notes back to their files.
+    fn save_vault_notes(self: &Rc<Self>) -> bool {
+        let Some(root) = self.vault.borrow().clone() else { return false };
+        let mut saved = 0;
+        for s in self.notebook.borrow().iter() {
+            for p in &s.pages {
+                let (Some(e), Some(note)) = (&p.editor, &p.note) else { continue };
+                if !e.dirty() {
+                    continue;
+                }
+                let written = crate::obsidian::write_note(&e.document(), note, &root)
+                    .and_then(|text| crate::files::write_bytes(&note.path, text.as_bytes()));
+                if let Err(err) = written {
+                    self.message(&format!("{}: {err}", note.path.display()));
+                    return false;
+                }
+                e.set_dirty(false);
+                saved += 1;
+            }
+        }
+        self.reset_draft(Some(&root));
+        self.flash(&match saved {
+            0 => "No notes changed.".to_owned(),
+            1 => "Saved 1 note.".to_owned(),
+            n => format!("Saved {n} notes."),
+        });
+        self.update();
+        true
+    }
+    /// Saves the notebook as OneNote files or an Obsidian vault.
+    fn save_notebook_to(self: &Rc<Self>, path: PathBuf, after: Option<Action>) {
+        let ext = extension(&path);
+        let document = !self.in_notebook();
+        let sections = self.capture_sections();
+        let target = if ext == "vault" { path.with_extension("") } else { path.clone() };
+        match crate::onenote_write::save_as(&target, &ext, &sections) {
+            Ok(opened) => {
+                self.set_clean();
+                self.recent.borrow_mut().remember(&opened);
+                if (ext == "vault" || document) && after.is_none() {
+                    // Open the new vault, so its notes save where they now
+                    // are, or the document's new notebook, with its tabs.
+                    self.vault.replace(None);
+                    self.launch(opened, Task::Read, None, None);
+                    return;
+                } else {
+                    self.vault.replace(None);
+                    self.kind.replace("one".into());
+                    self.reset_draft(Some(&opened));
+                    self.path.replace(Some(opened));
+                    self.flash("Saved.");
+                    self.update();
+                }
+                if let Some(a) = after {
+                    self.perform(a);
+                }
+            }
+            Err(e) => self.message(&e),
+        }
+    }
+
     // ----- OneNote notebooks -------------------------------------------------
 
-    fn install_notebook(self: &Rc<Self>, path: PathBuf, sections: Vec<crate::onenote::Section>) {
+    fn in_notebook(&self) -> bool {
+        !self.notebook.borrow().is_empty()
+    }
+    /// Shows a notebook's sections and pages. `notes` are the vault files of
+    /// an Obsidian vault's pages; `focus` is the section and page to show.
+    fn install_notebook(
+        self: &Rc<Self>,
+        path: Option<PathBuf>,
+        sections: Vec<crate::onenote::Section>,
+        notes: Option<Vec<Vec<crate::obsidian::Note>>>,
+        focus: (usize, usize),
+    ) {
+        let mut notes = notes.map(|n| n.into_iter().map(|s| s.into_iter()).collect::<Vec<_>>());
         let mut list: Vec<NoteSection> = sections
             .into_iter()
-            .map(|s| NoteSection {
+            .enumerate()
+            .map(|(i, s)| NoteSection {
                 name: s.name,
                 color: s.color,
-                current: 0,
+                current: if i == focus.0 { focus.1 } else { 0 },
                 pages: s
                     .pages
                     .into_iter()
@@ -2772,28 +2960,37 @@ impl App {
                         level: p.level,
                         blocks: p.blocks,
                         editor: None,
+                        note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
                     })
                     .collect(),
             })
             .collect();
-        let Some(first) = list.first_mut().and_then(|s| s.pages.first_mut()) else { return };
+        let focus = if list.get(focus.0).is_some_and(|s| focus.1 < s.pages.len()) { focus } else { (0, 0) };
+        if let Some(s) = list.get_mut(focus.0) {
+            s.current = focus.1;
+        }
+        let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else { return };
         let e = match Editor::new(Content::Document(first.blocks.clone())) {
             Ok(e) => e,
             Err(err) => return self.message(&err),
         };
+        // On notebook pages pictures can be placed anywhere, as in OneNote.
+        e.set_free_pictures(true);
         first.editor = Some(e.clone());
         self.leave_notebook();
         let (sections, pages) = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
         self.notebook.replace(list);
-        self.section.set(0);
+        self.section.set(focus.0);
         self.attach(e);
         self.find_bar.set_reveal_child(false);
         self.note.borrow_mut().clear();
         self.source.replace(None);
         self.kind.replace("one".into());
-        self.recent.borrow_mut().remember(&path);
-        self.reset_draft(Some(&path));
-        self.path.replace(Some(path));
+        if let Some(p) = &path {
+            self.recent.borrow_mut().remember(p);
+        }
+        self.reset_draft(path.as_deref());
+        self.path.replace(path);
         self.build_tabs();
         self.build_pages();
         self.show_bars();
@@ -2808,6 +3005,7 @@ impl App {
         self.update();
     }
     fn leave_notebook(&self) {
+        self.vault.replace(None);
         self.notebook.borrow_mut().clear();
         self.section.set(0);
         for list in [&self.tab_row, &self.page_list] {
@@ -2829,6 +3027,9 @@ impl App {
         self.ruler.set_visible(!notebook && self.show_ruler.get());
         self.tabs.set_visible(tabs);
         let side = tabs && pages > 1;
+        // With page tabs shown, the section tabs start over the page, not
+        // over the page tabs.
+        self.tab_row.set_margin_start(if side { SIDEBAR } else { 0 });
         if side != self.sidebar.is_visible() {
             self.sidebar.set_visible(side);
             self.fit_sidebar(side);
@@ -2977,6 +3178,7 @@ impl App {
                 return Some(e.clone());
             }
             Editor::new(Content::Document(p.blocks.clone())).map(|e| {
+                e.set_free_pictures(true);
                 p.editor = Some(e.clone());
                 e
             })
@@ -3041,12 +3243,21 @@ impl App {
         let current = self.path.borrow().clone();
         let after = Rc::new(RefCell::new(after));
         let me = Rc::downgrade(self);
+        let pending = after.clone();
         let go = move |path: PathBuf| {
             if let Some(app) = me.upgrade() {
-                app.save_to(path, pdf, after.take());
+                app.save_to(path, pdf, pending.take());
             }
         };
         match current {
+            // A vault saves its changed notes where they are.
+            Some(_) if !as_new && !pdf && self.vault.borrow().is_some() => {
+                if self.save_vault_notes() {
+                    if let Some(a) = after.take() {
+                        self.perform(a);
+                    }
+                }
+            }
             // OneNote files are read only: choose a new file.
             Some(path) if !as_new && !pdf && super::open::known(&self.format_of(&path)) => {
                 go(path)
@@ -3055,6 +3266,9 @@ impl App {
         }
     }
     fn save_to(self: &Rc<Self>, path: PathBuf, pdf: bool, after: Option<Action>) {
+        if !pdf && crate::onenote_write::is_notebook_format(&extension(&path)) {
+            return self.save_notebook_to(path, after);
+        }
         let ext = if pdf { "pdf".into() } else { self.format_of(&path) };
         let after = Rc::new(RefCell::new(after));
         let proceed = {
@@ -3131,7 +3345,7 @@ impl App {
                     match r {
                         Some(0) => app.save_as(false, false, Some(action), None),
                         Some(1) => {
-                            if matches!(action, Action::Close | Action::New) {
+                            if matches!(action, Action::Close | Action::New | Action::NewNotebook) {
                                 app.reset_draft(None);
                             }
                             app.perform(action)
@@ -3147,6 +3361,14 @@ impl App {
     fn perform(self: &Rc<Self>, action: Action) {
         match action {
             Action::New => self.install(None, Content::Plain(String::new()), None),
+            Action::NewNotebook => {
+                self.install_notebook(None, crate::onenote::new_notebook(), None, (0, 0));
+                // Start typing below the page title and date.
+                let view = self.active().view.clone();
+                let buffer = view.buffer();
+                buffer.place_cursor(&buffer.end_iter());
+                view.grab_focus();
+            }
             Action::Open(path) => {
                 if !self.resume_draft(Some(&path)) {
                     self.launch(path, Task::Read, None, None);
@@ -3234,6 +3456,17 @@ impl App {
             .transpose()
             .map_err(|e| e.to_string())?;
         let ext = path.as_deref().map(|p| self.format_of(p)).unwrap_or_default();
+        // A notebook is kept whole, with its sections and pages.
+        if self.in_notebook() {
+            return Ok(autosave::Snapshot {
+                path: path.or_else(|| self.autosave.recovered.borrow().clone()),
+                stamp: autosave::Stamp::default(),
+                selection: (0, 0),
+                data: Content::Plain(String::new()),
+                source: None,
+                notebook: Some(self.capture_sections()),
+            });
+        }
         let e = self.editor.borrow();
         let selection = e.selection();
         // RTF keeps the editing view. Use an Office package for documents
@@ -3250,6 +3483,7 @@ impl App {
             selection,
             data,
             source: self.source.borrow().clone(),
+            notebook: None,
         })
     }
     fn checkpoint(&self, closing: bool) -> Result<()> {
@@ -3319,6 +3553,19 @@ impl App {
         let Some((slot, draft)) = self.autosave.available(requested)? else {
             return Ok(false);
         };
+        // A notebook comes back with its tabs, as a recovered copy: saving
+        // it asks where.
+        if let Some(sections) = draft.notebook {
+            self.install_notebook(None, sections, None, (0, 0));
+            if !self.in_notebook() {
+                return Err("Unable to load the saved session.".into());
+            }
+            self.autosave.slot.replace(Some(slot));
+            self.editor.borrow().set_dirty(true);
+            self.autosave.recovered.replace(draft.original);
+            self.update();
+            return Ok(true);
+        }
         let unchanged = draft.stamp != autosave::Stamp::default()
             && autosave::stamp(draft.original.as_deref()) == draft.stamp;
         // Wordpad++ cannot write OneNote files, so a draft of one is restored

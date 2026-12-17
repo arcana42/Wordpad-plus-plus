@@ -386,14 +386,14 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
                 ) {
                     Ok(()) => break,
                     Err(msg) => {
-                        MessageBoxW(h, wide(&msg).as_ptr(), w!("Link"), MB_ICONWARNING);
+                        crate::ui::dialogs::message_box(h, &msg, "Link", MB_OK);
                     }
                 }
             }
             APPLY => match apply_para(e, &fields) {
                 Ok(()) => break,
                 Err(msg) => {
-                    MessageBoxW(h, wide(&msg).as_ptr(), w!("Paragraph"), MB_ICONWARNING);
+                    crate::ui::dialogs::message_box(h, &msg, "Paragraph", MB_OK);
                 }
             },
             10..=14 => panel.sketch.borrow_mut().pen = (cmd - 10) as usize,

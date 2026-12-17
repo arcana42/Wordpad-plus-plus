@@ -32,9 +32,18 @@ fn contents(rtf: &mut String, p: &Paragraph) {
         } else {
             "jpegblip"
         };
+        // Wine's Rich Edit shows bitmaps but no PNG or JPEG pictures.
+        #[cfg(windows)]
+        let converted = crate::raster::wine().then(|| crate::pages::dib_picture(&pic.data).ok()).flatten();
+        #[cfg(not(windows))]
+        let converted: Option<Vec<u8>> = None;
+        let (kind, data): (&str, &[u8]) = match &converted {
+            Some(dib) => ("dibitmap0", dib),
+            None => (kind, &pic.data),
+        };
         write!(rtf, r"{{\pict\{kind}\picwgoal{w}\pichgoal{h} ").unwrap();
         const DIGITS: &[u8] = b"0123456789abcdef";
-        for &v in pic.data.iter() {
+        for &v in data.iter() {
             rtf.push(DIGITS[(v >> 4) as usize] as char);
             rtf.push(DIGITS[(v & 15) as usize] as char);
         }
@@ -216,7 +225,7 @@ pub fn sample() -> odt::Text {
 #[test]
 #[cfg(windows)]
 fn edit_native_table_and_rule() {
-    let _lock = DESKTOP_TEST.lock().unwrap();
+    let _lock = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         OleInitialize(null());
         LoadLibraryW(w!("Msftedit.dll"));
