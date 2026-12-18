@@ -2281,6 +2281,31 @@ impl Editor {
             None => false,
         }
     }
+    /// Puts `title` in the page's title line, its first line, if that shows
+    /// `old`, in the line's own formatting, as one step to undo.
+    pub fn retitle(&self, old: &str, title: &str) -> bool {
+        let line_end = |it: &mut gtk::TextIter| {
+            if !it.ends_line() {
+                it.forward_to_line_end();
+            }
+        };
+        let mut end = self.buffer.start_iter();
+        line_end(&mut end);
+        let shown = self.buffer.text(&self.buffer.start_iter(), &end, false);
+        if !shown.trim().eq_ignore_ascii_case(old.trim()) {
+            return false;
+        }
+        self.action(|| {
+            let mut a = self.buffer.start_iter();
+            let mut b = a;
+            line_end(&mut b);
+            let tags = self.exclusive(&a);
+            self.buffer.delete(&mut a, &mut b);
+            let mut pos = self.buffer.start_iter();
+            self.insert_pieces(&mut pos, &[Piece::Text(to_buffer(title), tags)]);
+        });
+        true
+    }
     /// Replace every match in the document and in its tables.
     pub fn replace_all(&self, needle: &str, value: &str) -> usize {
         if needle.is_empty() {
@@ -2502,14 +2527,10 @@ impl Editor {
         }
         Ok(())
     }
+    /// Where the table is in the text. GTK finds the anchor directly, so a
+    /// document with many tables does not rescan its text for each one.
     fn anchor_offset(&self, t: &TableBox) -> Option<i32> {
-        let (a, b) = self.buffer.bounds();
-        let text = self.buffer.slice(&a, &b, true);
-        text.chars()
-            .enumerate()
-            .filter(|(_, c)| *c == OBJECT)
-            .map(|(i, _)| i as i32)
-            .find(|&i| self.buffer.iter_at_offset(i).child_anchor().as_ref() == Some(&t.anchor))
+        (!t.anchor.is_deleted()).then(|| self.buffer.iter_at_child_anchor(&t.anchor).offset())
     }
 
     /// GTK keeps the height of a line with a child widget until the line

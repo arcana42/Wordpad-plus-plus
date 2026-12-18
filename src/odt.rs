@@ -896,7 +896,9 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
     let mut result = Vec::new();
     let mut budget = Budget {
         bytes: LIMIT,
-        cells: 50000,
+        // Merged cells count too: a long report with merged rows can have
+        // tens of thousands. The limit stops repeat counts from blowing up.
+        cells: 100_000,
     };
     let cols = |style: Node| {
         let n = style
@@ -1322,8 +1324,11 @@ fn repeat(n: Node, attr: &str, max: usize) -> Result<usize> {
         .filter(|n| (1..=max).contains(n))
         .ok_or_else(|| "Invalid or excessive ODT table repetition.".into())
 }
+/// How deep tables may be nested. Real documents stay well inside this;
+/// files nested deeper are refused rather than read at great cost.
+const MAX_NESTING: u8 = 8;
 fn read_table(n: Node, styles: &Styles, budget: &mut Budget, depth: u8) -> Result<Table> {
-    if depth > 8 {
+    if depth > MAX_NESTING {
         return Err("Tables can be nested up to eight levels.".into());
     }
     let direct = |c: &Node| {
@@ -1355,12 +1360,7 @@ fn read_table(n: Node, styles: &Styles, budget: &mut Budget, depth: u8) -> Resul
             let before = budget.bytes;
             for child in cell.descendants().filter(Node::is_element).filter(direct) {
                 if child.has_tag_name((TABLE, "table")) {
-                    paras.push(crate::layout::nested(read_table(
-                        child,
-                        styles,
-                        budget,
-                        depth + 1,
-                    )?));
+                    paras.push(crate::layout::nested(read_table(child, styles, budget, depth + 1)?));
                 }
                 if is_para(child)
                     && !child.ancestors().any(|a| {

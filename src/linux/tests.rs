@@ -1034,12 +1034,40 @@ fn open_document() {
         let source = preserve::Source { ext, bytes, baseline: Some(doc.clone()) };
         let _ = source.save(&doc);
     }
+    // The words read, for comparing with another reader, and the words
+    // read back after saving as each format, which should be the same.
+    let words = |doc: &[Block]| -> Vec<String> {
+        crate::edit::plain_text(doc).split_whitespace().map(str::to_owned).collect()
+    };
+    let read = words(&doc);
+    if let Some(out) = std::env::var_os("WORDPADPP_TEXT") {
+        std::fs::write(out, read.join(" ")).unwrap();
+    }
     let dir = tempfile::tempdir().unwrap();
     for ext in ["docx", "odt", "rtf", "txt"] {
         let content = e.export_for(ext).unwrap();
         let out = dir.path().join(format!("out.{ext}"));
         if let Err(err) = files::save(&out, content) {
             println!("SAVE-ERROR {ext} {err}");
+            continue;
+        }
+        if ext != "txt" {
+            match super::open::open(&out) {
+                Ok((files::Content::Document(back), ..)) if words(&back) != read => {
+                    let back = words(&back);
+                    let at = read.iter().zip(&back).position(|(a, b)| a != b).unwrap_or(read.len().min(back.len()));
+                    println!(
+                        "ROUNDTRIP-{} {} words, {} back; first difference at {at}: {:?} / {:?}",
+                        ext.to_uppercase(),
+                        read.len(),
+                        back.len(),
+                        read.get(at..at + 4),
+                        back.get(at..at + 4),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => println!("REOPEN-ERROR {ext} {err}"),
+            }
         }
     }
     let _ = super::preview::paginate(&doc).map_err(|err| println!("PAGES-ERROR {err}"));

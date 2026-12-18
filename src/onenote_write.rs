@@ -133,7 +133,7 @@ impl Store {
         }
     }
     fn align(&mut self) {
-        while self.buf.len() % 8 != 0 {
+        while !self.buf.len().is_multiple_of(8) {
             self.buf.push(0);
         }
     }
@@ -701,7 +701,7 @@ fn write_store(
             blob.extend_from_slice(&0u32.to_le_bytes());
             blob.extend_from_slice(&0u64.to_le_bytes());
             blob.extend_from_slice(data);
-            while blob.len() % 8 != 0 {
+            while !blob.len().is_multiple_of(8) {
                 blob.push(0);
             }
             blob.extend_from_slice(&guid(STORE_FOOTER));

@@ -206,7 +206,7 @@ impl Writer {
         } else {
             "jpegblip"
         };
-        write!(self.body, "{{\\pict\\{kind}\\picwgoal{w}\\pichgoal{h}\n").unwrap();
+        writeln!(self.body, "{{\\pict\\{kind}\\picwgoal{w}\\pichgoal{h}").unwrap();
         for (i, b) in p.data.iter().enumerate() {
             write!(self.body, "{b:02x}").unwrap();
             if i % 64 == 63 {
@@ -259,9 +259,9 @@ pub fn encode(doc: &Text) -> Vec<u8> {
         .and_then(layout::head)
         .and_then(|p| p.extra.placement.paper);
     if let Some(p) = paper {
-        write!(
+        writeln!(
             w.body,
-            "\\paperw{}\\paperh{}\\margl{}\\margr{}\\margt{}\\margb{}\n",
+            "\\paperw{}\\paperh{}\\margl{}\\margr{}\\margt{}\\margb{}",
             p.width, p.height, p.left, p.right, p.top, p.bottom
         )
         .unwrap();
@@ -551,8 +551,8 @@ impl Reader<'_> {
                     .map(|v| v.trim().trim_matches('"').to_string())
                     .filter(|u| links::valid(u));
             }
-            Dest::ListText => {
-                if self.stack.last().is_some_and(|s| s.dest != Dest::ListText) {
+            Dest::ListText
+                if self.stack.last().is_some_and(|s| s.dest != Dest::ListText) => {
                     let t = self.list_text.trim().to_string();
                     let first = t.chars().next();
                     self.layout.list = match first {
@@ -579,7 +579,6 @@ impl Reader<'_> {
                     };
                     self.list_text.clear();
                 }
-            }
             _ => {}
         }
         if let Some((d, hex)) = self.object.take() {

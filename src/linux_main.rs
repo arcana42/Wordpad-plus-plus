@@ -11,6 +11,7 @@ mod odt;
 mod onenote;
 mod onenote_write;
 mod obsidian;
+mod tabs;
 mod pages;
 mod pdf;
 mod preserve;

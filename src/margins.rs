@@ -33,7 +33,7 @@ impl Parts {
         let variants = &self.header;
         let index = if first && variants[1].is_some() {
             1
-        } else if number % 2 == 0 {
+        } else if number.is_multiple_of(2) {
             2
         } else {
             0

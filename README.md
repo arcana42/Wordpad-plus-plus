@@ -251,3 +251,34 @@ cargo test --release --locked -- --include-ignored
 
 The default tests cover interrupted and independently restarted lists, draft recovery, window isolation, ribbon spacing, Copy at eight display scales, paragraph alignment, dialog palettes, highlight selection, OLE packages in RTF, DOCX and ODT, native DOCX and ODT, right-edge and keyboard scrolling, menu navigation, recent documents, link editing and round trips, embedded pictures in nested rows, color palettes, ribbon commands, drawing export, printer margin calculations, paragraph layout, table proportions, horizontal rules and preservation of original package parts. The default tests also exercise native PDF export, multiple pages, images, columns and nested tables. The last command runs optional compatibility checks using LibreOffice Writer and renders previews for both themes. The application has no LibreOffice integration. The output executable is `target\release\wordpad-plus-plus.exe`. Rust is only required for development.
 The optional PowerShell helper `.\build.ps1` copies the release executable into this folder as `Wordpad++.exe` and uses `version.cs` to set the product name and version shown in Windows Explorer. Add `-Test` to run the full suite before building. It uses Cargo on PATH or the workspace-local Rust installation in the sibling .build-rust directory.
+
+### Code signing
+
+`.\build.ps1` signs `Wordpad++.exe` with a SHA-256 file digest and a SHA-256 RFC 3161 timestamp when a code signing certificate is set up; add `-Sign` to make a build fail if it cannot be signed. Set one of:
+
+- `WPP_SIGN_THUMBPRINT`: the thumbprint of a code signing certificate in your Windows certificate store;
+- `WPP_SIGN_PFX`: a `.pfx` file, with `WPP_SIGN_PFX_PASSWORD` if it has a password;
+- `WPP_SIGN_DLIB` and `WPP_SIGN_METADATA`: Azure Artifact Signing (formerly Trusted Signing), the path to `Azure.CodeSigning.Dlib.dll` and to its metadata `.json`.
+
+It uses `signtool.exe` from the Windows SDK and checks the signature with `signtool verify /pa` afterwards. `WPP_SIGN_TIMESTAMP` chooses another timestamp server. To sign a build made on Linux or macOS, `WPP_SIGN_PFX=cert.pfx ./sign-windows.sh Wordpad++.exe` does the same with `osslsigncode`.
+
+Signing names the publisher in Windows' prompts, but SmartScreen still warns about a new program until its signing certificate has built up a reputation through downloads. EV certificates no longer skip this. Sign every release with the same certificate so that reputation carries over.
+
+## Verifying downloads
+
+Release downloads are signed with the Wordpad++ release signing key, an Ed25519 OpenPGP key kept in this repository as `RELEASE-KEY.asc`, with the fingerprint
+
+```
+F90F 8B21 C408 F3A1 DAB1  96B4 FD87 8E02 655B CD73
+```
+
+Each download has a detached signature beside it (`.sig`), and `SHA256SUMS` lists the SHA-256 checksum of every download, with its own signature. To check a download with GnuPG:
+
+```sh
+gpg --import RELEASE-KEY.asc
+gpg --verify Wordpad++.exe.sig Wordpad++.exe
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+"Good signature from Wordpad++ release signing" with the fingerprint above means the file is the one that was released. On Windows, Gpg4win provides `gpg`, and `Get-FileHash Wordpad++.exe` shows the SHA-256 checksum to compare with `SHA256SUMS`.

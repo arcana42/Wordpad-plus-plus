@@ -1,9 +1,17 @@
 //! OneNote notebooks: section tabs in place of the ruler, and page tabs on the
-//! left when a section has more than one page. Each page has its own Rich
+//! left, or the Table of Contents tree in their place. Each page has its own Rich
 //! Edit control, made the first time the page is shown, so its undo history
 //! and changes stay with it. Saving writes every page into one document.
 use super::*;
 use crate::onenote;
+use crate::tabs::{self, RowKind};
+
+/// What a rename is for: a section's tab, or a page's (section, page).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Renaming {
+    Section(usize),
+    Page(usize, usize),
+}
 
 /// A section: a tab along the top.
 pub struct NoteSection {
@@ -29,6 +37,9 @@ pub struct NotePage {
     /// when a picture was taken out of the text: where it is and its layout.
     pub floats: Vec<layout::Picture>,
     pub float_undo: Vec<(Vec<layout::Picture>, Option<(usize, layout::Extra)>)>,
+    /// The title line changed while the page was not open, so a vault saves
+    /// the note from its blocks.
+    pub retitled: bool,
 }
 
 /// Height of the section tabs and width of the page tabs, in 96 dpi pixels.
@@ -38,11 +49,18 @@ pub const SIDEBAR: i32 = 210;
 const ROW: i32 = 34;
 const ROW_GAP: i32 = 4;
 const TAB_GAP: i32 = 4;
+// Rows of the Table of Contents.
+const TOC_ROW: i32 = 28;
+const TOC_GAP: i32 = 4;
+const TOC_LABEL: &str = "Table of Contents";
+/// The timer that shows a tab's tooltip when the pointer rests on it.
+pub const TIP_TIMER: usize = 61;
 
 impl App {
     /// Unsaved changes in the document, or in any OneNote page.
     pub unsafe fn dirty(&self) -> bool {
-        self.edit.get().dirty()
+        self.renamed.get()
+            || self.edit.get().dirty()
             || self
                 .notebook
                 .borrow()
@@ -51,6 +69,7 @@ impl App {
                 .any(|p| p.editor.is_some_and(|e| e.dirty()))
     }
     pub unsafe fn set_clean(&self) {
+        self.renamed.set(false);
         self.edit.get().msg(EM_SETMODIFY, 0, 0);
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
             if let Some(e) = p.editor {
@@ -65,12 +84,11 @@ impl App {
     pub fn ruler_shown(&self) -> bool {
         self.ruler.get() && !self.in_notebook()
     }
-    /// Whether the section tabs and the page tabs are shown.
+    /// Whether the section tabs and the sidebar are shown. The sidebar
+    /// shows in any notebook, one page or many, unless View, Sidebar hides it.
     pub fn bars(&self) -> (bool, bool) {
-        let sections = self.notebook.borrow();
-        let tabs = !sections.is_empty() && self.tabs.get();
-        let pages = sections.get(self.section.get()).map_or(0, |s| s.pages.len());
-        (tabs, tabs && pages > 1)
+        let notebook = self.in_notebook();
+        (notebook && self.tabs.get(), notebook && self.show_pages.get())
     }
 
     /// Shows a notebook's sections and pages. `notes` are the vault files of
@@ -102,6 +120,7 @@ impl App {
                         note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
                         floats: vec![],
                         float_undo: vec![],
+                        retitled: false,
                     })
                     .collect(),
             })
@@ -110,6 +129,7 @@ impl App {
         if let Some(s) = list.get_mut(focus.0) {
             s.current = focus.1;
         }
+        let first_name = list.get(focus.0).map(|s| s.name.clone()).unwrap_or_default();
         let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else {
             return;
         };
@@ -130,6 +150,7 @@ impl App {
         self.objects.replace(objects);
         self.notebook.replace(list);
         self.section.set(focus.0);
+        self.toc_folders.replace(tabs::path_keys(&first_name).into_iter().collect());
         self.page_scroll.set(0);
         self.wheel_delta.set(0);
         self.finding.set(false);
@@ -148,7 +169,7 @@ impl App {
         SetTimer(self.hwnd, 3, 4000, None);
         self.fit_sidebar();
         self.layout();
-        self.reveal_page(focus.1);
+        self.reveal_current();
         SetFocus(e.0);
         self.update();
     }
@@ -163,10 +184,15 @@ impl App {
                 }
             }
         }
+        self.close_rename();
+        self.hide_tip();
         self.notebook.borrow_mut().clear();
         self.vault.replace(None);
         self.section.set(0);
         self.page_scroll.set(0);
+        self.renamed.set(false);
+        self.toc_open.set(false);
+        self.toc_folders.borrow_mut().clear();
         self.fit_sidebar();
     }
     /// A page's editor, its layout, and its pictures placed freely, which
@@ -211,6 +237,10 @@ impl App {
             match made {
                 Ok((e, objects, floats)) => {
                     let p = &mut sections[section].pages[page];
+                    // A page renamed before it was opened still needs saving.
+                    if std::mem::take(&mut p.retitled) {
+                        e.msg(EM_SETMODIFY, 1, 0);
+                    }
                     p.editor = Some(e);
                     p.objects = objects;
                     p.floats = floats;
@@ -237,11 +267,18 @@ impl App {
         self.reset_floats();
         self.ribbon_snapshot.set(None);
         if section != from.0 {
-            self.page_scroll.set(0);
+            if self.toc_open.get() {
+                // The tree opens down to the section shown.
+                if let Some(name) = self.notebook.borrow().get(section).map(|s| s.name.clone()) {
+                    self.toc_folders.borrow_mut().extend(tabs::path_keys(&name));
+                }
+            } else {
+                self.page_scroll.set(0);
+            }
         }
         self.section.set(section);
         self.fit_sidebar();
-        self.reveal_page(page);
+        self.reveal_current();
         self.layout();
         SetFocus(e.0);
         self.update();
@@ -268,9 +305,402 @@ impl App {
         }
     }
     pub unsafe fn toggle_tabs(&self) {
+        self.close_rename();
         self.tabs.set(!self.tabs.get());
         self.fit_sidebar();
         self.layout();
+    }
+    /// View, Sidebar: shows or hides the page tabs on the left.
+    pub unsafe fn toggle_sidebar(&self) {
+        self.close_rename();
+        let show = !self.show_pages.get();
+        if !show {
+            self.toc_open.set(false);
+        }
+        self.show_pages.set(show);
+        self.fit_sidebar();
+        self.layout();
+        self.redraw();
+    }
+    /// Shows or hides the Table of Contents in the sidebar.
+    pub unsafe fn set_toc(&self, open: bool) {
+        if self.toc_open.replace(open) == open {
+            return;
+        }
+        self.close_rename();
+        if open {
+            // Open the folders down to the page shown.
+            if let Some(name) = self.notebook.borrow().get(self.section.get()).map(|s| s.name.clone()) {
+                self.toc_folders.borrow_mut().extend(tabs::path_keys(&name));
+            }
+        }
+        self.page_scroll.set(0);
+        self.reveal_current();
+        self.redraw();
+    }
+    /// A click on a row of the Table of Contents: a folder opens or closes,
+    /// a page opens.
+    pub unsafe fn toc_click(&self, i: usize) {
+        let Some(row) = self.toc_rows().into_iter().nth(i) else { return };
+        match row.kind {
+            RowKind::Folder { key, .. } => {
+                {
+                    let mut folders = self.toc_folders.borrow_mut();
+                    if !folders.remove(&key) {
+                        folders.insert(key);
+                    }
+                }
+                self.redraw();
+            }
+            RowKind::Page { section, page } => self.show_page(section, page),
+        }
+    }
+    /// The Table of Contents: every section and page as a tree.
+    fn toc_rows(&self) -> Vec<tabs::Row> {
+        let sections = self.notebook.borrow();
+        let input: Vec<(&str, Vec<(&str, i32)>)> = sections
+            .iter()
+            .map(|s| (s.name.as_str(), s.pages.iter().map(|p| (p.title.as_str(), p.level)).collect()))
+            .collect();
+        tabs::rows(&input, &self.toc_folders.borrow())
+    }
+    /// How many rows the sidebar holds, how far apart they are, and which
+    /// one is the page shown.
+    fn sidebar_rows(&self) -> (i32, i32, usize) {
+        let shown = self.section.get();
+        let current = self.notebook.borrow().get(shown).map_or(0, |s| s.current);
+        if self.toc_open.get() {
+            let rows = self.toc_rows();
+            let at = rows
+                .iter()
+                .position(|r| matches!(r.kind, RowKind::Page { section, page } if (section, page) == (shown, current)))
+                .unwrap_or(0);
+            (rows.len() as i32, TOC_ROW + TOC_GAP, at)
+        } else {
+            let count = self.notebook.borrow().get(shown).map_or(0, |s| s.pages.len());
+            (count as i32, ROW + ROW_GAP, current)
+        }
+    }
+    /// What a double click or right click on a tab renames: a section tab, a
+    /// page tab, or a row of the Table of Contents. With `double`, folders
+    /// are left to open and close.
+    pub fn rename_target(&self, id: u16, double: bool) -> Option<Renaming> {
+        match id {
+            SECTION_FIRST..=SECTION_LAST => Some(Renaming::Section((id - SECTION_FIRST) as usize)),
+            PAGE_FIRST..=PAGE_LAST => Some(Renaming::Page(self.section.get(), (id - PAGE_FIRST) as usize)),
+            TOC_FIRST..=TOC_LAST => match self.toc_rows().into_iter().nth((id - TOC_FIRST) as usize)?.kind {
+                RowKind::Folder { section: Some(s), .. } if !double => Some(Renaming::Section(s)),
+                RowKind::Page { section, page } => Some(Renaming::Page(section, page)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// The sidebar's right-click menu at `point` (client pixels): new pages
+    /// after the page there, or at the end of the section, and renaming the
+    /// page or section there. False when `point` is not in the sidebar.
+    pub unsafe fn sidebar_menu(&self, point: POINT) -> bool {
+        let (w, h) = self.dimensions();
+        let page = self.page(w, h);
+        let (x, y) = (point.x * 96 / self.dpi, point.y * 96 / self.dpi);
+        if !self.bars().1 || !(0..SIDEBAR).contains(&x) || y < page.1 || y >= page.1 + page.3 {
+            return false;
+        }
+        self.close_rename();
+        self.hide_tip();
+        let id = self.hit(point);
+        let shown = self.section.get();
+        let target = match id {
+            PAGE_FIRST..=PAGE_LAST => Some(Renaming::Page(shown, (id - PAGE_FIRST) as usize)),
+            TOC_FIRST..=TOC_LAST => match self.toc_rows().into_iter().nth((id - TOC_FIRST) as usize).map(|r| r.kind) {
+                Some(RowKind::Page { section, page }) => Some(Renaming::Page(section, page)),
+                Some(RowKind::Folder { section: Some(s), .. }) => Some(Renaming::Section(s)),
+                // A folder with no notes of its own holds no pages.
+                _ => return true,
+            },
+            _ => None,
+        };
+        let rows: &[(u16, &str)] = match target {
+            Some(Renaming::Page(..)) => {
+                &[(NEW_PAGE, "New page"), (NEW_SUBPAGE, "New subpage"), (0, ""), (RENAME_TAB, "Rename page")]
+            }
+            Some(Renaming::Section(_)) => &[(NEW_PAGE, "New page"), (0, ""), (RENAME_TAB, "Rename section")],
+            None => &[(NEW_PAGE, "New page")],
+        };
+        // Drawn like the other menus, from the popup list.
+        let menu = CreatePopupMenu();
+        let bg = CreateSolidBrush(rgb(menu_colors(self.dark.get()).panel));
+        let info = MENUINFO { cbSize: size_of::<MENUINFO>() as _, fMask: MIM_BACKGROUND, hbrBack: bg, ..zeroed() };
+        SetMenuInfo(menu, &info);
+        self.popup.borrow_mut().clear();
+        for &(cmd, label) in rows {
+            let n = {
+                let mut popup = self.popup.borrow_mut();
+                popup.push((label.to_owned(), false));
+                popup.len()
+            };
+            AppendMenuW(menu, MF_OWNERDRAW | if cmd == 0 { MF_DISABLED } else { 0 }, cmd as _, n as _);
+        }
+        let mut at = point;
+        ClientToScreen(self.hwnd, &mut at);
+        let choice =
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, self.hwnd, null())
+                as u16;
+        DestroyMenu(menu);
+        DeleteObject(bg);
+        self.popup.borrow_mut().clear();
+        self.hover.set(0);
+        self.redraw();
+        match (choice, target) {
+            (NEW_PAGE, Some(Renaming::Page(s, p))) => self.add_page(s, Some(p), false),
+            (NEW_SUBPAGE, Some(Renaming::Page(s, p))) => self.add_page(s, Some(p), true),
+            (NEW_PAGE, Some(Renaming::Section(s))) => self.add_page(s, None, false),
+            (NEW_PAGE, None) => self.add_page(shown, None, false),
+            (RENAME_TAB, Some(what)) => self.rename_prompt(id, what),
+            _ => {}
+        }
+        true
+    }
+    /// Adds an empty page to section `si`: after page `after` (past its
+    /// subpages), or as its subpage with `sub`, or at the end. The page opens
+    /// and its name is asked for.
+    pub unsafe fn add_page(&self, si: usize, after: Option<usize>, sub: bool) {
+        let root = self.vault.borrow().clone();
+        let at = {
+            let mut sections = self.notebook.borrow_mut();
+            let Some(s) = sections.get_mut(si) else { return };
+            let levels: Vec<i32> = s.pages.iter().map(|p| p.level).collect();
+            let titles: Vec<&str> = s.pages.iter().map(|p| p.title.as_str()).collect();
+            // In a vault the page is a new note beside the section's others.
+            let folder = s.pages.iter().find_map(|p| p.note.as_ref()?.path.parent());
+            let new = tabs::new_page(&levels, &titles, after, sub, root.as_deref().map(|r| (r, folder)));
+            let at = new.at;
+            s.pages.insert(
+                at,
+                NotePage {
+                    title: new.title,
+                    level: new.level,
+                    blocks: new.blocks,
+                    editor: None,
+                    objects: layout::Objects::default(),
+                    note: new.note,
+                    floats: vec![],
+                    float_undo: vec![],
+                    retitled: true,
+                },
+            );
+            if s.current >= at && s.pages.len() > 1 {
+                s.current += 1;
+            }
+            at
+        };
+        self.renamed.set(true);
+        self.show_page(si, at);
+        // Ask for its name, over its tab or its row in the tree.
+        let id = if self.toc_open.get() {
+            self.toc_rows()
+                .iter()
+                .position(|r| matches!(r.kind, RowKind::Page { section, page } if (section, page) == (si, at)))
+                .map(|i| TOC_FIRST + i as u16)
+        } else {
+            Some(PAGE_FIRST + at as u16)
+        };
+        if let Some(id) = id {
+            self.rename_prompt(id, Renaming::Page(si, at));
+        }
+        self.update();
+    }
+    /// Opens a box over the tab to type its new name in. Enter renames;
+    /// Escape, or a click elsewhere, leaves it as it was.
+    pub unsafe fn rename_prompt(&self, id: u16, what: Renaming) {
+        self.close_rename();
+        self.hide_tip();
+        let current = {
+            let sections = self.notebook.borrow();
+            match what {
+                Renaming::Section(i) => sections.get(i).map(|s| tabs::short_name(&s.name).to_owned()),
+                Renaming::Page(s, p) => sections.get(s).and_then(|s| s.pages.get(p)).map(|p| p.title.clone()),
+            }
+        };
+        let Some(current) = current else { return };
+        self.renaming.set(Some((id, what)));
+        let Some(r) = self.rename_rect() else {
+            self.renaming.set(None);
+            return;
+        };
+        let h = CreateWindowExW(
+            0,
+            w!("EDIT"),
+            wide(&current).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | ES_AUTOHSCROLL as u32,
+            self.px(r.0),
+            self.px(r.1),
+            self.px(r.2),
+            self.px(r.3),
+            self.hwnd,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if h.is_null() {
+            self.renaming.set(None);
+            return;
+        }
+        SendMessageW(h, WM_SETFONT, self.small_font as _, 0);
+        SendMessageW(h, EM_SETSEL, 0, -1);
+        SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        self.rename_box.set(h);
+        SetFocus(h);
+        self.redraw();
+    }
+    /// Where the rename box goes: over the tab, at least wide enough for a
+    /// name, with room around it for its frame.
+    fn rename_rect(&self) -> Option<Box2> {
+        let (id, _) = self.renaming.get()?;
+        let (w, h) = unsafe { self.dimensions() };
+        let page = self.page(w, h);
+        let (_, b) = self.notebook_buttons(w, page).into_iter().find(|v| v.0 == id)?;
+        let width = b.2.max(180).min((w - b.0 - 12).max(60));
+        Some(Box2(b.0 + 7, b.1 + (b.3 - 20) / 2, width - 14, 20))
+    }
+    /// The frame drawn around the rename box.
+    fn rename_frame(&self) -> Option<Box2> {
+        self.rename_rect().map(|r| Box2(r.0 - 7, r.1 - 4, r.2 + 14, r.3 + 8))
+    }
+    /// Moves the rename box with its tab when the window changes size.
+    pub unsafe fn place_rename(&self) {
+        let h = self.rename_box.get();
+        if h.is_null() {
+            return;
+        }
+        match self.rename_rect() {
+            Some(r) => {
+                SetWindowPos(h, HWND_TOP, self.px(r.0), self.px(r.1), self.px(r.2), self.px(r.3), SWP_NOACTIVATE);
+            }
+            None => self.close_rename(),
+        }
+    }
+    /// Renames the tab from what was typed in the rename box.
+    pub unsafe fn commit_rename(&self) {
+        let h = self.rename_box.get();
+        if h.is_null() {
+            return;
+        }
+        let mut buf = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+        GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        let typed = unwide(&buf);
+        let what = self.renaming.get().map(|v| v.1);
+        self.close_rename();
+        if let Some(what) = what {
+            self.apply_rename(what, &typed);
+        }
+    }
+    /// Closes the rename box without renaming.
+    pub unsafe fn close_rename(&self) {
+        let h = self.rename_box.replace(null_mut());
+        self.renaming.set(None);
+        if h.is_null() {
+            return;
+        }
+        if GetFocus() == h {
+            SetFocus(self.edit.get().0);
+        }
+        DestroyWindow(h);
+        self.redraw();
+    }
+    /// Renames a section (keeping its groups) or a page, and the page's title
+    /// line with it. The names are saved with the notebook.
+    pub unsafe fn apply_rename(&self, what: Renaming, typed: &str) {
+        let Some(name) = tabs::clean_name(typed) else { return };
+        match what {
+            Renaming::Section(i) => {
+                // A vault's own folder is not renamed from inside it.
+                let root = self.vault.borrow().clone();
+                let is_root = root.is_some_and(|root| {
+                    self.notebook.borrow().get(i).is_some_and(|s| {
+                        s.pages.iter().filter_map(|p| p.note.as_ref()).any(|n| n.path.parent() == Some(root.as_path()))
+                    })
+                });
+                if is_root {
+                    self.message(
+                        "This section is the vault's own folder. Rename the vault's folder in File Explorer.",
+                        MB_ICONINFORMATION,
+                    );
+                    return;
+                }
+                let changed = {
+                    let mut sections = self.notebook.borrow_mut();
+                    let mut names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
+                    let changed = tabs::rename_section(&mut names, i, &name);
+                    if changed.is_some() {
+                        for (s, n) in sections.iter_mut().zip(names) {
+                            s.name = n;
+                        }
+                    }
+                    changed
+                };
+                let Some((old, new)) = changed else { return };
+                tabs::move_open_folders(&mut self.toc_folders.borrow_mut(), &old, &new);
+            }
+            Renaming::Page(si, pi) => {
+                let (old, editor) = {
+                    let mut sections = self.notebook.borrow_mut();
+                    let Some(p) = sections.get_mut(si).and_then(|s| s.pages.get_mut(pi)) else { return };
+                    if p.title == name {
+                        return;
+                    }
+                    let old = std::mem::replace(&mut p.title, name.clone());
+                    if p.editor.is_none() && tabs::retitle(&mut p.blocks, &old, &name) {
+                        p.retitled = true;
+                    }
+                    (old, p.editor)
+                };
+                if let Some(e) = editor {
+                    e.retitle(&old, &name);
+                }
+            }
+        }
+        self.renamed.set(true);
+        self.redraw();
+        self.update();
+    }
+    /// After the pointer rests on a tab, shows its whole name below it: the
+    /// groups or folders a section is in, or a name cut short.
+    pub unsafe fn hover_changed(&self, id: u16) {
+        self.hide_tip();
+        if id != TOC_TAB && self.tab_name(id).is_some() {
+            SetTimer(self.hwnd, TIP_TIMER, 600, None);
+        }
+    }
+    pub unsafe fn show_tip(&self) {
+        KillTimer(self.hwnd, TIP_TIMER);
+        let id = self.hover.get();
+        if id == TOC_TAB || !self.rename_box.get().is_null() {
+            return;
+        }
+        let Some(text) = self.tab_name(id) else { return };
+        let (w, h) = self.dimensions();
+        let page = self.page(w, h);
+        let Some((_, b)) = self.notebook_buttons(w, page).into_iter().find(|v| v.0 == id) else { return };
+        let tip = tip_window(self.hwnd);
+        if tip.is_null() {
+            return;
+        }
+        self.tip.set(tip);
+        SetWindowLongPtrW(tip, GWLP_USERDATA, self.dpi as isize);
+        SetWindowTextW(tip, wide(&text).as_ptr());
+        let (tw, th) = (self.px(label_width(&text) + 22), self.px(30));
+        let mut at = POINT { x: self.px(b.0 + b.2 / 2) - tw / 2, y: self.px(b.1 + b.3 + 4) };
+        ClientToScreen(self.hwnd, &mut at);
+        SetWindowPos(tip, HWND_TOPMOST, at.x.max(0), at.y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(tip, null(), 1);
+    }
+    pub unsafe fn hide_tip(&self) {
+        KillTimer(self.hwnd, TIP_TIMER);
+        let tip = self.tip.get();
+        if !tip.is_null() {
+            ShowWindow(tip, SW_HIDE);
+        }
     }
 
     /// Widens the window for the page tabs, so the page keeps its width, and
@@ -333,21 +763,22 @@ impl App {
     /// Section tabs: their width follows the name, shrinking when many share
     /// the window.
     fn section_boxes(&self, w: i32, page: Box2) -> Vec<(u16, Box2)> {
-        // With page tabs shown, the section tabs start over the page, not
-        // over the page tabs.
+        // The first tab lines up with the page's left edge: past the sidebar
+        // when it shows, at the window's edge when not.
         let left = if self.bars().1 { SIDEBAR } else { 0 };
         let sections = self.notebook.borrow();
         let wants: Vec<i32> = sections
             .iter()
             .map(|s| {
-                // The name, 14 pixels each side, and the color dot.
-                (unsafe { label_width(&s.name) } + 28 + if s.color.is_some() { 16 } else { 0 }).clamp(48, 240)
+                // The section's own name, 14 pixels each side, and the color dot.
+                (unsafe { label_width(tabs::short_name(&s.name)) } + 28 + if s.color.is_some() { 16 } else { 0 })
+                    .clamp(48, 240)
             })
             .collect();
-        let room = (w - left - 28 - TAB_GAP * wants.len() as i32).max(1);
+        let room = (w - left - 14 - TAB_GAP * wants.len() as i32).max(1);
         let total: i32 = wants.iter().sum();
         let scale = if total > room { room as f64 / total as f64 } else { 1. };
-        let mut x = left + 14;
+        let mut x = left;
         let y = page.1 - 27;
         wants
             .iter()
@@ -361,13 +792,31 @@ impl App {
             .take((SECTION_LAST - SECTION_FIRST) as usize + 1)
             .collect()
     }
-    /// Page tabs that are in view, scrolled by the mouse wheel.
+    /// The Table of Contents tab, in the strip above the sidebar. It is
+    /// always there to point at, but drawn only while pointed at or open.
+    fn toc_box(&self, page: Box2) -> Option<Box2> {
+        let (tabs, side) = self.bars();
+        // It spans the sidebar, inset as the page tabs are.
+        (tabs && side).then(|| Box2(8, page.1 - 27, SIDEBAR - 16, 27))
+    }
+    /// Page tabs that are in view, scrolled by the mouse wheel, or the rows
+    /// of the Table of Contents while it is open.
     fn page_boxes(&self, page: Box2) -> Vec<(u16, Box2)> {
+        let top = page.1 + 10 - self.page_scroll.get();
+        if self.toc_open.get() {
+            let count = self.toc_rows().len();
+            return (0..count)
+                .map(|i| {
+                    (TOC_FIRST + i as u16, Box2(8, top + i as i32 * (TOC_ROW + TOC_GAP), SIDEBAR - 16, TOC_ROW))
+                })
+                .filter(|(_, b)| b.1 >= page.1 + 2 && b.1 + b.3 <= page.1 + page.3 - 2)
+                .take((TOC_LAST - TOC_FIRST) as usize + 1)
+                .collect();
+        }
         let sections = self.notebook.borrow();
         let Some(section) = sections.get(self.section.get()) else {
             return vec![];
         };
-        let top = page.1 + 10 - self.page_scroll.get();
         section
             .pages
             .iter()
@@ -383,7 +832,7 @@ impl App {
             .collect()
     }
     /// The name of the section or page under the pointer, for the status bar.
-    pub(super) fn tab_name(&self, id: u16) -> Option<String> {
+    pub(crate) fn tab_name(&self, id: u16) -> Option<String> {
         let sections = self.notebook.borrow();
         match id {
             SECTION_FIRST..=SECTION_LAST => {
@@ -394,6 +843,15 @@ impl App {
                 .pages
                 .get((id - PAGE_FIRST) as usize)
                 .map(|p| p.title.clone()),
+            TOC_TAB => Some(TOC_LABEL.into()),
+            TOC_FIRST..=TOC_LAST => {
+                drop(sections);
+                let row = self.toc_rows().into_iter().nth((id - TOC_FIRST) as usize)?;
+                match row.kind {
+                    RowKind::Folder { section: Some(s), .. } => self.notebook.borrow().get(s).map(|s| s.name.clone()),
+                    _ => Some(row.label),
+                }
+            }
             _ => None,
         }
     }
@@ -404,21 +862,25 @@ impl App {
         if tabs {
             v.extend(self.section_boxes(w, page));
         }
+        if let Some(b) = self.toc_box(page) {
+            v.push((TOC_TAB, b));
+        }
         if side {
             v.extend(self.page_boxes(page));
         }
         v
     }
-    /// Scrolls the page tabs so page `i` is in view.
-    unsafe fn reveal_page(&self, i: usize) {
+    /// Scrolls the sidebar so the page shown is in view.
+    unsafe fn reveal_current(&self) {
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
-        let y = 10 + i as i32 * (ROW + ROW_GAP);
+        let (_, pitch, i) = self.sidebar_rows();
+        let y = 10 + i as i32 * pitch;
         let scroll = self.page_scroll.get();
         if y < scroll {
             self.page_scroll.set((y - 10).max(0));
-        } else if y + ROW > scroll + page.3 - 4 {
-            self.page_scroll.set(y + ROW - page.3 + 14);
+        } else if y + pitch > scroll + page.3 - 4 {
+            self.page_scroll.set(y + pitch - page.3 + 14);
         }
     }
     /// Scrolls the page tabs with the mouse wheel. Returns false when the
@@ -435,18 +897,16 @@ impl App {
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
         let (x, y) = (pt.x * 96 / self.dpi, pt.y * 96 / self.dpi);
-        if x < 0 || x >= SIDEBAR || y < page.1 || y >= page.1 + page.3 {
+        if !(0..SIDEBAR).contains(&x) || y < page.1 || y >= page.1 + page.3 {
             return false;
         }
-        let count = self
-            .notebook
-            .borrow()
-            .get(self.section.get())
-            .map_or(0, |s| s.pages.len()) as i32;
-        let most = (20 + count * (ROW + ROW_GAP) - page.3).max(0);
+        self.close_rename();
+        self.hide_tip();
+        let (count, pitch, _) = self.sidebar_rows();
+        let most = (20 + count * pitch - page.3).max(0);
         let delta = (m.wParam >> 16) as i16 as i32;
         self.page_scroll
-            .set((self.page_scroll.get() - delta * (ROW + ROW_GAP) * 3 / 120).clamp(0, most));
+            .set((self.page_scroll.get() - delta * pitch * 3 / 120).clamp(0, most));
         self.redraw();
         true
     }
@@ -454,24 +914,42 @@ impl App {
     /// Draws the section tabs above the page and the page tabs on its left.
     pub(super) unsafe fn draw_notebook(&self, c: &Canvas, w: i32, page: Box2) {
         let (tabs, side) = self.bars();
-        if !tabs {
+        if !tabs && !side {
             return;
         }
         // The Linux version's palette and shapes: each tab is outlined in
         // the line color, the active one in the accent color and on paper.
         let dark = self.dark.get();
         let pick = |a, b| if dark { a } else { b };
-        let ink = pick(0xfafafa, 0xe9f0fc);
-        let field = pick(0x202020, 0x1a273a);
+        let ink = pick(0xf5f5f5, 0xe9f0fc);
+        let field = pick(0x232323, 0x1a273a);
         let paper = pick(0x1f1f1f, 0xffffff);
         let paper_ink = pick(0xfafafa, 0x1b2430);
-        let line = pick(0x414141, 0x26334b);
-        let hover = pick(0x414141, 0x26334b);
+        let line = pick(0x2a2a2a, 0x26334b);
+        let hover = pick(0x2c2c2c, 0x26334b);
         let accent = pick(0x76caff, 0x71a7ff);
         let hot = self.hover.get();
         let sections = self.notebook.borrow();
         let shown = self.section.get();
-        for (id, b) in self.section_boxes(w, page) {
+        // A tab: rounded top, square bottom, no bottom edge. It stands on the
+        // strip's border, and the active one joins the page.
+        let tab = |b: Box2, active: bool, fill: u32| {
+            let edge = if active { accent } else { line };
+            c.round(b, edge, 6);
+            c.fill(Box2(b.0, b.1 + b.3 - 6, b.2, 6), edge);
+            c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 2, b.3 - 1), fill, 5);
+            c.fill(Box2(b.0 + 1, b.1 + b.3 - 6, b.2 - 2, 6), fill);
+            if !active {
+                c.fill(Box2(b.0, b.1 + b.3 - 1, b.2, 1), line);
+            }
+        };
+        // The Table of Contents tab shows only while pointed at or open.
+        let toc_open = self.toc_open.get();
+        if let Some(b) = self.toc_box(page).filter(|_| toc_open || hot == TOC_TAB) {
+            tab(b, toc_open, if toc_open { paper } else { hover });
+            c.text(b, TOC_LABEL, 12, if toc_open { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
+        }
+        for (id, b) in if tabs { self.section_boxes(w, page) } else { vec![] } {
             let i = (id - SECTION_FIRST) as usize;
             let Some(s) = sections.get(i) else { continue };
             let active = i == shown;
@@ -482,25 +960,19 @@ impl App {
             } else {
                 field
             };
-            let edge = if active { accent } else { line };
-            // Rounded top, square bottom, no bottom edge: the tab stands on
-            // the strip's border, and the active one joins the page.
-            c.round(b, edge, 6);
-            c.fill(Box2(b.0, b.1 + b.3 - 6, b.2, 6), edge);
-            c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 2, b.3 - 1), fill, 5);
-            c.fill(Box2(b.0 + 1, b.1 + b.3 - 6, b.2 - 2, 6), fill);
-            if !active {
-                c.fill(Box2(b.0, b.1 + b.3 - 1, b.2, 1), line);
-            }
+            tab(b, active, fill);
             // The color dot and the name, centered together.
             let dot = if s.color.is_some() { 16 } else { 0 };
             let text = Box2(b.0 + 14 + dot, b.1, b.2 - 28 - dot, b.3);
             if let Some(color) = s.color {
                 c.round(Box2(b.0 + 12, b.1 + b.3 / 2 - 5, 10, 10), color, 5);
             }
-            c.text(text, &s.name, 12, if active { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
+            // The section's own name; its groups show in its tooltip.
+            let name = tabs::short_name(&s.name);
+            c.text(text, name, 12, if active { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
         }
         if !side {
+            self.draw_rename_frame(c, accent);
             return;
         }
         c.fill(Box2(SIDEBAR - 1, page.1, 1, page.3), line);
@@ -510,24 +982,69 @@ impl App {
         let saved = SaveDC(dc);
         let clip = c.rect(Box2(0, page.1, SIDEBAR, page.3));
         IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        if toc_open {
+            // The tree: folders with a chevron, open or closed, then pages.
+            let rows = {
+                let input: Vec<(&str, Vec<(&str, i32)>)> = sections
+                    .iter()
+                    .map(|s| (s.name.as_str(), s.pages.iter().map(|p| (p.title.as_str(), p.level)).collect()))
+                    .collect();
+                tabs::rows(&input, &self.toc_folders.borrow())
+            };
+            for (id, b) in self.page_boxes(page) {
+                let Some(row) = rows.get((id - TOC_FIRST) as usize) else { continue };
+                let indent = row.depth as i32 * 14;
+                let text = Box2(b.0 + 28 + indent, b.1, b.2 - 34 - indent, b.3);
+                match &row.kind {
+                    RowKind::Folder { open, .. } => {
+                        if hot == id {
+                            c.round(b, hover, 5);
+                        }
+                        let chevron = if *open { "\u{e70d}" } else { "\u{e76c}" };
+                        c.glyph(Box2(b.0 + 6 + indent, b.1, 16, b.3), chevron, 9, ink);
+                        c.text(text, &row.label, 12, ink, 400, "Segoe UI", DT_LEFT);
+                    }
+                    RowKind::Page { section: si, page: pi } => {
+                        let active = (*si, *pi) == (shown, section.current);
+                        if active {
+                            // On paper, with the accent along its left side.
+                            c.round(b, accent, 5);
+                            c.round(Box2(b.0 + 3, b.1, b.2 - 3, b.3), paper, 5);
+                            c.fill(Box2(b.0 + 3, b.1, 5, b.3), paper);
+                        } else if hot == id {
+                            c.round(b, hover, 5);
+                        }
+                        let color = if active { paper_ink } else { ink };
+                        let level = sections.get(*si).and_then(|s| s.pages.get(*pi)).map_or(1, |p| p.level);
+                        if level > 1 {
+                            c.italic(text, &row.label, 12, color, DT_LEFT);
+                        } else {
+                            c.text(text, &row.label, 12, color, 400, "Segoe UI", DT_LEFT);
+                        }
+                    }
+                }
+            }
+            RestoreDC(dc, saved);
+            self.draw_rename_frame(c, accent);
+            return;
+        }
         for (id, b) in self.page_boxes(page) {
             let i = (id - PAGE_FIRST) as usize;
             let Some(p) = section.pages.get(i) else { continue };
             let active = i == section.current;
-            let fill = if active {
-                paper
+            if active {
+                // Rounded left, square right, no right edge: the page shown
+                // has a tab that joins the page.
+                c.round(b, accent, 6);
+                c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), accent);
+                c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 1, b.3 - 2), paper, 5);
+                c.fill(Box2(b.0 + b.2 - 6, b.1 + 1, 6, b.3 - 2), paper);
             } else if hot == id {
-                hover
-            } else {
-                field
-            };
-            let edge = if active { accent } else { line };
-            // Rounded left, square right, no right edge: the tab joins the
-            // page when active.
-            c.round(b, edge, 6);
-            c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), edge);
-            c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 1, b.3 - 2), fill, 5);
-            c.fill(Box2(b.0 + b.2 - 6, b.1 + 1, 6, b.3 - 2), fill);
+                // The others blend into the sidebar, like the Table of
+                // Contents, and light up under the pointer.
+                c.round(b, hover, 6);
+                c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), hover);
+            }
             let indent = 14 * (p.level - 1).clamp(0, 2);
             let text = Box2(b.0 + 12 + indent, b.1, b.2 - 20 - indent, b.3);
             let color = if active { paper_ink } else { ink };
@@ -538,6 +1055,18 @@ impl App {
             }
         }
         RestoreDC(dc, saved);
+        self.draw_rename_frame(c, accent);
+    }
+    /// The frame of the rename box, in the colors of the Find box.
+    unsafe fn draw_rename_frame(&self, c: &Canvas, accent: u32) {
+        if self.rename_box.get().is_null() {
+            return;
+        }
+        let Some(f) = self.rename_frame() else { return };
+        // The same color the box itself is given.
+        let inside = menu_colors(self.dark.get()).side;
+        c.round(f, accent, 6);
+        c.round(Box2(f.0 + 1, f.1 + 1, f.2 - 2, f.3 - 2), inside, 5);
     }
 
     /// Every page as one document, each page starting on a new page.
@@ -591,9 +1120,41 @@ impl App {
     /// Writes the vault's changed notes back to their files.
     pub unsafe fn save_vault_notes(&self) -> bool {
         let Some(root) = self.vault.borrow().clone() else { return false };
+        // Renamed tabs first move their folders and note files.
+        let moved = {
+            let mut sections = self.notebook.borrow_mut();
+            let mut list: Vec<(String, Vec<(String, &mut crate::obsidian::Note)>)> = sections
+                .iter_mut()
+                .map(|s| {
+                    let pages =
+                        s.pages.iter_mut().filter_map(|p| Some((p.title.clone(), p.note.as_mut()?))).collect();
+                    (s.name.clone(), pages)
+                })
+                .collect();
+            crate::obsidian::apply_renames(&root, &mut list)
+        };
+        let moved = match moved {
+            Ok(n) => n,
+            Err(err) => {
+                self.message(&err, MB_ICONERROR);
+                return false;
+            }
+        };
         let mut saved = 0;
-        for s in self.notebook.borrow().iter() {
-            for p in &s.pages {
+        for s in self.notebook.borrow_mut().iter_mut() {
+            for p in s.pages.iter_mut() {
+                // A page renamed but never opened is written from its blocks.
+                if let (None, Some(note), true) = (p.editor, &p.note, p.retitled) {
+                    let written = crate::obsidian::write_note(&p.blocks, note, &root)
+                        .and_then(|text| files::write_bytes(&note.path, text.as_bytes()));
+                    if let Err(err) = written {
+                        self.message(&format!("{}: {err}", note.path.display()), MB_ICONERROR);
+                        return false;
+                    }
+                    p.retitled = false;
+                    saved += 1;
+                    continue;
+                }
                 let (Some(e), Some(note)) = (p.editor, &p.note) else { continue };
                 if !e.dirty() {
                     continue;
@@ -610,8 +1171,10 @@ impl App {
                 saved += 1;
             }
         }
+        self.renamed.set(false);
         self.reset_draft(Some(&root));
         self.note.replace(match saved {
+            0 if moved > 0 => "Renamed in the vault".to_owned(),
             0 => "No notes changed".to_owned(),
             1 => "Saved 1 note".to_owned(),
             n => format!("Saved {n} notes"),
@@ -662,4 +1225,68 @@ unsafe fn label_width(name: &str) -> i32 {
     let w = size.cx + 2;
     WIDTHS.with(|m| m.borrow_mut().insert(name.to_owned(), w));
     w
+}
+
+/// The tooltip window, made once: black with white text, like the Linux
+/// version's tooltips. It never takes the pointer or the focus.
+unsafe fn tip_window(owner: HWND) -> HWND {
+    thread_local! {
+        static TIP: Cell<HWND> = const { Cell::new(null_mut()) };
+    }
+    let made = TIP.with(|t| t.get());
+    if !made.is_null() && IsWindow(made) != 0 {
+        return made;
+    }
+    unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(h, &mut ps);
+                let mut r: RECT = zeroed();
+                GetClientRect(h, &mut r);
+                let brush = CreateSolidBrush(0);
+                FillRect(dc, &r, brush);
+                DeleteObject(brush);
+                let dpi = (GetWindowLongPtrW(h, GWLP_USERDATA) as i32).max(96);
+                let f = font(12 * dpi / 96, 400, "Segoe UI");
+                let old = SelectObject(dc, f);
+                SetBkMode(dc, TRANSPARENT as _);
+                SetTextColor(dc, 0xffffff);
+                let mut buf = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+                GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+                DrawTextW(dc, buf.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old);
+                DeleteObject(f);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(h, msg, w, l)
+    }
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: GetModuleHandleW(null()),
+        lpszClassName: w!("WordpadPlusPlusTip"),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        ..zeroed()
+    };
+    RegisterClassW(&class);
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+        class.lpszClassName,
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        owner,
+        null_mut(),
+        class.hInstance,
+        null(),
+    );
+    TIP.with(|t| t.set(h));
+    h
 }

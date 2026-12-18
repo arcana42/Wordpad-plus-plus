@@ -112,6 +112,10 @@ unsafe extern "system" fn page_proc(h: HWND, msg: u32, w: usize, l: isize, _: us
     let app = &*app;
     let e = Editor(h);
     let point = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+    // A click in the document puts the page tabs back in the sidebar.
+    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) && app.toc_open.get() {
+        app.set_toc(false);
+    }
     match msg {
         WM_PAINT => {
             let r = DefSubclassProc(h, msg, w, l);

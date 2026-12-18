@@ -53,7 +53,11 @@ impl<'a> Menu<'a> {
         let (width, height) = match id {
             COLOR => (264, 313),
             MARK => (204, 220),
-            VIEW => (206, if h < 495 { 380 } else { 452 }),
+            // A notebook adds View, Sidebar.
+            VIEW => {
+                let step = if h < 495 { 30 } else { 36 };
+                (206, 20 + step * if app.in_notebook() { 13 } else { 12 })
+            }
             _ => (448, 380),
         };
         let anchor = app
@@ -249,10 +253,12 @@ impl<'a> Menu<'a> {
     fn view(&mut self) {
         let app = self.app;
         let zoom = format!("{}%", app.zoom.get());
-        let step = (self.bounds.3 - 20) / 12;
+        // In a notebook, Sidebar follows Tabs, and the rows below move down.
+        let extra = app.in_notebook() as i32;
+        let step = (self.bounds.3 - 20) / (12 + extra);
         let row = |n: i32| {
             7 + n * step
-                + if n >= 8 {
+                + if n >= 8 + extra {
                     8
                 } else if n >= 3 {
                     4
@@ -260,7 +266,9 @@ impl<'a> Menu<'a> {
                     0
                 }
         };
-        for (n, id, icon, label, detail, on) in [
+        let sidebar = (extra == 1).then(|| (4, SHOW_SIDEBAR, "\u{e90c}", "Sidebar", "", app.show_pages.get()));
+        let below = |n: i32| n + extra;
+        let mut rows = vec![
             (0, PLUS, "\u{e8a3}", "Zoom in", "", false),
             (1, MINUS, "\u{e71f}", "Zoom out", "", false),
             (2, RESET, "\u{e9a6}", "Reset zoom", zoom.as_str(), false),
@@ -270,19 +278,24 @@ impl<'a> Menu<'a> {
             } else {
                 (3, RULER, "\u{ed5e}", "Ruler", "", app.ruler.get())
             },
-            (4, STATUS, "\u{e9e9}", "Status bar", "", app.status.get()),
+            (below(4), STATUS, "\u{e9e9}", "Status bar", "", app.status.get()),
             (
-                5,
+                below(5),
                 SHOW_SCROLL,
                 "\u{e8cb}",
                 "Scroll bar",
                 "",
                 app.scrollbar.get(),
             ),
-            (6, FOLD, "\u{e8a0}", "Ribbon", "", !app.folded.get()),
-            (7, DARK, "\u{e708}", "Dark mode", "", app.dark.get()),
-            (8, PARAGRAPH, "\u{e8e4}", "Paragraph and tabs", "", false),
-        ] {
+            (below(6), FOLD, "\u{e8a0}", "Ribbon", "", !app.folded.get()),
+            (below(7), DARK, "\u{e708}", "Dark mode", "", app.dark.get()),
+            (below(8), PARAGRAPH, "\u{e8e4}", "Paragraph and tabs", "", false),
+        ];
+        // Arrow keys follow the rows in order.
+        if let Some(r) = sidebar {
+            rows.insert(4, r);
+        }
+        for (n, id, icon, label, detail, on) in rows {
             self.row(
                 Box2(6, row(n), 194, step - 1),
                 Choice::Command(id),
@@ -292,10 +305,10 @@ impl<'a> Menu<'a> {
                 on,
             );
         }
-        for y in [row(3) - 3, row(8) - 3] {
+        for y in [row(3) - 3, row(below(8)) - 3] {
             self.lines.push(Box2(15, y, 175, 1));
         }
-        let mut y = row(9);
+        let mut y = row(below(9));
         for (title, first, selected, labels) in [
             (
                 "Word wrap",
@@ -663,7 +676,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
     if menu.id == VIEW && menu.pane != 0 {
         let mut rows = menu.items.iter().filter(|i| i.rect.0 > 206);
         let top = rows.next().unwrap().rect.1;
-        let bottom = rows.last().unwrap().rect.1 + 34;
+        let bottom = rows.next_back().unwrap().rect.1 + 34;
         let region = CreateRectRgn(0, 0, app.px(206), app.px(h));
         let sub = CreateRectRgn(app.px(206), app.px(top - 5), app.px(w), app.px(bottom + 5));
         CombineRgn(region, region, sub, RGN_OR);

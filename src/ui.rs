@@ -8,6 +8,9 @@ mod picker;
 mod ribbon;
 
 const ICON: &str = "Segoe MDL2 Assets";
+/// Dark mode's glass: the top of the title bar, where it meets the ribbon,
+/// and the ribbon's foot, which is the panel color. The same as on Linux.
+const SHEEN: [u32; 3] = [0x262626, 0x1f1f1f, 0x141414];
 
 pub unsafe fn font(height: i32, weight: i32, name: &str) -> HFONT {
     CreateFontW(
@@ -110,6 +113,22 @@ impl Canvas<'_> {
         SelectObject(self.dc, old);
         DeleteObject(f);
     }
+    /// A vertical sheen: `top` at the top, `middle` where the title bar
+    /// meets the ribbon, 42 pixels down, and `foot` at the bottom.
+    unsafe fn sheen(&self, b: Box2, [top, middle, foot]: [u32; 3]) {
+        let mix = |a: u32, z: u32, t: i32, n: i32| {
+            let ch = |s: u32| {
+                let (x, y) = ((a >> s & 255) as i32, (z >> s & 255) as i32);
+                ((x + (y - x) * t / n.max(1)) as u32) << s
+            };
+            ch(16) | ch(8) | ch(0)
+        };
+        let split = 42.min(b.3);
+        for y in 0..b.3 {
+            let color = if y < split { mix(top, middle, y, split) } else { mix(middle, foot, y - split, b.3 - split) };
+            self.fill(Box2(b.0, b.1 + y, b.2, 1), color);
+        }
+    }
     unsafe fn label(&self, b: Box2, s: &str, size: i32, c: u32) {
         self.text(b, s, size, c, 400, "Segoe UI", DT_CENTER);
     }
@@ -130,13 +149,13 @@ struct MenuColors {
 fn menu_colors(dark: bool) -> MenuColors {
     if dark {
         MenuColors {
-            panel: 0x2c2c2c,
-            side: 0x232323,
+            panel: 0x1b1b1b,
+            side: 0x161616,
             ink: 0xf5f5f5,
-            dim: 0xc5c5c5,
-            line: 0x505050,
+            dim: 0xbdbdbd,
+            line: 0x333333,
             accent: 0x76caff,
-            hover: 0x394954,
+            hover: 0x26343e,
         }
     } else {
         MenuColors {
@@ -175,6 +194,9 @@ const PICTURE_ITEMS: &[(u16, &str)] = &[
 fn menu_icon(id: u16) -> &'static str {
     match id {
         FLOAT_SIDE => "\u{e8ab}",
+        NEW_PAGE => "\u{e7c3}",
+        NEW_SUBPAGE => "\u{e710}",
+        RENAME_TAB => "\u{e8ac}",
         SHRINK_PIC => "\u{e71f}",
         GROW_PIC => "\u{e8a3}",
         REMOVE_PIC | DELETE_TABLE | DELETE_ROW | DELETE_COL => "\u{e74d}",
@@ -378,6 +400,7 @@ impl App {
         }
     }
     pub unsafe fn layout(&self) {
+        self.place_rename();
         let (w, h) = self.dimensions();
         let b = self.page(w, h);
         let e = self.edit.get();
@@ -439,21 +462,18 @@ impl App {
         SetBkMode(dc, TRANSPARENT as _);
         let dark = self.dark.get();
         let pick = |a, b| if dark { a } else { b };
-        let panel = pick(0x2c2c2c, 0x101722);
+        // Dark mode is glassy black, like OneNote and Notepad's title bar.
+        let panel = pick(0x141414, 0x101722);
         let paper = pick(0x1f1f1f, 0xffffff);
-        let ink = pick(0xfafafa, 0xe9f0fc);
-        let dim = pick(0xd9d9d9, 0x9aabc3);
-        let line = pick(0x414141, 0x26334b);
+        let ink = pick(0xf5f5f5, 0xe9f0fc);
+        let dim = pick(0xbdbdbd, 0x9aabc3);
+        let line = pick(0x2a2a2a, 0x26334b);
         let accent = pick(0x76caff, 0x71a7ff);
-        let hover = pick(0x414141, 0x26334b);
-        let caption = if dark {
-            self.caption.get()
-        } else {
-            Caption {
-                background: panel,
-                foreground: ink,
-                hover,
-            }
+        let hover = pick(0x2c2c2c, 0x26334b);
+        let caption = Caption {
+            background: panel,
+            foreground: ink,
+            hover,
         };
         let editor = self.edit.get();
         let (f, p) = self
@@ -463,11 +483,17 @@ impl App {
         let page = self.page(w, h);
         c.fill(Box2(0, 0, w, h), panel);
         c.fill(Box2(0, 0, w, 42), caption.background);
+        if dark {
+            // The sheen runs from the top of the title bar down the ribbon,
+            // with a faint highlight along the top edge.
+            c.sheen(Box2(0, 0, w, self.ribbon_bottom()), SHEEN);
+            c.fill(Box2(0, 0, w, 1), 0x2e2e2e);
+        }
         c.fill(page, paper);
         if self.scrollbar.get() {
             let (top, size, enabled) = self.scroll_thumb();
             let tint = pick(0x999999, 0x8194ad);
-            c.fill(Box2(w - 18, page.1, 18, page.3), pick(0x262626, 0xf5f7fa));
+            c.fill(Box2(w - 18, page.1, 18, page.3), pick(0x1a1a1a, 0xf5f7fa));
             c.glyph(Box2(w - 18, page.1, 14, 16), "\u{e70e}", 9, tint);
             c.glyph(
                 Box2(w - 18, page.1 + page.3 - 16, 14, 16),
@@ -482,7 +508,7 @@ impl App {
         // Under notebook tabs the edge is the tab strip's border, as on
         // Linux; the page tabs' strip has no light edge.
         let tabs_shown = self.bars().0;
-        c.fill(Box2(0, page.1 - 1, w, 1), if tabs_shown { line } else { pick(0x151515, 0xdddddd) });
+        c.fill(Box2(0, page.1 - 1, w, 1), if tabs_shown { line } else { pick(0x0c0c0c, 0xdddddd) });
         let margins = self.objects.borrow();
         if let Some((text, align)) = &margins.header {
             let y = page.1;
@@ -521,7 +547,7 @@ impl App {
             c.fill(Box2(0, bottom, w, 1), line);
             for (x, field) in [(18, self.search), (292, self.replace)] {
                 let b = Box2(x, bottom + 7, 182, 32);
-                c.round(b, pick(0x202020, 0xffffff), 5);
+                c.round(b, pick(0x232323, 0xffffff), 5);
                 c.fill(
                     Box2(x + 3, bottom + 37, 176, 2),
                     if GetFocus() == field { accent } else { line },
@@ -619,7 +645,7 @@ impl App {
         let hovered = self.hover.get();
         for (id, b) in buttons {
             // Notebook tabs are drawn above.
-            if (SECTION_FIRST..=PAGE_LAST).contains(&id) {
+            if (SECTION_FIRST..=PAGE_LAST).contains(&id) || (TOC_TAB..=TOC_LAST).contains(&id) {
                 continue;
             }
             let hot = hovered == id;
@@ -652,7 +678,7 @@ impl App {
                 ink
             };
             if matches!(id, FONT | SIZE) {
-                c.round(b, pick(0x202020, 0x1a273a), 4);
+                c.round(b, pick(0x232323, 0x1a273a), 4);
             }
             if hot || active {
                 if matches!(id, MINIMIZE | MAXIMIZE | EXIT) {
@@ -661,7 +687,7 @@ impl App {
                     c.round(
                         b,
                         if active {
-                            pick(0x394954, 0x19345f)
+                            pick(0x22333f, 0x19345f)
                         } else {
                             hover
                         },

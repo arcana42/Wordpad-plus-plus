@@ -747,10 +747,9 @@ impl Media {
                             };
                             links.insert(
                                 id.into(),
-                                if target.starts_with('/') {
-                                    target[1..].into()
-                                } else {
-                                    format!("word/{}", target.trim_start_matches("./"))
+                                match target.strip_prefix('/') {
+                                    Some(absolute) => absolute.into(),
+                                    None => format!("word/{}", target.trim_start_matches("./")),
                                 },
                             );
                         }

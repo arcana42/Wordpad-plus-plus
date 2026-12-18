@@ -14,6 +14,7 @@ mod odt;
 mod onenote;
 mod onenote_write;
 mod obsidian;
+mod tabs;
 // Embedded files in OneNote pages; the Windows editor reads the rest itself.
 #[path = "linux/package.rs"]
 #[allow(dead_code)]
@@ -59,7 +60,7 @@ use windows_sys::{
     },
 };
 
-/// The version shown to people: major and minor, as "0.4".
+/// The version shown to people: major and minor, as "0.5".
 fn version() -> String {
     let v = env!("CARGO_PKG_VERSION");
     v.splitn(3, '.').take(2).collect::<Vec<_>>().join(".")
@@ -125,6 +126,8 @@ const MINUS: u16 = 36;
 const PLUS: u16 = 37;
 const RESET: u16 = 38;
 const RULER: u16 = 39;
+/// Posted when the box for renaming a tab loses the focus.
+const RENAME_DONE: u32 = WM_APP + 41;
 const OBJECTS: u16 = 40;
 const DIALOG: u16 = 41;
 const ABOUT: u16 = 42;
@@ -222,6 +225,21 @@ struct App {
     tabs: Cell<bool>,
     page_scroll: Cell<i32>,
     sidebar_shown: Cell<bool>,
+    /// Whether the sidebar shows in a notebook (View → Sidebar).
+    show_pages: Cell<bool>,
+    /// The sidebar shows the Table of Contents in place of the page tabs,
+    /// with these folders open.
+    toc_open: Cell<bool>,
+    toc_folders: RefCell<std::collections::HashSet<String>>,
+    /// A section or page was renamed since the notebook was saved.
+    renamed: Cell<bool>,
+    /// The tab last clicked and when, to tell a double click.
+    last_click: Cell<(u16, u32)>,
+    /// The box for renaming a tab, while it is open, and what it renames.
+    rename_box: Cell<HWND>,
+    renaming: Cell<Option<(u16, ui::notebook::Renaming)>>,
+    /// The tooltip with a tab's full name.
+    tip: Cell<HWND>,
     /// How far the window was widened for the page tabs.
     widened: Cell<i32>,
     dpi: i32,
@@ -296,6 +314,14 @@ impl App {
             tabs: Cell::new(true),
             page_scroll: Cell::new(0),
             sidebar_shown: Cell::new(false),
+            show_pages: Cell::new(true),
+            toc_open: Cell::new(false),
+            toc_folders: RefCell::default(),
+            renamed: Cell::new(false),
+            last_click: Cell::new((0, 0)),
+            rename_box: Cell::new(null_mut()),
+            renaming: Cell::new(None),
+            tip: Cell::new(null_mut()),
             widened: Cell::new(0),
             dpi,
         }))
@@ -983,6 +1009,9 @@ impl App {
                 self.layout();
             }
             SECTION_FIRST..=SECTION_LAST => self.show_section((id - SECTION_FIRST) as usize),
+            TOC_TAB => self.set_toc(!self.toc_open.get()),
+            TOC_FIRST..=TOC_LAST => self.toc_click((id - TOC_FIRST) as usize),
+            SHOW_SIDEBAR if self.in_notebook() => self.toggle_sidebar(),
             PAGE_FIRST..=PAGE_LAST => {
                 self.show_page(self.section.get(), (id - PAGE_FIRST) as usize)
             }
@@ -1027,7 +1056,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             return DefWindowProcW(h, msg, w, l);
         }
         WM_NCHITTEST => return app.non_client(l),
-        WM_CTLCOLOREDIT if l as HWND == app.search || l as HWND == app.replace => {
+        WM_CTLCOLOREDIT if l as HWND == app.search || l as HWND == app.replace || l as HWND == app.rename_box.get() => {
             return ui::dialogs::control_colors(w as _, app.dark.get(), true);
         }
         WM_SIZING => {
@@ -1062,6 +1091,9 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             SetFocus(app.edit.get().0);
         }
         WM_COMMAND => {
+            if l != 0 && l as HWND == app.rename_box.get() && (w >> 16) as u32 == EN_KILLFOCUS {
+                PostMessageW(h, RENAME_DONE, 0, 0);
+            }
             if l as HWND == app.edit.get().0
                 && (w >> 16) as u32 == EN_VSCROLL
                 && app.scrollbar.get()
@@ -1102,7 +1134,16 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                 }
             }
             if msg == WM_CONTEXTMENU {
-                if app.job.borrow().is_none() && app.on_track(point) && l != -1 {
+                // In the sidebar a right click opens its menu: new pages and
+                // renaming. On a section tab it renames the section.
+                let tab = if l != -1 { app.hit(point) } else { 0 };
+                let idle = app.job.borrow().is_none();
+                if idle && l != -1 && app.sidebar_menu(point) {
+                } else if let Some(what) =
+                    app.rename_target(tab, false).filter(|_| idle && (SECTION_FIRST..=SECTION_LAST).contains(&tab))
+                {
+                    app.rename_prompt(tab, what);
+                } else if app.job.borrow().is_none() && app.on_track(point) && l != -1 {
                     app.menu_at(SCROLL_MENU, point);
                 } else if app.job.borrow().is_none() && w as HWND == app.edit.get().0 {
                     app.menu_at(
@@ -1124,6 +1165,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 }
                 if app.hover.replace(id) != id {
+                    app.hover_changed(id);
                     app.redraw();
                 }
                 let mut t = TRACKMOUSEEVENT {
@@ -1134,17 +1176,32 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                 };
                 TrackMouseEvent(&mut t);
             } else if id != 0 {
-                app.command(id);
+                app.hide_tip();
+                // A double click on a tab renames it; the first click has
+                // already opened it.
+                let now = GetMessageTime() as u32;
+                let (last, at) = app.last_click.get();
+                let double = last == id && now.wrapping_sub(at) <= GetDoubleClickTime();
+                app.last_click.set((id, if double { 0 } else { now }));
+                match app.rename_target(id, true).filter(|_| double && app.job.borrow().is_none()) {
+                    Some(what) => app.rename_prompt(id, what),
+                    None => app.command(id),
+                }
             } else {
                 app.ruler_click(point);
             }
         }
         WM_MOUSELEAVE => {
             app.hover.set(0);
+            app.hide_tip();
             app.redraw();
         }
+        // The rename box lost the focus: close it once it has finished
+        // telling us.
+        RENAME_DONE => app.close_rename(),
         WM_TIMER => match w {
             1 => app.finish(),
+            ui::notebook::TIP_TIMER => app.show_tip(),
             autosave::TIMER => app.draft_tick(),
             4 => app.repeat_scroll(),
             2 => {
@@ -1185,14 +1242,12 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
     // Plain Down navigates the document without changing the displayed
     // ribbon state. The next edit, click or command uses live formatting.
-    if matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_SYSKEYDOWN)
+    if (matches!(m.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_SYSKEYDOWN)
         || (m.message == WM_KEYDOWN
-            && (m.wParam != VK_DOWN as usize || ctrl || GetKeyState(VK_SHIFT as i32) < 0))
-    {
-        if app.ribbon_snapshot.take().is_some() {
+            && (m.wParam != VK_DOWN as usize || ctrl || GetKeyState(VK_SHIFT as i32) < 0)))
+        && app.ribbon_snapshot.take().is_some() {
             app.redraw();
         }
-    }
     // The wheel over the OneNote page tabs scrolls them.
     if m.message == WM_MOUSEWHEEL && !ctrl && app.wheel_pages(m) {
         return true;
@@ -1212,6 +1267,18 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
     }
     if m.message != WM_KEYDOWN || GetKeyState(VK_MENU as i32) < 0 {
         return false;
+    }
+    // In the box for renaming a tab, Enter renames and Escape leaves it.
+    if !m.hwnd.is_null() && m.hwnd == app.rename_box.get() {
+        match m.wParam as u16 {
+            VK_RETURN => app.commit_rename(),
+            VK_ESCAPE => app.close_rename(),
+            65 if ctrl => {
+                SendMessageW(m.hwnd, EM_SETSEL, 0, -1);
+            }
+            _ => return false,
+        }
+        return true;
     }
     let field = m.hwnd == app.search || m.hwnd == app.replace;
     let k = m.wParam as u16;
@@ -1776,20 +1843,59 @@ fn native_onenote_notebook() {
         assert!(shown(&app).contains("third"));
         app.edit.get().msg(EM_REPLACESEL, 1, wide("Edited ").as_ptr() as _);
         assert!(app.dirty());
-        // A section with one page has no page tabs, and the window narrows.
+        // A section with one page keeps its sidebar, and the window its width.
+        let widened = width(h);
         app.command(SECTION_FIRST + 1);
         assert!(shown(&app).contains("beta text"));
-        assert_eq!(app.bars(), (true, false));
-        assert_eq!(width(h), before);
+        assert_eq!(app.bars(), (true, true));
+        assert_eq!(width(h), widened);
         assert!(app.dirty(), "changes on other pages count");
         // Sections remember their page.
         app.command(SECTION_FIRST);
         assert!(shown(&app).contains("Edited"));
-        // View → Tabs hides and shows the tabs.
+        // View → Tabs hides and shows the tabs; the sidebar stays.
         app.command(RULER);
-        assert_eq!(app.bars(), (false, false));
+        assert_eq!(app.bars(), (false, true));
         app.command(RULER);
         assert_eq!(app.bars(), (true, true));
+        // View → Sidebar hides the sidebar, and the window narrows again.
+        app.command(SHOW_SIDEBAR);
+        assert_eq!(app.bars(), (true, false));
+        assert_eq!(width(h), before);
+        app.command(SHOW_SIDEBAR);
+        assert_eq!(app.bars(), (true, true));
+        // The Table of Contents: Alpha is open at its pages; Beta opens, and
+        // its page opens from the tree. A click in the document closes it.
+        app.command(TOC_TAB);
+        assert!(app.toc_open.get());
+        assert_eq!(app.tab_name(TOC_FIRST + 4).as_deref(), Some("Beta"));
+        app.command(TOC_FIRST + 4);
+        assert_eq!(app.tab_name(TOC_FIRST + 5).as_deref(), Some("Only"));
+        app.command(TOC_FIRST + 5);
+        assert!(shown(&app).contains("beta text"));
+        assert!(app.toc_open.get(), "the tree stays open while browsing it");
+        app.edit.get().msg(WM_LBUTTONDOWN, 1, 0);
+        app.edit.get().msg(WM_LBUTTONUP, 0, 0);
+        assert!(!app.toc_open.get());
+        app.command(SECTION_FIRST);
+        // Renaming: a section keeps its color, a page not yet opened has its
+        // title line changed, and the open page's title line changes too.
+        assert_eq!(app.rename_target(SECTION_FIRST + 1, true), Some(ui::notebook::Renaming::Section(1)));
+        app.apply_rename(ui::notebook::Renaming::Section(1), "  Gamma  ");
+        app.apply_rename(ui::notebook::Renaming::Page(0, 1), "Second page");
+        app.apply_rename(ui::notebook::Renaming::Page(0, 0), "First page");
+        {
+            let sections = app.notebook.borrow();
+            assert_eq!(sections[1].name, "Gamma");
+            assert_eq!(sections[0].pages[1].title, "Second page");
+            assert!(sections[0].pages[1].retitled);
+            assert!(tabs::shows_title(&sections[0].pages[1].blocks, "Second page"));
+        }
+        assert!(shown(&app).contains("Edited"));
+        app.command(PAGE_FIRST);
+        assert!(shown(&app).starts_with("First page\r"), "{:?}", shown(&app));
+        app.command(PAGE_FIRST + 2);
+        assert!(app.dirty());
         // Saving writes every page, each starting on a new page.
         let Content::Document(doc) = app.capture("odt").unwrap() else {
             panic!("expected a document");
@@ -1837,6 +1943,29 @@ fn native_onenote_notebook() {
         }
         // OneNote files are read only.
         assert!(onenote::is_path(app.path.borrow().as_deref().unwrap()));
+        // The sidebar adds pages: a subpage right under page One, opened, with
+        // its name asked for; then a page at the end of the section.
+        app.set_clean();
+        app.add_page(0, Some(0), true);
+        {
+            let sections = app.notebook.borrow();
+            let p = &sections[0].pages[1];
+            assert_eq!((p.title.as_str(), p.level, sections[0].current), ("Untitled page", 2, 1));
+        }
+        assert!(!app.rename_box.get().is_null(), "its name is asked for");
+        assert!(shown(&app).starts_with("Untitled page"), "{:?}", shown(&app));
+        assert!(app.dirty());
+        app.close_rename();
+        app.add_page(0, None, false);
+        {
+            let sections = app.notebook.borrow();
+            let titles: Vec<&str> = sections[0].pages.iter().map(|p| p.title.as_str()).collect();
+            assert_eq!(titles.last(), Some(&"Untitled page 2"));
+            assert_eq!(sections[0].pages.last().unwrap().level, 1);
+        }
+        app.close_rename();
+        let saved = app.capture_sections().unwrap();
+        assert_eq!(saved[0].pages.len(), 5);
         // A new document leaves the notebook and brings the ruler setting back.
         app.set_clean();
         app.perform(Action::New);

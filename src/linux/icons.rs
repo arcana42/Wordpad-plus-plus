@@ -442,6 +442,11 @@ fn paint(cr: &cairo::Context, name: &str, size: f64, dev: f64, ox: f64, oy: f64)
         "go-next" => p.line(&[(6., 3.), (11., 8.), (6., 13.)]),
         "pan-down" => p.line(&[(4., 6.), (8., 10.), (12., 6.)]),
         "pan-up" => p.line(&[(4., 10.), (8., 6.), (12., 10.)]),
+        "pan-end" => p.line(&[(6., 4.), (10., 8.), (6., 12.)]),
+        "view-sidebar" => {
+            p.rect(1.5, 2.5, 13., 11., 0.);
+            p.line(&[(5.5, 2.5), (5.5, 13.5)]);
+        }
         _ => return false,
     }
     true

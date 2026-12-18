@@ -67,6 +67,12 @@ struct NoteSection {
 }
 /// Width of the page tabs on the left.
 const SIDEBAR: i32 = 210;
+/// What a rename is for: a section's tab, or a page's (section, page).
+#[derive(Clone, Copy)]
+enum Renaming {
+    Section(usize),
+    Page(usize, usize),
+}
 /// A OneNote page. Its editor is made when the page is first shown.
 struct NotePage {
     title: String,
@@ -75,6 +81,9 @@ struct NotePage {
     editor: Option<Editor>,
     /// The note file, for a page of an Obsidian vault.
     note: Option<crate::obsidian::Note>,
+    /// The title line changed while the page was not open, so a vault saves
+    /// the note from its blocks.
+    retitled: bool,
 }
 
 enum Outcome {
@@ -139,10 +148,22 @@ pub struct App {
     notebook: RefCell<Vec<NoteSection>>,
     section: Cell<usize>,
     show_tabs: Cell<bool>,
-    tabs: gtk::ScrolledWindow,
+    tabs: gtk::Box,
     tab_row: gtk::Box,
+    /// The empty space above the page tabs, holding the Table of Contents
+    /// tab, which shows when the pointer is over it.
+    toc_slot: gtk::Box,
+    toc_button: gtk::Button,
     sidebar: gtk::ScrolledWindow,
     page_list: gtk::Box,
+    /// The page tabs on the left, in notebook mode (View, Sidebar).
+    show_pages: Cell<bool>,
+    /// The sidebar shows the Table of Contents in place of the page tabs,
+    /// until the document is clicked; and which of its folders are open.
+    toc_open: Cell<bool>,
+    toc_folders: RefCell<std::collections::HashSet<String>>,
+    /// Sections or pages were renamed since the notebook was saved.
+    renamed: Cell<bool>,
     /// The folder of an open Obsidian vault.
     vault: RefCell<Option<PathBuf>>,
     /// How far the window was widened to make room for the page tabs.
@@ -274,13 +295,32 @@ impl App {
         ruler.set_content_height(28);
         ruler.set_visible(false);
         root.append(&ruler);
-        // OneNote page tabs take the ruler's place.
+        // OneNote section tabs take the ruler's place.
         let tab_row = hbox(3);
         tab_row.add_css_class("wordpad-tabs");
-        let tabs = gtk::ScrolledWindow::new();
-        tabs.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        let tab_scroll = gtk::ScrolledWindow::new();
+        tab_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        tab_scroll.set_child(Some(&tab_row));
+        tab_scroll.set_hexpand(true);
+        // Above the page tabs, a tab for the Table of Contents, which shows
+        // only when the pointer is over it.
+        let toc_button = gtk::Button::with_label("Table of Contents");
+        // The tab spans the sidebar's width.
+        toc_button.set_hexpand(true);
+        toc_button.add_css_class("wordpad-tab");
+        toc_button.add_css_class("wordpad-toc-tab");
+        toc_button.set_focus_on_click(false);
+        let toc_slot = hbox(0);
+        toc_slot.add_css_class("wordpad-toc-slot");
+        toc_slot.set_size_request(SIDEBAR, -1);
+        // It stays the sidebar's width while its tab fills it.
+        toc_slot.set_hexpand(false);
+        toc_slot.append(&toc_button);
+        toc_slot.set_visible(false);
+        let tabs = hbox(0);
         tabs.add_css_class("wordpad-tab-strip");
-        tabs.set_child(Some(&tab_row));
+        tabs.append(&toc_slot);
+        tabs.append(&tab_scroll);
         tabs.set_visible(false);
         root.append(&tabs);
 
@@ -319,6 +359,8 @@ impl App {
         sidebar.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         sidebar.add_css_class("wordpad-page-strip");
         sidebar.set_size_request(SIDEBAR, -1);
+        // Keep the sidebar its own width, whatever its rows hold.
+        sidebar.set_hexpand(false);
         sidebar.set_child(Some(&page_list));
         sidebar.set_visible(false);
         let body = hbox(0);
@@ -419,8 +461,14 @@ impl App {
             show_tabs: Cell::new(true),
             tabs,
             tab_row,
+            toc_slot,
+            toc_button,
             sidebar,
             page_list,
+            show_pages: Cell::new(true),
+            toc_open: Cell::new(false),
+            toc_folders: RefCell::default(),
+            renamed: Cell::new(false),
             vault: RefCell::default(),
             widened: Cell::new(0),
             show_scroll: Cell::new(false),
@@ -1251,33 +1299,36 @@ impl App {
         } else {
             ("Tabs", "view-tabs-symbolic", self.show_tabs.get())
         };
+        let sidebar = (!self.notebook.borrow().is_empty())
+            .then(|| ("Sidebar", "view-sidebar-symbolic", self.show_pages.get(), "win.sidebar"));
         for (name, icon, on, action) in [
-            (bar, bar_icon, bar_on, "win.ruler"),
-            (
+            Some((bar, bar_icon, bar_on, "win.ruler")),
+            sidebar,
+            Some((
                 "Status bar",
                 "dialog-information-symbolic",
                 self.show_status.get(),
                 "win.status-bar",
-            ),
-            (
+            )),
+            Some((
                 "Scroll bar",
                 "view-reveal-symbolic",
                 self.show_scroll.get(),
                 "win.scrollbar",
-            ),
-            (
+            )),
+            Some((
                 "Ribbon",
                 "view-continuous-symbolic",
                 self.show_ribbon.get(),
                 "win.ribbon",
-            ),
-            (
+            )),
+            Some((
                 "Dark mode",
                 "weather-clear-night-symbolic",
                 self.dark.get(),
                 "win.dark",
-            ),
-        ] {
+            )),
+        ].into_iter().flatten() {
             let mut r = menus::row(
                 name,
                 Icon::Named(icon),
@@ -1744,6 +1795,18 @@ impl App {
                 a.show_bars();
             }),
         );
+        add(
+            "sidebar",
+            None,
+            Box::new(|a, _| {
+                let show = !a.show_pages.get();
+                if !show {
+                    a.set_toc(false);
+                }
+                a.show_pages.set(show);
+                a.show_bars();
+            }),
+        );
         add("page-next", None, Box::new(|a, _| a.step_page(true)));
         add("page-previous", None, Box::new(|a, _| a.step_page(false)));
         self.show_bars();
@@ -1880,6 +1943,37 @@ impl App {
     }
 
     fn connect_window(self: &Rc<Self>, hover: ribbon::Hover) {
+        let me = Rc::downgrade(self);
+        self.toc_button.connect_clicked(move |_| {
+            if let Some(a) = me.upgrade() {
+                a.set_toc(!a.toc_open.get());
+            }
+        });
+        // A right click in the sidebar offers new pages, and renaming.
+        let menu_click = gtk::GestureClick::new();
+        menu_click.set_button(3);
+        menu_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let me = Rc::downgrade(self);
+        menu_click.connect_pressed(move |g, _, x, y| {
+            if let Some(a) = me.upgrade() {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                a.sidebar_menu(x, y);
+            }
+        });
+        self.sidebar.add_controller(menu_click);
+        // Clicking the document puts the page tabs back in the sidebar.
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let me = Rc::downgrade(self);
+        click.connect_pressed(move |_, _, _, _| {
+            if let Some(a) = me.upgrade() {
+                if a.toc_open.get() {
+                    a.set_toc(false);
+                }
+            }
+        });
+        self.holder.add_controller(click);
         let me = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
             let Some(app) = me.upgrade() else {
@@ -2816,6 +2910,7 @@ impl App {
     /// Unsaved changes in the document, or in any OneNote page.
     fn dirty(&self) -> bool {
         self.editor.borrow().dirty()
+            || self.renamed.get()
             || self
                 .notebook
                 .borrow()
@@ -2825,6 +2920,7 @@ impl App {
     }
     fn set_clean(&self) {
         self.editor.borrow().set_dirty(false);
+        self.renamed.set(false);
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
             if let Some(e) = &p.editor {
                 e.set_dirty(false);
@@ -2872,9 +2968,44 @@ impl App {
     /// Writes the vault's changed notes back to their files.
     fn save_vault_notes(self: &Rc<Self>) -> bool {
         let Some(root) = self.vault.borrow().clone() else { return false };
+        // Renamed tabs first move their folders and note files.
+        let moved = {
+            let mut sections = self.notebook.borrow_mut();
+            let mut list: Vec<(String, Vec<(String, &mut crate::obsidian::Note)>)> = sections
+                .iter_mut()
+                .map(|s| {
+                    let pages = s
+                        .pages
+                        .iter_mut()
+                        .filter_map(|p| Some((p.title.clone(), p.note.as_mut()?)))
+                        .collect();
+                    (s.name.clone(), pages)
+                })
+                .collect();
+            crate::obsidian::apply_renames(&root, &mut list)
+        };
+        let moved = match moved {
+            Ok(n) => n,
+            Err(err) => {
+                self.message(&err);
+                return false;
+            }
+        };
         let mut saved = 0;
-        for s in self.notebook.borrow().iter() {
-            for p in &s.pages {
+        for s in self.notebook.borrow_mut().iter_mut() {
+            for p in s.pages.iter_mut() {
+                // A page renamed but never opened is written from its blocks.
+                if let (None, Some(note), true) = (&p.editor, &p.note, p.retitled) {
+                    let written = crate::obsidian::write_note(&p.blocks, note, &root)
+                        .and_then(|text| crate::files::write_bytes(&note.path, text.as_bytes()));
+                    if let Err(err) = written {
+                        self.message(&format!("{}: {err}", note.path.display()));
+                        return false;
+                    }
+                    p.retitled = false;
+                    saved += 1;
+                    continue;
+                }
                 let (Some(e), Some(note)) = (&p.editor, &p.note) else { continue };
                 if !e.dirty() {
                     continue;
@@ -2889,8 +3020,10 @@ impl App {
                 saved += 1;
             }
         }
+        self.renamed.set(false);
         self.reset_draft(Some(&root));
         self.flash(&match saved {
+            0 if moved > 0 => "Renamed in the vault.".to_owned(),
             0 => "No notes changed.".to_owned(),
             1 => "Saved 1 note.".to_owned(),
             n => format!("Saved {n} notes."),
@@ -2961,6 +3094,7 @@ impl App {
                         blocks: p.blocks,
                         editor: None,
                         note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
+                        retitled: false,
                     })
                     .collect(),
             })
@@ -2979,8 +3113,10 @@ impl App {
         first.editor = Some(e.clone());
         self.leave_notebook();
         let (sections, pages) = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
+        let first_name = list[focus.0].name.clone();
         self.notebook.replace(list);
         self.section.set(focus.0);
+        self.toc_folders.replace(crate::tabs::path_keys(&first_name).into_iter().collect());
         self.attach(e);
         self.find_bar.set_reveal_child(false);
         self.note.borrow_mut().clear();
@@ -3008,6 +3144,10 @@ impl App {
         self.vault.replace(None);
         self.notebook.borrow_mut().clear();
         self.section.set(0);
+        self.renamed.set(false);
+        self.toc_open.set(false);
+        self.toc_button.remove_css_class("active");
+        self.toc_folders.borrow_mut().clear();
         for list in [&self.tab_row, &self.page_list] {
             while let Some(c) = list.first_child() {
                 list.remove(&c);
@@ -3016,20 +3156,16 @@ impl App {
         self.show_bars();
     }
     /// Shows the ruler, or the section tabs while a OneNote notebook is open,
-    /// with page tabs on the left when the section has more than one page.
+    /// with the page tabs on the left unless View, Sidebar hides them.
     fn show_bars(&self) {
-        let (notebook, pages) = {
-            let sections = self.notebook.borrow();
-            let pages = sections.get(self.section.get()).map_or(0, |s| s.pages.len());
-            (!sections.is_empty(), pages)
-        };
+        let notebook = !self.notebook.borrow().is_empty();
         let tabs = notebook && self.show_tabs.get();
         self.ruler.set_visible(!notebook && self.show_ruler.get());
         self.tabs.set_visible(tabs);
-        let side = tabs && pages > 1;
-        // With page tabs shown, the section tabs start over the page, not
-        // over the page tabs.
-        self.tab_row.set_margin_start(if side { SIDEBAR } else { 0 });
+        let side = notebook && self.show_pages.get();
+        // With the sidebar shown, the section tabs start where the page does,
+        // and the space above the sidebar holds the Table of Contents tab.
+        self.toc_slot.set_visible(side);
         if side != self.sidebar.is_visible() {
             self.sidebar.set_visible(side);
             self.fit_sidebar(side);
@@ -3082,7 +3218,9 @@ impl App {
     }
     /// Section tabs along the top, each with its OneNote colour.
     fn build_tabs(self: &Rc<Self>) {
+        // A tooltip still showing for a tab that goes would outlive it.
         while let Some(c) = self.tab_row.first_child() {
+            c.set_has_tooltip(false);
             self.tab_row.remove(&c);
         }
         for (i, s) in self.notebook.borrow().iter().enumerate() {
@@ -3103,7 +3241,9 @@ impl App {
                 });
                 content.append(&swatch);
             }
-            let label = gtk::Label::new(Some(&s.name));
+            // The tab shows the section's own name; its groups or folders
+            // show with it when the pointer rests on the tab.
+            let label = gtk::Label::new(Some(crate::tabs::short_name(&s.name)));
             label.set_ellipsize(pango::EllipsizeMode::End);
             label.set_max_width_chars(28);
             content.append(&label);
@@ -3112,6 +3252,7 @@ impl App {
             b.add_css_class("wordpad-tab");
             b.set_focus_on_click(false);
             b.set_tooltip_text(Some(&s.name));
+            self.on_rename(&b, Renaming::Section(i), true);
             if i == self.section.get() {
                 b.add_css_class("active");
             }
@@ -3124,13 +3265,20 @@ impl App {
             self.tab_row.append(&b);
         }
     }
-    /// Page tabs on the left, for the current section.
+    /// Page tabs on the left, for the current section, or the Table of
+    /// Contents while it is open.
     fn build_pages(self: &Rc<Self>) {
+        // A tooltip still showing for a tab that goes would outlive it.
         while let Some(c) = self.page_list.first_child() {
+            c.set_has_tooltip(false);
             self.page_list.remove(&c);
         }
+        if self.toc_open.get() {
+            return self.build_toc();
+        }
+        let shown = self.section.get();
         let sections = self.notebook.borrow();
-        let Some(section) = sections.get(self.section.get()) else { return };
+        let Some(section) = sections.get(shown) else { return };
         for (i, p) in section.pages.iter().enumerate() {
             let label = gtk::Label::new(Some(&p.title));
             label.set_ellipsize(pango::EllipsizeMode::End);
@@ -3153,8 +3301,368 @@ impl App {
                     a.show_page(i);
                 }
             });
+            b.set_widget_name(&format!("page:{shown}:{i}"));
+            self.on_rename(&b, Renaming::Page(shown, i), false);
             self.page_list.append(&b);
         }
+    }
+    /// The Table of Contents: every section and page as a tree, like a
+    /// vault's folders in Obsidian. Folders open and close; a page opens.
+    fn build_toc(self: &Rc<Self>) {
+        let sections = self.notebook.borrow();
+        let shown = (self.section.get(), sections.get(self.section.get()).map_or(0, |s| s.current));
+        let input: Vec<(&str, Vec<(&str, i32)>)> = sections
+            .iter()
+            .map(|s| (s.name.as_str(), s.pages.iter().map(|p| (p.title.as_str(), p.level)).collect()))
+            .collect();
+        let rows = crate::tabs::rows(&input, &self.toc_folders.borrow());
+        drop(input);
+        for row in rows {
+            let content = hbox(4);
+            content.set_margin_start(row.depth as i32 * 14);
+            let b = gtk::Button::new();
+            b.add_css_class("wordpad-toc-row");
+            b.set_focus_on_click(false);
+            b.set_tooltip_text(Some(&row.label));
+            let me = Rc::downgrade(self);
+            match row.kind {
+                crate::tabs::RowKind::Folder { key, open, section } => {
+                    content.append(&super::icons::new(if open { "pan-down" } else { "pan-end" }, 16));
+                    b.connect_clicked(move |_| {
+                        if let Some(a) = me.upgrade() {
+                            {
+                                let mut folders = a.toc_folders.borrow_mut();
+                                if !folders.remove(&key) {
+                                    folders.insert(key.clone());
+                                }
+                            }
+                            a.build_pages();
+                        }
+                    });
+                    // Its right-click menu renames the folder's section.
+                    b.set_widget_name(&section.map_or_else(|| "dir".to_owned(), |i| format!("sec:{i}")));
+                }
+                crate::tabs::RowKind::Page { section, page } => {
+                    // Pages line up with the names of folders beside them.
+                    let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    gap.set_size_request(16, -1);
+                    content.append(&gap);
+                    if (section, page) == shown {
+                        b.add_css_class("active");
+                    }
+                    b.set_widget_name(&format!("toc:{section}:{page}"));
+                    if sections[section].pages[page].level > 1 {
+                        b.add_css_class("subpage");
+                    }
+                    b.connect_clicked(move |_| {
+                        if let Some(a) = me.upgrade() {
+                            a.go_to(section, page);
+                        }
+                    });
+                    self.on_rename(&b, Renaming::Page(section, page), false);
+                }
+            }
+            let label = gtk::Label::new(Some(&row.label));
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_xalign(0.);
+            content.append(&label);
+            b.set_child(Some(&content));
+            self.page_list.append(&b);
+        }
+    }
+    /// Moves the Table of Contents' highlight to the page shown.
+    fn mark_toc(&self) {
+        let shown = {
+            let sections = self.notebook.borrow();
+            let i = self.section.get();
+            format!("toc:{i}:{}", sections.get(i).map_or(0, |s| s.current))
+        };
+        let mut c = self.page_list.first_child();
+        while let Some(w) = c {
+            if w.widget_name() == shown {
+                w.add_css_class("active");
+            } else {
+                w.remove_css_class("active");
+            }
+            c = w.next_sibling();
+        }
+    }
+    /// Shows or hides the Table of Contents in the sidebar.
+    fn set_toc(self: &Rc<Self>, open: bool) {
+        if open == self.toc_open.get() {
+            return;
+        }
+        self.toc_open.set(open);
+        if open {
+            // Open the folders down to the page shown.
+            if let Some(name) = self.notebook.borrow().get(self.section.get()).map(|s| s.name.clone()) {
+                self.toc_folders.borrow_mut().extend(crate::tabs::path_keys(&name));
+            }
+            self.toc_button.add_css_class("active");
+        } else {
+            self.toc_button.remove_css_class("active");
+        }
+        self.build_pages();
+    }
+    /// Opens page `page` of section `section`.
+    fn go_to(self: &Rc<Self>, section: usize, page: usize) {
+        if section == self.section.get() {
+            self.show_page(page);
+        } else {
+            if let Some(s) = self.notebook.borrow_mut().get_mut(section) {
+                s.current = page;
+            }
+            self.show_section(section);
+        }
+    }
+    /// A double click on a tab renames it, and so does a right click on a
+    /// section tab with `right`; in the sidebar, a right click opens its menu.
+    fn on_rename(self: &Rc<Self>, widget: &gtk::Button, what: Renaming, right: bool) {
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let me = Rc::downgrade(self);
+        let anchor = widget.downgrade();
+        click.connect_pressed(move |g, n, _, _| {
+            let button = g.current_button();
+            if !((right && button == 3) || (button == 1 && n == 2)) {
+                return;
+            }
+            if let (Some(a), Some(anchor)) = (me.upgrade(), anchor.upgrade()) {
+                a.rename_prompt(&anchor, what);
+            }
+        });
+        widget.add_controller(click);
+    }
+    /// The sidebar's menu at (x, y): new pages after the page there, or at
+    /// the end of the section, and renaming the page or section there.
+    fn sidebar_menu(self: &Rc<Self>, x: f64, y: f64) {
+        // The page tab or tree row under the pointer, if any.
+        let mut hit = self.sidebar.pick(x, y, gtk::PickFlags::DEFAULT);
+        let mut row: Option<(gtk::Button, String)> = None;
+        while let Some(w) = hit {
+            if w == *self.sidebar.upcast_ref::<gtk::Widget>() {
+                break;
+            }
+            let name = w.widget_name().to_string();
+            if let (true, Ok(b)) = (name.contains(':') || name == "dir", w.clone().downcast::<gtk::Button>()) {
+                row = Some((b, name));
+                break;
+            }
+            hit = w.parent();
+        }
+        let parse = |v: &str| v.parse::<usize>().ok();
+        let shown = self.section.get();
+        let me = self.weak();
+        let run = move |f: Box<dyn Fn(&Rc<App>)>| {
+            let me = me.clone();
+            move || {
+                if let Some(a) = me.upgrade() {
+                    f(&a);
+                }
+            }
+        };
+        let new_page = |si: usize, after: Option<usize>, sub: bool| {
+            run(Box::new(move |a: &Rc<App>| a.add_page(si, after, sub)))
+        };
+        let mut rows = vec![];
+        match row.as_ref().map(|(b, n)| (b.clone(), n.split(':').map(str::to_owned).collect::<Vec<_>>())) {
+            Some((b, parts)) if parts.len() == 3 && (parts[0] == "page" || parts[0] == "toc") => {
+                let (Some(si), Some(pi)) = (parse(&parts[1]), parse(&parts[2])) else { return };
+                rows.push(item("New page", Icon::Named("document-new-symbolic"), new_page(si, Some(pi), false)));
+                rows.push(item("New subpage", Icon::Named("list-add-symbolic"), new_page(si, Some(pi), true)));
+                rows.push(Entry::Line);
+                let anchor = b.downgrade();
+                rows.push(item(
+                    "Rename page",
+                    Icon::Named("document-edit-symbolic"),
+                    run(Box::new(move |a: &Rc<App>| {
+                        if let Some(b) = anchor.upgrade() {
+                            a.rename_prompt(&b, Renaming::Page(si, pi));
+                        }
+                    })),
+                ));
+            }
+            Some((b, parts)) if parts.len() == 2 && parts[0] == "sec" => {
+                let Some(si) = parse(&parts[1]) else { return };
+                rows.push(item("New page", Icon::Named("document-new-symbolic"), new_page(si, None, false)));
+                rows.push(Entry::Line);
+                let anchor = b.downgrade();
+                rows.push(item(
+                    "Rename section",
+                    Icon::Named("document-edit-symbolic"),
+                    run(Box::new(move |a: &Rc<App>| {
+                        if let Some(b) = anchor.upgrade() {
+                            a.rename_prompt(&b, Renaming::Section(si));
+                        }
+                    })),
+                ));
+            }
+            // A folder with no notes of its own holds no pages.
+            Some(_) => return,
+            None => rows.push(item("New page", Icon::Named("document-new-symbolic"), new_page(shown, None, false))),
+        }
+        menus::popup(&self.sidebar, rows, Some((x, y)), false);
+    }
+    /// Adds an empty page to section `si`, after page `after` (past its
+    /// subpages), or as its subpage with `sub`, or at the end. The page opens
+    /// and its name is asked for.
+    fn add_page(self: &Rc<Self>, si: usize, after: Option<usize>, sub: bool) {
+        let root = self.vault.borrow().clone();
+        let at = {
+            let mut sections = self.notebook.borrow_mut();
+            let Some(s) = sections.get_mut(si) else { return };
+            let levels: Vec<i32> = s.pages.iter().map(|p| p.level).collect();
+            let titles: Vec<&str> = s.pages.iter().map(|p| p.title.as_str()).collect();
+            // In a vault the page is a new note beside the section's others.
+            let folder = s.pages.iter().find_map(|p| p.note.as_ref()?.path.parent());
+            let new = crate::tabs::new_page(&levels, &titles, after, sub, root.as_deref().map(|r| (r, folder)));
+            let at = new.at;
+            s.pages.insert(
+                at,
+                NotePage {
+                    title: new.title,
+                    level: new.level,
+                    blocks: new.blocks,
+                    editor: None,
+                    note: new.note,
+                    retitled: true,
+                },
+            );
+            if s.current >= at && s.pages.len() > 1 {
+                s.current += 1;
+            }
+            at
+        };
+        self.renamed.set(true);
+        self.go_to(si, at);
+        self.build_pages();
+        self.update();
+        // Ask for the name once the new tab has its place.
+        let me = self.weak();
+        glib::idle_add_local_once(move || {
+            let Some(a) = me.upgrade() else { return };
+            let names = [format!("page:{si}:{at}"), format!("toc:{si}:{at}")];
+            let mut c = a.page_list.first_child();
+            while let Some(w) = c {
+                if names.iter().any(|n| w.widget_name() == n.as_str()) {
+                    if let Ok(b) = w.clone().downcast::<gtk::Button>() {
+                        a.rename_prompt(&b, Renaming::Page(si, at));
+                    }
+                    return;
+                }
+                c = w.next_sibling();
+            }
+        });
+    }
+    /// Asks for a new name for a section or page, beside its tab.
+    fn rename_prompt(self: &Rc<Self>, anchor: &gtk::Button, what: Renaming) {
+        let (heading, current) = {
+            let sections = self.notebook.borrow();
+            match what {
+                Renaming::Section(i) => {
+                    let Some(s) = sections.get(i) else { return };
+                    ("Rename section", crate::tabs::short_name(&s.name).to_owned())
+                }
+                Renaming::Page(si, pi) => {
+                    let Some(p) = sections.get(si).and_then(|s| s.pages.get(pi)) else { return };
+                    ("Rename page", p.title.clone())
+                }
+            }
+        };
+        let pop = gtk::Popover::new();
+        pop.add_css_class("wordpad-menu");
+        pop.set_parent(anchor);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        body.set_margin_top(6);
+        body.set_margin_bottom(6);
+        body.set_margin_start(6);
+        body.set_margin_end(6);
+        let title = gtk::Label::new(Some(heading));
+        title.set_xalign(0.);
+        body.append(&title);
+        let entry = gtk::Entry::new();
+        entry.set_text(&current);
+        entry.set_width_chars(26);
+        body.append(&entry);
+        pop.set_child(Some(&body));
+        let me = Rc::downgrade(self);
+        let popover = pop.downgrade();
+        entry.connect_activate(move |e| {
+            let typed = e.text().to_string();
+            if let Some(p) = popover.upgrade() {
+                p.popdown();
+            }
+            let me = me.clone();
+            // The tabs are made again after the popover has gone.
+            glib::idle_add_local_once(move || {
+                if let Some(a) = me.upgrade() {
+                    a.apply_rename(what, &typed);
+                }
+            });
+        });
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+    /// Renames a section (keeping its groups) or a page, and the page's title
+    /// line with it. The names are saved with the notebook.
+    fn apply_rename(self: &Rc<Self>, what: Renaming, typed: &str) {
+        let Some(name) = crate::tabs::clean_name(typed) else { return };
+        match what {
+            Renaming::Section(i) => {
+                // A vault's own folder is not renamed from inside it.
+                let root = self.vault.borrow().clone();
+                let is_root = root.is_some_and(|root| {
+                    self.notebook.borrow().get(i).is_some_and(|s| {
+                        s.pages.iter().filter_map(|p| p.note.as_ref()).any(|n| n.path.parent() == Some(root.as_path()))
+                    })
+                });
+                if is_root {
+                    self.message("This section is the vault's own folder. Rename the vault's folder in your file manager.");
+                    return;
+                }
+                let changed = {
+                    let mut sections = self.notebook.borrow_mut();
+                    let mut names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
+                    let changed = crate::tabs::rename_section(&mut names, i, &name);
+                    if changed.is_some() {
+                        for (s, n) in sections.iter_mut().zip(names) {
+                            s.name = n;
+                        }
+                    }
+                    changed
+                };
+                let Some((old, new)) = changed else { return };
+                crate::tabs::move_open_folders(&mut self.toc_folders.borrow_mut(), &old, &new);
+                self.build_tabs();
+            }
+            Renaming::Page(si, pi) => {
+                let (old, editor) = {
+                    let mut sections = self.notebook.borrow_mut();
+                    let Some(p) = sections.get_mut(si).and_then(|s| s.pages.get_mut(pi)) else { return };
+                    if p.title == name {
+                        return;
+                    }
+                    let old = std::mem::replace(&mut p.title, name.clone());
+                    if p.editor.is_none() && crate::tabs::retitle(&mut p.blocks, &old, &name) {
+                        p.retitled = true;
+                    }
+                    (old, p.editor.clone())
+                };
+                if let Some(e) = editor {
+                    e.retitle(&old, &name);
+                }
+            }
+        }
+        self.renamed.set(true);
+        self.build_pages();
+        self.update();
+        self.active().view.grab_focus();
     }
     fn mark_active(list: &gtk::Box, index: usize) {
         let mut c = list.first_child();
@@ -3177,10 +3685,13 @@ impl App {
             if let Some(e) = &p.editor {
                 return Some(e.clone());
             }
-            Editor::new(Content::Document(p.blocks.clone())).map(|e| {
+            Editor::new(Content::Document(p.blocks.clone())).inspect(|e| {
                 e.set_free_pictures(true);
+                // A page renamed before it was opened still needs saving.
+                if std::mem::take(&mut p.retitled) {
+                    e.set_dirty(true);
+                }
                 p.editor = Some(e.clone());
-                e
             })
         };
         match made {
@@ -3200,7 +3711,22 @@ impl App {
         self.section.set(i);
         self.attach(e);
         Self::mark_active(&self.tab_row, i);
-        self.build_pages();
+        // The tree opens down to the section; if it was open already, only
+        // the highlight moves, so a double click on a row still renames it.
+        let mut opened = false;
+        if self.toc_open.get() {
+            if let Some(name) = self.notebook.borrow().get(i).map(|s| s.name.clone()) {
+                let mut folders = self.toc_folders.borrow_mut();
+                for key in crate::tabs::path_keys(&name) {
+                    opened |= folders.insert(key);
+                }
+            }
+        }
+        if self.toc_open.get() && !opened {
+            self.mark_toc();
+        } else {
+            self.build_pages();
+        }
         self.show_bars();
         self.update();
     }
@@ -3214,7 +3740,11 @@ impl App {
             s.current = i;
         }
         self.attach(e);
-        Self::mark_active(&self.page_list, i);
+        if self.toc_open.get() {
+            self.mark_toc();
+        } else {
+            Self::mark_active(&self.page_list, i);
+        }
         self.update();
     }
     fn step_page(self: &Rc<Self>, forward: bool) {

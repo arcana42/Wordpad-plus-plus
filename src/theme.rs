@@ -8,7 +8,8 @@ use windows_sys::Win32::{
 pub unsafe fn apply(app: &App, edit: HWND) {
     let owner = app.hwnd;
     let dark = app.dark.get();
-    let on = (!dark || app.caption.get().foreground == 0xffffff) as i32;
+    // Both looks have dark chrome: the sapphire one and the glassy black one.
+    let on = 1i32;
     DwmSetWindowAttribute(
         owner,
         DWMWA_USE_IMMERSIVE_DARK_MODE as _,

@@ -27,6 +27,23 @@ pub struct Note {
     pub pictures: HashMap<[u8; 16], String>,
 }
 
+/// How a task list item's box shows in the editor.
+const TASK_DONE: &str = "\u{2611} ";
+const TASK_OPEN: &str = "\u{2610} ";
+
+/// The note file for a new page in `folder`, named after its title; it is
+/// written when the vault is saved.
+pub fn new_note(folder: &Path, title: &str) -> Note {
+    let stem = safe_name(title);
+    let mut path = folder.join(format!("{stem}.md"));
+    let mut n = 2;
+    while path.exists() {
+        path = folder.join(format!("{stem} {n}.md"));
+        n += 1;
+    }
+    Note { path, front: None, pictures: HashMap::new() }
+}
+
 /// The vault holding `path`: the folder itself or the nearest folder above
 /// a note that has an .obsidian folder.
 pub fn vault_of(path: &Path) -> Option<PathBuf> {
@@ -531,7 +548,9 @@ impl Reader<'_> {
                 p.layout.rule = 2;
                 self.blocks.push(Block::Para(p));
             }
-            Event::TaskListMarker(done) => self.text(if done { "[x] " } else { "[ ] " }),
+            // A task shows as a ticked or empty box; saving writes it back
+            // as "[x]" or "[ ]".
+            Event::TaskListMarker(done) => self.text(if done { TASK_DONE } else { TASK_OPEN }),
             Event::FootnoteReference(t) => self.text(&format!("[^{t}]")),
             Event::InlineMath(t) => self.text(&format!("${t}$")),
             Event::DisplayMath(t) => self.text(&format!("$${t}$$")),
@@ -724,7 +743,17 @@ impl Writer<'_> {
             } else {
                 self.out.push_str(&format!("{}. ", p.layout.list_start.max(1)));
             }
-            self.inline(&p.runs, false);
+            let mut runs = p.runs.clone();
+            if let Some(first) = runs.iter_mut().find(|r| !r.1.is_empty()) {
+                for (shown, task) in [(TASK_DONE, "[x] "), (TASK_OPEN, "[ ] ")] {
+                    if let Some(rest) = first.1.strip_prefix(shown) {
+                        self.out.push_str(task);
+                        first.1 = rest.to_owned();
+                        break;
+                    }
+                }
+            }
+            self.inline(&runs, false);
             self.out.push('\n');
             return Ok(());
         }
@@ -963,6 +992,62 @@ pub fn safe_name(name: &str) -> String {
     if s.is_empty() { "Untitled".into() } else { s }
 }
 
+/// Moves renamed sections' folders and renamed pages' note files in the
+/// vault at `root`, so they match their tabs. `sections` are each section's
+/// full name and its pages' titles with their notes, whose paths follow.
+/// The vault's own folder is never renamed. Returns how many moved.
+pub fn apply_renames(root: &Path, sections: &mut [(String, Vec<(String, &mut Note)>)]) -> Result<usize> {
+    let mut moved = 0;
+    // Folders first, outer ones before inner ones, so each inner folder is
+    // found where its outer folder went.
+    let mut order: Vec<usize> = (0..sections.len()).collect();
+    order.sort_by_key(|&i| sections[i].0.matches(crate::tabs::SEPARATOR).count());
+    for i in order {
+        let Some(dir) = sections[i].1.first().and_then(|(_, n)| n.path.parent()).map(Path::to_path_buf) else {
+            continue;
+        };
+        if dir == root || !dir.starts_with(root) {
+            continue;
+        }
+        let want = safe_name(crate::tabs::short_name(&sections[i].0));
+        if dir.file_name().is_some_and(|n| n.to_string_lossy() == want) {
+            continue;
+        }
+        let target = dir.with_file_name(&want);
+        if target.exists() {
+            return Err(format!("{} already exists.", target.display()));
+        }
+        std::fs::rename(&dir, &target).map_err(|e| format!("{}: {e}", dir.display()))?;
+        moved += 1;
+        for (_, pages) in sections.iter_mut() {
+            for (_, note) in pages.iter_mut() {
+                if let Ok(rest) = note.path.strip_prefix(&dir) {
+                    note.path = target.join(rest);
+                }
+            }
+        }
+    }
+    for (_, pages) in sections.iter_mut() {
+        for (title, note) in pages.iter_mut() {
+            let want = format!("{}.md", safe_name(title));
+            if note.path.file_name().is_some_and(|n| n.to_string_lossy() == want) {
+                continue;
+            }
+            let target = note.path.with_file_name(&want);
+            if target.exists() {
+                return Err(format!("{} already exists.", target.display()));
+            }
+            // A new page's note is not written yet: it is only named anew.
+            if note.path.exists() {
+                std::fs::rename(&note.path, &target).map_err(|e| format!("{}: {e}", note.path.display()))?;
+                moved += 1;
+            }
+            note.path = target;
+        }
+    }
+    Ok(moved)
+}
+
 /// Saves sections as a new vault in a folder named after `path`, which
 /// must not exist or be empty. Returns the vault's folder.
 pub fn save_vault(path: &Path, sections: &[Section]) -> Result<PathBuf> {
@@ -1044,6 +1129,19 @@ mod tests {
     }
 
     #[test]
+    fn tasks_show_as_boxes_and_save_as_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Todo.md");
+        let text = "# Todo\n\n- [x] Done thing\n- [ ] Open thing\n- Plain item\n";
+        let (blocks, note) = read_note(text, &path, dir.path(), &HashMap::new());
+        let t = texts(&blocks);
+        assert!(t.iter().any(|x| x == "\u{2611} Done thing"), "{t:?}");
+        assert!(t.iter().any(|x| x == "\u{2610} Open thing"), "{t:?}");
+        let out = write_note(&blocks, &note, dir.path()).unwrap();
+        assert!(out.contains("- [x] Done thing\n- [ ] Open thing\n- Plain item"), "{out}");
+    }
+
+    #[test]
     fn opens_a_vault() {
         let dir = vault();
         assert_eq!(vault_of(&dir.path().join("Projects/Plans.md")).as_deref(), Some(dir.path()));
@@ -1089,6 +1187,72 @@ mod tests {
         let md = write_note(blocks, &notes[0][0], dir.path()).unwrap();
         let (before, pic, after) = (md.find("Before").unwrap(), md.find("![[dot.png]]").unwrap(), md.find("After").unwrap());
         assert!(before < pic && md.rfind("![[dot.png]]").unwrap() < after, "{md}");
+    }
+
+    /// Renamed tabs move folders and notes in the vault when it is saved:
+    /// folders inside a renamed folder go with it, and the vault's own
+    /// folder stays.
+    #[test]
+    fn renamed_tabs_move_folders_and_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(root.join("Projects/Old")).unwrap();
+        for (file, text) in [("Start.md", "start"), ("Projects/Plan.md", "plan"), ("Projects/Old/Note.md", "note")] {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        let (sections, mut notes) = open_vault(root).unwrap();
+        let mut names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
+        let projects = names.iter().position(|n| n == "Projects").unwrap();
+        crate::tabs::rename_section(&mut names, projects, "Work").unwrap();
+        let mut list: Vec<(String, Vec<(String, &mut Note)>)> = sections
+            .iter()
+            .zip(names)
+            .zip(notes.iter_mut())
+            .map(|((s, name), notes)| {
+                let pages = s
+                    .pages
+                    .iter()
+                    .zip(notes.iter_mut())
+                    .map(|(p, n)| (if p.title == "Plan" { "Roadmap".to_string() } else { p.title.clone() }, n))
+                    .collect();
+                (name, pages)
+            })
+            .collect();
+        // The root section is the vault itself: renaming it moves nothing.
+        list[0].0 = "Renamed root".into();
+        assert_eq!(apply_renames(root, &mut list).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(root.join("Work/Roadmap.md")).unwrap(), "plan");
+        assert_eq!(std::fs::read_to_string(root.join("Work/Old/Note.md")).unwrap(), "note");
+        assert!(root.join("Start.md").is_file() && !root.join("Projects").exists());
+        // The notes now point where their files are.
+        let paths: Vec<PathBuf> = list.iter().flat_map(|(_, p)| p.iter().map(|(_, n)| n.path.clone())).collect();
+        assert!(paths.iter().all(|p| p.is_file()), "{paths:?}");
+        // Saving again moves nothing more.
+        assert_eq!(apply_renames(root, &mut list).unwrap(), 0);
+    }
+
+    #[test]
+    fn new_pages_get_note_files_named_after_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Projects")).unwrap();
+        std::fs::write(root.join("Projects/Plan.md"), "plan").unwrap();
+        std::fs::write(root.join("Projects/Untitled page.md"), "taken").unwrap();
+        let mut plan = Note { path: root.join("Projects/Plan.md"), front: None, pictures: HashMap::new() };
+        // A file of that name is there already, so the new note gets another.
+        let mut fresh = new_note(&root.join("Projects"), "Untitled page");
+        assert_eq!(fresh.path, root.join("Projects/Untitled page 2.md"));
+        assert!(!fresh.path.exists());
+        // Renamed before the first save, it moves with its folder and takes
+        // its title as its name, without a file to move.
+        let mut list = vec![(
+            "Work".to_owned(),
+            vec![("Plan".to_owned(), &mut plan), ("Budget".to_owned(), &mut fresh)],
+        )];
+        assert_eq!(apply_renames(root, &mut list).unwrap(), 1);
+        assert_eq!(fresh.path, root.join("Work/Budget.md"));
+        assert!(plan.path.is_file());
     }
 
     #[test]

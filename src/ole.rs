@@ -121,10 +121,9 @@ fn package_names(
                         .map(|a| a.value())
                 });
             (
-                if path.starts_with('/') {
-                    path[1..].into()
-                } else {
-                    format!("word/{path}")
+                match path.strip_prefix('/') {
+                    Some(absolute) => absolute.into(),
+                    None => format!("word/{path}"),
                 },
                 title,
             )

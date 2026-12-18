@@ -14,6 +14,11 @@ use std::{
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+/// Office Math, for equations.
+const MATH: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "http://purl.oclc.org/ooxml/officeDocument/math",
+];
 const STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -547,6 +552,78 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
 }
 
+/// An Office Math element's name, or "" for any other element.
+fn math_tag<'a>(n: Node<'a, '_>) -> &'a str {
+    match n.tag_name().namespace() {
+        Some(ns) if MATH.contains(&ns) => n.tag_name().name(),
+        _ => "",
+    }
+}
+/// An equation as a line of text: x², a/b, √x, ∑ with its limits. Wordpad
+/// has no equation editor, so this keeps what an equation says.
+fn linear_math(n: Node) -> String {
+    let part = |name: &str| n.children().find(|c| math_tag(*c) == name).map(linear_math).unwrap_or_default();
+    let prop = |props: &str, name: &str| {
+        n.children()
+            .find(|c| math_tag(*c) == props)
+            .and_then(|p| p.children().find(|c| math_tag(*c) == name))
+            .and_then(|c| c.attributes().find(|a| a.name() == "val").map(|a| a.value().to_owned()))
+    };
+    // Grouped when more than one character, so "a+b/c" reads right.
+    let group = |s: String| if s.chars().count() > 1 { format!("({s})") } else { s };
+    let script = |s: &str, sup: bool| {
+        let map = |c: char| {
+            let (from, to) = if sup {
+                ("0123456789+-=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ")
+            } else {
+                ("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
+            };
+            from.chars().position(|f| f == c).and_then(|i| to.chars().nth(i))
+        };
+        match s.chars().map(map).collect::<Option<String>>() {
+            Some(small) if !s.is_empty() => small,
+            _ if s.is_empty() => String::new(),
+            _ => format!("{}{}", if sup { "^" } else { "_" }, group(s.to_owned())),
+        }
+    };
+    match math_tag(n) {
+        "t" => n.text().unwrap_or_default().to_owned(),
+        "sSup" => format!("{}{}", part("e"), script(&part("sup"), true)),
+        "sSub" => format!("{}{}", part("e"), script(&part("sub"), false)),
+        "sSubSup" => format!("{}{}{}", part("e"), script(&part("sub"), false), script(&part("sup"), true)),
+        "f" => format!("{}/{}", group(part("num")), group(part("den"))),
+        "rad" => {
+            let degree = part("deg");
+            let sign = match degree.as_str() {
+                "" | "2" => "√",
+                "3" => "∛",
+                "4" => "∜",
+                _ => "√",
+            };
+            let lead = if matches!(degree.as_str(), "" | "2" | "3" | "4") { String::new() } else { script(&degree, true) };
+            format!("{lead}{sign}{}", group(part("e")))
+        }
+        "nary" => {
+            let sign = prop("naryPr", "chr").unwrap_or_else(|| "∫".into());
+            format!("{sign}{}{} {}", script(&part("sub"), false), script(&part("sup"), true), part("e"))
+        }
+        "d" => {
+            let open = prop("dPr", "begChr").unwrap_or_else(|| "(".into());
+            let close = prop("dPr", "endChr").unwrap_or_else(|| ")".into());
+            let sep = prop("dPr", "sepChr").unwrap_or_else(|| "|".into());
+            let inside: Vec<String> = n.children().filter(|c| math_tag(*c) == "e").map(linear_math).collect();
+            format!("{open}{}{close}", inside.join(&sep))
+        }
+        "acc" => format!("{}{}", part("e"), prop("accPr", "chr").unwrap_or_else(|| "\u{302}".into())),
+        "bar" => format!("{}\u{305}", part("e")),
+        "func" => format!("{} {}", part("fName"), part("e")),
+        "limLow" => format!("{}{}", part("e"), script(&part("lim"), false)),
+        "limUpp" => format!("{}{}", part("e"), script(&part("lim"), true)),
+        // Properties hold no text.
+        name if name.ends_with("Pr") => String::new(),
+        _ => n.children().map(linear_math).collect(),
+    }
+}
 fn word(n: Node) -> bool {
     matches!(n.tag_name().namespace(), Some(W | STRICT))
 }
@@ -984,13 +1061,26 @@ impl<'a> Styles<'a> {
         let mut cached = false;
         for run in n
             .descendants()
-            .filter(|r| tag(*r) == "r" || margin && tag(*r) == "fldSimple")
+            .filter(|r| tag(*r) == "r" || margin && tag(*r) == "fldSimple" || math_tag(*r) == "oMath")
         {
             if run
                 .ancestors()
+                .skip(1)
                 .take_while(|a| *a != n)
-                .any(|a| matches!(tag(a), "del" | "moveFrom" | "p" | "drawing" | "pict"))
+                // Ruby's reading ("rt") is left out: its base text is the word.
+                .any(|a| matches!(tag(a), "del" | "moveFrom" | "p" | "drawing" | "pict" | "rt") || math_tag(a) == "oMath")
             {
+                continue;
+            }
+            // An equation reads as a line of italic math text.
+            if math_tag(run) == "oMath" {
+                let line = linear_math(run);
+                if !line.is_empty() {
+                    let mut f = font.clone();
+                    f.face = "Cambria Math".into();
+                    f.effects |= 2;
+                    p.runs.push((f, line));
+                }
                 continue;
             }
             if tag(run) == "fldSimple" {
@@ -1123,7 +1213,7 @@ impl<'a> Styles<'a> {
         depth: u8,
         counts: &mut Counters,
     ) -> Result<crate::odt::Table> {
-        if depth > 8 {
+        if depth > MAX_NESTING {
             return Err("Tables can be nested up to eight levels.".into());
         }
         let props = child(n, "tblPr");
@@ -1159,12 +1249,7 @@ impl<'a> Styles<'a> {
                         continue;
                     }
                     if tag(c) == "tbl" {
-                        paras.push(crate::layout::nested(self.table(
-                            c,
-                            media,
-                            depth + 1,
-                            counts,
-                        )?));
+                        paras.push(crate::layout::nested(self.table(c, media, depth + 1, counts)?));
                     } else {
                         let mut p = self.paragraph(c, media, counts);
                         // Word's table style overrides document default after-
@@ -1338,6 +1423,71 @@ fn drawing(anchor: Node) -> Option<crate::layout::Drawing> {
             .unwrap_or(0),
         paragraphs: anchor.descendants().filter(|n| tag(*n) == "p").count(),
     })
+}
+/// Gives the main document part its usual name, word/document.xml, when the
+/// package keeps it elsewhere (its relationships say where), so every reader
+/// and writer finds it. Other packages come back unchanged.
+/// How deep tables may be nested. Real documents stay well inside this;
+/// files nested deeper are refused rather than read at great cost.
+const MAX_NESTING: u8 = 8;
+
+pub fn standard_names(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let Ok(mut zip) = ZipArchive::new(Cursor::new(&bytes[..])) else { return Ok(bytes) };
+    if zip.index_for_name("word/document.xml").is_some() {
+        return Ok(bytes);
+    }
+    let mut read = |name: &str| -> Option<String> {
+        let mut text = String::new();
+        zip.by_name(name).ok()?.take(LIMIT as u64).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let Some(rels) = read("_rels/.rels") else { return Ok(bytes) };
+    let types = read("[Content_Types].xml").unwrap_or_default();
+    let tree = parse(&rels)?;
+    let Some(target) = tree
+        .descendants()
+        .filter(|n| n.tag_name().name() == "Relationship")
+        .find(|n| n.attribute("Type").is_some_and(|t| t.ends_with("/officeDocument")))
+        .and_then(|n| n.attribute("Target"))
+        .map(|t| t.trim_start_matches('/').to_owned())
+    else {
+        return Ok(bytes);
+    };
+    if zip.index_for_name(&target).is_none() {
+        return Ok(bytes);
+    }
+    let (dir, file) = target.rsplit_once('/').unwrap_or(("", &target));
+    let old_rels = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..zip.len() {
+        let item = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+        let name = item.name().to_owned();
+        let renamed = if name == target {
+            "word/document.xml".to_owned()
+        } else if name == old_rels {
+            "word/_rels/document.xml.rels".to_owned()
+        } else {
+            name.clone()
+        };
+        // The two lists that name the main part are written anew.
+        let rewritten = match name.as_str() {
+            "_rels/.rels" => Some(rels.replace(&format!("\"/{target}\""), "\"/word/document.xml\"").replace(
+                &format!("\"{target}\""),
+                "\"word/document.xml\"",
+            )),
+            "[Content_Types].xml" => Some(types.replace(&format!("\"/{target}\""), "\"/word/document.xml\"")),
+            _ => None,
+        };
+        match rewritten {
+            Some(text) => {
+                drop(item);
+                out.start_file(renamed, SimpleFileOptions::default()).map_err(|e| e.to_string())?;
+                out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            }
+            None => out.raw_copy_file_rename(item, renamed).map_err(|e| e.to_string())?,
+        }
+    }
+    Ok(out.finish().map_err(|e| e.to_string())?.into_inner())
 }
 pub fn decode(bytes: &[u8]) -> Result<Text> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
@@ -1518,6 +1668,7 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
     };
     let mut counts = Counters::default();
     let mut page_break = false;
+    let mut drop_cap: Option<Paragraph> = None;
     for n in body
         .descendants()
         .filter(|n| matches!(tag(*n), "p" | "tbl"))
@@ -1535,10 +1686,40 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
         if skip {
             continue;
         }
+        // A drop cap is a frame holding the first letter of the paragraph
+        // after it; the letter goes back into that paragraph, at its size.
+        let drops = tag(n) == "p"
+            && child(n, "pPr")
+                .and_then(|p| child(p, "framePr"))
+                .is_some_and(|f| matches!(attr(f, "dropCap"), Some("drop" | "margin")));
+        if drops {
+            drop_cap = Some(styles.paragraph(n, &media, &mut counts));
+            continue;
+        }
+        if tag(n) == "tbl" {
+            // A letter with no paragraph to join stays on its own.
+            if let Some(cap) = drop_cap.take() {
+                text.push(Block::Para(cap));
+            }
+        }
         text.push(if tag(n) == "tbl" {
             Block::Table(styles.table(n, &media, 1, &mut counts)?)
         } else {
-            Block::Para(styles.paragraph(n, &media, &mut counts))
+            let mut p = styles.paragraph(n, &media, &mut counts);
+            if let Some(cap) = drop_cap.take() {
+                let size = p.runs.first().map(|(f, _)| f.size);
+                let mut runs: Vec<_> = cap
+                    .runs
+                    .into_iter()
+                    .map(|(mut f, s)| {
+                        f.size = size.unwrap_or(f.size);
+                        (f, s)
+                    })
+                    .collect();
+                runs.append(&mut p.runs);
+                p.runs = runs;
+            }
+            Block::Para(p)
         });
         if tag(n) == "p" {
             if let Some(Block::Para(p)) = text.last_mut() {
@@ -1619,6 +1800,9 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
             start = text.len();
         }
     }
+    if let Some(cap) = drop_cap {
+        text.push(Block::Para(cap));
+    }
     if text.is_empty() && child(body, "sectPr").is_some() {
         text.push(Block::Para(Paragraph::default()));
     }
@@ -1631,6 +1815,73 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equations_ruby_and_drop_caps_read_as_text() {
+        let m = MATH[0];
+        let body = format!(
+            r#"<w:document xmlns:w="{W}" xmlns:m="{m}"><w:body>
+            <w:p><w:r><w:t xml:space="preserve">a </w:t></w:r><m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t>+</m:t></m:r><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>n+1</m:t></m:r></m:den></m:f><m:r><m:t>+</m:t></m:r><m:rad><m:deg/><m:e><m:r><m:t>y</m:t></m:r></m:e></m:rad></m:oMath><w:r><w:t xml:space="preserve"> b</w:t></w:r></w:p>
+            <w:p><w:r><w:t xml:space="preserve">Read </w:t></w:r><w:r><w:ruby><w:rt><w:r><w:t>ji</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>Base</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p>
+            <w:p><w:pPr><w:framePr w:dropCap="drop" w:lines="3"/></w:pPr><w:r><w:rPr><w:sz w:val="120"/></w:rPr><w:t>D</w:t></w:r></w:p>
+            <w:p><w:r><w:t>rop cap.</w:t></w:r></w:p>
+            </w:body></w:document>"#
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+        let doc = decode(&zip.finish().unwrap().into_inner()).unwrap();
+        let lines: Vec<String> = doc
+            .iter()
+            .map(|b| match b {
+                Block::Para(p) => p.runs.iter().map(|r| r.1.as_str()).collect(),
+                Block::Table(_) => String::new(),
+            })
+            .collect();
+        assert_eq!(lines, ["a x²+1/(n+1)+√y b", "Read Base", "Drop cap."]);
+        let Block::Para(first) = &doc[0] else { panic!() };
+        assert_eq!(first.runs[1].0.face, "Cambria Math");
+        // The dropped letter takes the size of the text it starts.
+        let Block::Para(cap) = &doc[2] else { panic!() };
+        assert_eq!(cap.runs[0].0.size, cap.runs[1].0.size);
+    }
+
+    #[test]
+    fn a_main_part_kept_elsewhere_is_found() {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_owned(),
+            ),
+            // With a byte order mark, as some writers leave.
+            (
+                "_rels/.rels",
+                format!("\u{feff}<?xml version=\"1.0\"?><Relationships xmlns=\"{pkg}\"><Relationship Type=\"{rel}/officeDocument\" Target=\"/word/document2.xml\" Id=\"rId1\"/></Relationships>"),
+            ),
+            (
+                "word/document2.xml",
+                format!(r#"<w:document xmlns:w="{W}"><w:body><w:p><w:r><w:t>Found it</w:t></w:r></w:p></w:body></w:document>"#),
+            ),
+            ("word/_rels/document2.xml.rels", format!(r#"<Relationships xmlns="{pkg}"/>"#)),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let (content, package) = crate::files::decode(bytes, "docx").unwrap();
+        let crate::files::Content::Document(doc) = content else { panic!() };
+        let Block::Para(p) = &doc[0] else { panic!() };
+        assert_eq!(p.runs[0].1, "Found it");
+        // The package kept for saving uses the usual names throughout.
+        let mut kept = ZipArchive::new(Cursor::new(package.unwrap())).unwrap();
+        assert!(kept.by_name("word/_rels/document.xml.rels").is_ok());
+        let mut rels = String::new();
+        kept.by_name("_rels/.rels").unwrap().read_to_string(&mut rels).unwrap();
+        assert!(rels.contains("\"/word/document.xml\""), "{rels}");
+    }
 
     #[test]
     fn lists_continue_across_breaks_and_restart_independently() {

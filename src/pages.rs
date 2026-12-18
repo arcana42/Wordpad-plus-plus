@@ -1685,7 +1685,7 @@ pub fn paginate(c: &mut Canvas, doc: &odt::Text) -> Result<Vec<Sheet>> {
             fit_lines(
                 &mut flow,
                 area.bottom - top - reserve,
-                section.count as usize,
+                section.count,
             );
         } else if section.count > 1
             && flow

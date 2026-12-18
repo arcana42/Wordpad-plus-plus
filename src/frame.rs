@@ -62,6 +62,15 @@ pub const SECTION_FIRST: u16 = 3000;
 pub const SECTION_LAST: u16 = 3999;
 pub const PAGE_FIRST: u16 = 4000;
 pub const PAGE_LAST: u16 = 5999;
+/// The Table of Contents tab above the sidebar, its rows, and View → Sidebar.
+pub const TOC_TAB: u16 = 6000;
+pub const TOC_FIRST: u16 = 6001;
+pub const TOC_LAST: u16 = 7999;
+pub const SHOW_SIDEBAR: u16 = 8000;
+/// The sidebar's right-click menu.
+pub const NEW_PAGE: u16 = 8001;
+pub const NEW_SUBPAGE: u16 = 8002;
+pub const RENAME_TAB: u16 = 8003;
 pub const SCROLL_HERE: u16 = 350;
 pub const SCROLL_TOP: u16 = 351;
 pub const SCROLL_BOTTOM: u16 = 352;

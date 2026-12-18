@@ -1,6 +1,6 @@
 //! The Wordpad++ look: a sapphire title bar, ribbon, menus, dialogs and
-//! status bar around a white page, or charcoal in dark mode. Colors follow
-//! the Windows version.
+//! status bar around a white page, or glassy black around a charcoal page in
+//! dark mode. Colors follow the Windows version.
 use gtk::gdk;
 use std::cell::{Cell, RefCell};
 
@@ -28,17 +28,22 @@ pub const LIGHT: Palette = Palette {
     active: 0x19345f,
     field: 0x1a273a,
 };
+/// Glassy black, like OneNote and Notepad's title bar in dark mode: near
+/// black chrome with a soft sheen from the title bar down the ribbon.
 pub const DARK: Palette = Palette {
-    panel: 0x2c2c2c,
+    panel: 0x141414,
     paper: 0x1f1f1f,
-    ink: 0xfafafa,
-    dim: 0xd9d9d9,
-    line: 0x414141,
+    ink: 0xf5f5f5,
+    dim: 0xbdbdbd,
+    line: 0x2a2a2a,
     accent: 0x76caff,
-    hover: 0x414141,
-    active: 0x394954,
-    field: 0x202020,
+    hover: 0x2c2c2c,
+    active: 0x22333f,
+    field: 0x232323,
 };
+/// The sheen: the top of the title bar, where the title bar meets the
+/// ribbon, and the ribbon's foot, which is the panel color.
+pub const SHEEN: [u32; 3] = [0x262626, 0x1f1f1f, 0x141414];
 
 thread_local! {
     static DARK_MODE: Cell<bool> = const { Cell::new(false) };
@@ -132,16 +137,24 @@ const SHARED: &str = r#"
 {p} .wordpad-table-cell { border: 1px solid @cell-border; margin-right: -1px; margin-bottom: -1px; }
 {p} .wordpad-ruler { background: @panel; }
 {p} .wordpad-tab-strip { background: @panel; box-shadow: inset 0 -1px @line; }
-{p} .wordpad-tabs { padding: 5px 14px 0 14px; }
+{p} .wordpad-tabs { padding: 5px 14px 0 0; }
+{p} .wordpad-toc-slot { padding: 5px 8px 0 8px; }
+{p} .wordpad-toc-slot button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; opacity: 0; }
+{p} .wordpad-toc-slot button.wordpad-tab:hover { background: @hover; opacity: 1; }
+{p} .wordpad-toc-slot button.wordpad-tab.active { background: @paper; color: @text; border-color: @accent; opacity: 1; }
 {p} .wordpad-tabs button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; }
 {p} .wordpad-tabs button.wordpad-tab:hover { background: @hover; }
 {p} .wordpad-tabs button.wordpad-tab.active { background: @paper; color: @text; border-color: @accent; }
 {p} .wordpad-page-strip { background: @panel; box-shadow: inset -1px 0 @line; }
 {p} .wordpad-page-tabs { padding: 10px 0 10px 8px; }
-{p} .wordpad-page-tabs button.wordpad-page-tab { background: @field; color: @ink; border: 1px solid @line; border-right: none; border-radius: 6px 0 0 6px; box-shadow: none; padding: 4px 12px; min-height: 26px; font-size: 12px; }
+{p} .wordpad-page-tabs button.wordpad-page-tab { background: none; color: @ink; border: 1px solid transparent; border-right: none; border-radius: 6px 0 0 6px; box-shadow: none; padding: 4px 12px; min-height: 26px; font-size: 12px; }
 {p} .wordpad-page-tabs button.wordpad-page-tab:hover { background: @hover; }
 {p} .wordpad-page-tabs button.wordpad-page-tab.active { background: @paper; color: @text; border-color: @accent; }
 {p} .wordpad-page-tabs button.wordpad-page-tab.subpage { font-style: italic; }
+{p} .wordpad-page-tabs button.wordpad-toc-row { background: none; color: @ink; border: none; border-radius: 5px; box-shadow: none; padding: 3px 6px; min-height: 24px; font-size: 12px; margin-right: 8px; }
+{p} .wordpad-page-tabs button.wordpad-toc-row:hover { background: @hover; }
+{p} .wordpad-page-tabs button.wordpad-toc-row.active { background: @paper; color: @text; box-shadow: inset 2px 0 @accent; }
+{p} .wordpad-page-tabs button.wordpad-toc-row.subpage { font-style: italic; }
 
 {p} scrolledwindow.wordpad-scroll > scrollbar.vertical { background: @scroll-strip; border: none; min-width: 18px; }
 {p} scrolledwindow.wordpad-scroll > scrollbar.vertical slider { background: @scroll-thumb; min-width: 6px; border-radius: 6px; border: none; margin: 0 6px; }
@@ -181,11 +194,11 @@ fn css() -> String {
             ".wordpad.wordpad-dark",
             DARK,
             [
-                0x2c2c2c, 0x232323, 0xf5f5f5, 0xc5c5c5, 0x505050, 0x76caff, 0x394954,
+                0x1b1b1b, 0x161616, 0xf5f5f5, 0xbdbdbd, 0x333333, 0x76caff, 0x26343e,
             ],
             [
-                0x202020, 0xf5f5f5, 0x151515, 0xe8e8e8, 0xc2ccdc, 0x394351, 0x6d7a8d, 0x262626,
-                0x999999,
+                0x232323, 0xf5f5f5, 0x0c0c0c, 0xe8e8e8, 0xc2ccdc, 0x394351, 0x6d7a8d, 0x1a1a1a,
+                0x8a8a8a,
             ],
         ),
     ] {
@@ -222,6 +235,16 @@ fn css() -> String {
         }
         out.push_str(&block);
     }
+    // Dark mode's glass: the sheen runs down the title bar and the ribbon.
+    let [top, middle, foot] = SHEEN;
+    out.push_str(&format!(
+        ".wordpad.wordpad-dark headerbar.wordpad-titlebar {{ background: linear-gradient(to bottom, {}, {}); box-shadow: inset 0 1px rgba(255,255,255,0.05), inset 0 -1px transparent; }}\n\
+         .wordpad.wordpad-dark .wordpad-ribbon {{ background: linear-gradient(to bottom, {}, {}); }}\n",
+        hex(top),
+        hex(middle),
+        hex(middle),
+        hex(foot),
+    ));
     out
 }
 

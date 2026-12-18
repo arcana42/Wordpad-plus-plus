@@ -183,6 +183,7 @@ pub fn open(path: &Path) -> Result<(Content, Option<Vec<u8>>)> {
 pub(crate) fn decode(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8>>)> {
     match ext {
         "docx" | "odt" => {
+            let data = if ext == "docx" { crate::docx::standard_names(data)? } else { data };
             validate_package(&data, ext, false)?;
             let doc = if ext == "odt" {
                 crate::odt::decode(&data)

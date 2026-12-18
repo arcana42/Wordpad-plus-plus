@@ -189,8 +189,9 @@ impl Editor {
         let e = Self(h);
         tools::enable_storage(e);
         e.msg(WM_USER + 53, 0, 64 * 1024 * 1024); // EM_EXLIMITTEXT
+        // Regular Calibri: Wine's Rich Edit would otherwise start in bold.
         let mut fmt = Format {
-            mask: FACE | SIZE | COLOR,
+            mask: FACE | SIZE | COLOR | 15,
             height: 240,
             effects: COLOR,
             ..Default::default()
@@ -512,6 +513,25 @@ impl Editor {
         }
         self.msg(WM_USER + 71, 0, ptr(&p));
     }
+    /// Puts `title` in the page's title line, its first paragraph, if that
+    /// shows `old`, in the line's own formatting, as one step to undo.
+    pub unsafe fn retitle(self, old: &str, title: &str) -> bool {
+        let Ok(text) = self.raw_text() else { return false };
+        let end = text.iter().position(|&c| c == 13 || c == 11 || c == 0).unwrap_or(text.len());
+        if !String::from_utf16_lossy(&text[..end]).trim().eq_ignore_ascii_case(old.trim()) {
+            return false;
+        }
+        let mut sel = Range::default();
+        self.msg(WM_USER + 52, 0, mut_ptr(&mut sel));
+        self.msg(WM_USER + 55, 0, ptr(&Range { start: 0, end: end as i32 }));
+        // The new text takes the format of the line's first character.
+        self.msg(EM_REPLACESEL, 1, wide(title).as_ptr() as _);
+        // Keep the caret where it was, moved along with the text after it.
+        let delta = title.encode_utf16().count() as i32 - end as i32;
+        let shift = |v: i32| if v >= end as i32 { v + delta } else { v.min(end as i32 + delta) };
+        self.msg(WM_USER + 55, 0, ptr(&Range { start: shift(sel.start), end: shift(sel.end) }));
+        true
+    }
     pub unsafe fn replace_all(self, needle: &str, value: &str) -> usize {
         if needle.is_empty() {
             return 0;
@@ -741,7 +761,7 @@ impl Editor {
         }
         for (cell, props) in cells_out.iter_mut().zip(&cells) {
             let back = props.colors[4];
-            if back <= 0xffffff && back != 0xffffff {
+            if back < 0xffffff {
                 if let Some(p) = cell.first_mut() {
                     p.layout.cell_fill = Some(rgb(back));
                 }

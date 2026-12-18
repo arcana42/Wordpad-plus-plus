@@ -727,6 +727,31 @@ fn display_corpus() {
                             .filter_map(|c| c.first()?.layout.cell_fill)
                             .collect::<Vec<_>>()
                     };
+                    // Every word, tables included, to compare with what Rich
+                    // Edit gives back.
+                    fn words(d: &odt::Text) -> Vec<String> {
+                        fn para(p: &odt::Paragraph, out: &mut String) {
+                            for (_, s) in &p.runs {
+                                out.push_str(s);
+                            }
+                            if let Some(t) = &p.extra.nested {
+                                for p in t.rows.iter().flatten().flatten() {
+                                    out.push(' ');
+                                    para(p, out);
+                                }
+                            }
+                            out.push(' ');
+                        }
+                        let mut out = String::new();
+                        for b in d {
+                            match b {
+                                Block::Para(p) => para(p, &mut out),
+                                Block::Table(t) => t.rows.iter().flatten().flatten().for_each(|p| para(p, &mut out)),
+                            }
+                        }
+                        out.split_whitespace().map(str::to_owned).collect()
+                    }
+                    let read = words(doc);
                     let before = fills(doc);
                     objects.project(doc)?;
                     let editor = Editor::create(app.hwnd, content)?;
@@ -736,6 +761,18 @@ fn display_corpus() {
                     let Content::Document(doc) = app.capture(&extension(&path))? else {
                         unreachable!()
                     };
+                    let back = words(&doc);
+                    if back != read {
+                        let at = read.iter().zip(&back).position(|(a, b)| a != b).unwrap_or(read.len().min(back.len()));
+                        eprintln!(
+                            "TEXT CHANGE {} words, {} back; at {at}: {:?} / {:?}",
+                            read.len(),
+                            back.len(),
+                            read.get(at..(at + 4).min(read.len())),
+                            back.get(at..(at + 4).min(back.len())),
+                        );
+                        eprint!("{id} ");
+                    }
                     if before != fills(&doc) {
                         eprintln!("fill change {} to {}", before.len(), fills(&doc).len());
                         eprint!("{id} ");

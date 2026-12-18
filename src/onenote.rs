@@ -371,6 +371,12 @@ pub fn new_notebook() -> Vec<Section> {
     one_page("New section", "Untitled page", vec![Block::Para(Paragraph::default())])
 }
 
+/// An empty page made now: its title and date, and a line to type on.
+pub fn blank_page(title: &str) -> Page {
+    let mut s = one_page("", title, vec![Block::Para(Paragraph::default())]);
+    s.remove(0).pages.remove(0)
+}
+
 /// A notebook with one section holding one page, made now: `body` under the
 /// page's title and date. Ordinary documents are saved as OneNote this way.
 pub fn one_page(section: &str, title: &str, body: Vec<Block>) -> Vec<Section> {
