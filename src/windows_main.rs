@@ -22,6 +22,7 @@ mod package;
 mod pages;
 mod pdf;
 mod preserve;
+mod prefs;
 mod print;
 mod raster;
 mod recent;
@@ -60,7 +61,7 @@ use windows_sys::{
     },
 };
 
-/// The version shown to people: major and minor, as "0.5".
+/// Show just the major and minor version.
 fn version() -> String {
     let v = env!("CARGO_PKG_VERSION");
     v.splitn(3, '.').take(2).collect::<Vec<_>>().join(".")
@@ -184,8 +185,10 @@ struct App {
     popup: RefCell<Vec<(String, bool)>>,
 
     dark: Cell<bool>,
+    glass: Cell<Option<(i32, i32)>>,
     search: HWND,
     replace: HWND,
+    search_origin: Cell<HWND>,
     small_font: HFONT,
     path: RefCell<Option<PathBuf>>,
     objects: RefCell<layout::Objects>,
@@ -213,6 +216,8 @@ struct App {
     note: RefCell<String>,
     /// An open OneNote notebook: sections, with their pages.
     notebook: RefCell<Vec<ui::notebook::NoteSection>>,
+    areas: RefCell<Vec<ui::areas::Area>>,
+    placing_areas: Cell<bool>,
     /// The placed picture selected on the shown page, one being moved, and
     /// whether a change to the text is part of a placed picture's change.
     float_selected: Cell<Option<usize>>,
@@ -247,6 +252,7 @@ struct App {
 
 impl App {
     unsafe fn create(hwnd: HWND) -> files::Result<Box<Self>> {
+        let prefs = prefs::get();
         let editor = Editor::create(hwnd, Content::Plain(String::new()))?;
         let dpi = GetDpiForWindow(hwnd) as i32;
         let small_font = ui::font(14 * dpi / 96, 400, "Segoe UI");
@@ -277,8 +283,10 @@ impl App {
             rules: RefCell::default(),
             pictures: RefCell::default(),
 
-            dark: Cell::new(false),
+            dark: Cell::new(prefs.dark),
+            glass: Cell::new(None),
             search: field("Find text"),
+            search_origin: Cell::default(),
             replace: field("Replace with"),
             small_font,
             path: RefCell::default(),
@@ -296,16 +304,18 @@ impl App {
             autosave: autosave::AutoSave::new(),
             recent: RefCell::new(recent::Recent::load()),
             folded: Cell::new(false),
-            status: Cell::new(false),
-            scrollbar: Cell::new(false),
+            status: Cell::new(prefs.status),
+            scrollbar: Cell::new(prefs.scrollbar),
             wrap: Cell::new(WINDOW_WRAP),
             units: Cell::new(INCHES),
             wheel_delta: Cell::new(0),
-            ruler: Cell::new(false),
+            ruler: Cell::new(prefs.ruler),
             finding: Cell::default(),
             stats: RefCell::default(),
             note: RefCell::default(),
             notebook: RefCell::default(),
+            areas: RefCell::default(),
+            placing_areas: Cell::new(false),
             float_selected: Cell::new(None),
             float_drag: RefCell::default(),
             float_editing: Cell::new(false),
@@ -363,11 +373,18 @@ impl App {
     }
     unsafe fn update(&self) {
         self.refresh_rules();
-        let text = self
+        let mut text = self
             .edit
             .get()
             .visible_text()
             .unwrap_or_else(|_| window_text(self.edit.get().0));
+        for a in self.page_areas(self.edit.get().0) {
+            let note = window_text(a.editor.0);
+            if !note.is_empty() {
+                text.push('\r');
+                text.push_str(&note);
+            }
+        }
         let words = text.split_whitespace().count();
         let chars = text.chars().filter(|c| *c != '\r').count();
         *self.stats.borrow_mut() = format!(
@@ -399,10 +416,11 @@ impl App {
                 let pattern = if ext == "vault" { "*.*".to_string() } else { format!("*.{ext}") };
                 f += &format!("{name}\0{pattern}\0");
             }
+            f += "Markdown (*.md)\0*.md\0";
             f
         } else {
             format!(
-                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg;*.md\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Obsidian vault note (*.md)\0*.md\0"
+                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg;*.md\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Markdown and Obsidian notes (*.md)\0*.md\0"
             )
         });
         ofn.lpstrFilter = filter.as_ptr();
@@ -421,6 +439,7 @@ impl App {
                         "odt" => 2,
                         "rtf" => 3,
                         "txt" => 4,
+                        "md" => 9,
                         _ => 1,
                     };
                 }
@@ -459,6 +478,7 @@ impl App {
                 6 => w!("onetoc2"),
                 7 => w!("onepkg"),
                 8 => null(),
+                9 => w!("md"),
                 _ => w!("docx"),
             }
         };
@@ -490,7 +510,7 @@ impl App {
             path.set_extension(if pdf {
                 "pdf"
             } else {
-                ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg"]
+                ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg", "vault", "md"]
                     .get(ofn.nFilterIndex as usize - 1)
                     .copied()
                     .unwrap_or("docx")
@@ -545,6 +565,7 @@ impl App {
         });
         self.job.replace(Some(Job { task, path, worker }));
         EnableWindow(self.edit.get().0, 0);
+        for a in self.page_areas(self.edit.get().0) { EnableWindow(a.editor.0, 0); }
         SetTimer(self.hwnd, 1, 80, None);
         self.redraw();
     }
@@ -560,6 +581,7 @@ impl App {
         KillTimer(self.hwnd, 1);
         let Job { task, path, worker } = self.job.take().unwrap();
         EnableWindow(self.edit.get().0, 1);
+        for a in self.page_areas(self.edit.get().0) { EnableWindow(a.editor.0, 1); }
         let mut then = None;
         match worker
             .join()
@@ -713,7 +735,7 @@ impl App {
         }
         if extension(&path)=="rtf" && (self.objects.borrow().margins.is_some()||!self.objects.borrow().entries.is_empty())
             && self.message("RTF saves the continuous editing view. Headers, columns and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
-        let txt = extension(&path) == "txt";
+        let txt = matches!(extension(&path).as_str(), "txt" | "md");
         if txt
             && self.message(
                 "Plain text discards formatting and embedded objects. Save text only?",
@@ -834,7 +856,7 @@ impl App {
         if self.job.borrow().is_some() {
             return;
         }
-        let e = self.edit.get();
+        let e = self.typing_editor();
         match id {
             FOLD => {
                 self.folded.set(!self.folded.get());
@@ -873,6 +895,7 @@ impl App {
             }
             DARK => {
                 self.dark.set(!self.dark.get());
+                prefs::update(|p| p.dark = self.dark.get());
                 ui::dialogs::set_mode(self.dark.get());
                 self.layout();
             }
@@ -894,7 +917,7 @@ impl App {
                 self.request(Action::Close);
                 return;
             }
-            UNDO if self.undo_float() => {}
+            UNDO | REDO if e.0 == self.edit.get().0 && self.picture_history(id == REDO) => {}
             UNDO | REDO | CUT | COPY | PASTE => {
                 e.msg(
                     match id {
@@ -912,6 +935,7 @@ impl App {
                 e.msg(EM_SETSEL, 0, -1);
             }
             FIND | REPLACE_OPEN => {
+                self.search_origin.set(e.0);
                 self.finding.set(true);
                 self.layout();
                 let target = if id == REPLACE_OPEN && !window_text(self.search).is_empty() {
@@ -924,6 +948,7 @@ impl App {
                 return;
             }
             HIDE => {
+                SetFocus(e.0);
                 self.finding.set(false);
                 self.layout();
             }
@@ -944,7 +969,11 @@ impl App {
             }
             AUTO_COLOR | CLEAR_MARK => self.set_color(id == CLEAR_MARK, None),
             AUTO_SAVE => self.toggle_autosave(),
-            SHOW_SCROLL => self.scrollbar.set(!self.scrollbar.get()),
+            SHOW_SCROLL => {
+                self.scrollbar.set(!self.scrollbar.get());
+                prefs::update(|p| p.scrollbar = self.scrollbar.get());
+                self.position_areas(true);
+            }
             HEADING_FIRST..=HEADING_LAST => e.heading((id - HEADING_FIRST) as usize),
             CLEAR_FORMAT => e.clear_format(),
             BROWSE_OBJECT => {
@@ -954,6 +983,7 @@ impl App {
             }
             STATUS => {
                 self.status.set(!self.status.get());
+                prefs::update(|p| p.status = self.status.get());
                 self.layout();
             }
             NOWRAP..=PAGE_WRAP => {
@@ -963,6 +993,7 @@ impl App {
             INCHES..=PICAS => {
                 self.units.set(id);
                 self.ruler.set(true);
+                prefs::update(|p| p.ruler = true);
                 self.layout();
             }
             DATE_FIRST..=DATE_LAST => {
@@ -981,9 +1012,21 @@ impl App {
                 SetTimer(self.hwnd, 3, 2500, None);
                 self.update();
             }
-            DIALOG => e.font_dialog(self.hwnd),
-            100..=113 => e.font(FONTS[(id - 100) as usize]),
-            200..=216 => e.size(SIZES[(id - 200) as usize]),
+            DIALOG => {
+                if let Some((face, size)) = e.font_dialog(self.hwnd) {
+                    prefs::remember_font(Some(&face), Some(size));
+                }
+            }
+            100..=113 => {
+                let face = FONTS[(id - 100) as usize];
+                e.font(face);
+                prefs::remember_font(Some(face), None);
+            }
+            200..=216 => {
+                let size = SIZES[(id - 200) as usize];
+                e.size(size);
+                prefs::remember_font(None, Some(size * 20));
+            }
             BOLD | ITALIC | UNDER | STRIKE => e.toggle(match id {
                 BOLD => edit::BOLD,
                 ITALIC => edit::ITALIC,
@@ -1006,6 +1049,7 @@ impl App {
             RULER if self.in_notebook() => self.toggle_tabs(),
             RULER => {
                 self.ruler.set(!self.ruler.get());
+                prefs::update(|p| p.ruler = self.ruler.get());
                 self.layout();
             }
             SECTION_FIRST..=SECTION_LAST => self.show_section((id - SECTION_FIRST) as usize),
@@ -1017,7 +1061,7 @@ impl App {
             }
             NEXT_PAGE | PREVIOUS_PAGE => self.step_page(id == NEXT_PAGE),
             ABOUT => {
-                self.message(&format!("Wordpad++  {}\n\nA Windows rich-text editor written in Rust.\nDOCX, ODT and PDF export are built in.\n\nUse Save As for complex documents to preserve the original.", version()),MB_ICONINFORMATION);
+                self.message(&format!("Wordpad++  {}\n\nEdit DOCX, ODT, RTF, Markdown and plain text.\nOpen and save OneNote notebooks and Obsidian vaults.\nExport documents and notebooks to PDF.\n\nUse Save As to preserve the original file.", version()),MB_ICONINFORMATION);
             }
             _ => return,
         }
@@ -1025,7 +1069,7 @@ impl App {
             if self.dirty() {
                 self.schedule_draft()
             }
-            SetFocus(self.edit.get().0);
+            SetFocus(self.typing_editor().0);
             self.redraw();
         }
     }
@@ -1091,6 +1135,27 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             SetFocus(app.edit.get().0);
         }
         WM_COMMAND => {
+            if (w >> 16) as u32 == EN_SETFOCUS
+                && (l as HWND == app.edit.get().0 || app.area(l as HWND).is_some())
+            {
+                app.search_origin.set(l as HWND);
+            }
+            if let Some(a) = app.area(l as HWND) {
+                match (w >> 16) as u32 {
+                    EN_CHANGE => {
+                        SendMessageW(a.page, EM_SETMODIFY, 1, 0);
+                        app.position_areas(false);
+                        app.schedule_draft();
+                        SetTimer(h, 2, 180, None);
+                    }
+                    EN_KILLFOCUS if GetWindowTextLengthW(a.editor.0) == 0 => {
+                        ShowWindow(a.editor.0, SW_HIDE);
+                    }
+                    _ => {}
+                }
+                app.redraw();
+                return 0;
+            }
             if l != 0 && l as HWND == app.rename_box.get() && (w >> 16) as u32 == EN_KILLFOCUS {
                 PostMessageW(h, RENAME_DONE, 0, 0);
             }
@@ -1107,7 +1172,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             }
         }
         WM_NOTIFY => {
-            if l != 0 && (*(l as *const NMHDR)).hwndFrom == app.edit.get().0 {
+            if l != 0 && ((*(l as *const NMHDR)).hwndFrom == app.edit.get().0
+                || app.area((*(l as *const NMHDR)).hwndFrom).is_some()) {
                 app.redraw();
             }
         }
@@ -1187,7 +1253,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                     Some(what) => app.rename_prompt(id, what),
                     None => app.command(id),
                 }
-            } else {
+            } else if !app.click_page_margin(point) {
                 app.ruler_click(point);
             }
         }
@@ -1278,6 +1344,10 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
             }
             _ => return false,
         }
+        return true;
+    }
+    if m.wParam == VK_ESCAPE as usize && app.area(m.hwnd).is_some() {
+        SetFocus(app.edit.get().0);
         return true;
     }
     let field = m.hwnd == app.search || m.hwnd == app.replace;
@@ -1512,6 +1582,10 @@ unsafe fn run() -> files::Result<()> {
         0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
     );
+    // Dialogs follow a dark mode remembered from last time.
+    if app.dark.get() {
+        ui::dialogs::set_mode(true);
+    }
     let _dialogs = ui::dialogs::watch(&app);
     DragAcceptFiles(h, 1);
     app.layout();
@@ -2227,6 +2301,92 @@ fn native_odt_rich_text() {
             "Japanese 東京"
         );
         DestroyWindow(parent);
+        OleUninitialize();
+    }
+}
+
+/// The ruler, status bar, scroll bar, dark mode and the chosen font come back
+/// in the next window, and new documents start in that font.
+#[cfg(test)]
+#[test]
+fn remembered_settings() {
+    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        OleInitialize(null());
+        LoadLibraryW(w!("Msftedit.dll"));
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: w!("WordpadPlusPlusSettingsTest"),
+            ..zeroed()
+        };
+        RegisterClassW(&class);
+        let window = || {
+            let h = CreateWindowExW(
+                0,
+                class.lpszClassName,
+                null(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                1000,
+                700,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            let app = App::create(h).unwrap();
+            SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+            app.layout();
+            app.update();
+            app
+        };
+        let face = |e: Editor| {
+            let f = e.format();
+            let end = f.face.iter().position(|&c| c == 0).unwrap_or(32);
+            (String::from_utf16_lossy(&f.face[..end]), f.height)
+        };
+        prefs::update(|p| *p = prefs::Prefs::default());
+        let a = window();
+        assert!(!a.dark.get() && !a.status.get() && !a.scrollbar.get() && !a.ruler.get());
+        assert_eq!(face(a.edit.get()), ("Calibri".into(), 240));
+        for id in [DARK, STATUS, SHOW_SCROLL, RULER] {
+            a.command(id);
+        }
+        let georgia = FONTS.iter().position(|f| *f == "Georgia").unwrap() as u16;
+        let eighteen = SIZES.iter().position(|s| *s == 18).unwrap() as u16;
+        a.command(100 + georgia);
+        a.command(200 + eighteen);
+        let p = prefs::get();
+        assert!(p.dark && p.status && p.scrollbar && p.ruler, "{p:?}");
+        assert_eq!((p.face.as_str(), p.size), ("Georgia", 360));
+        DestroyWindow(a.hwnd);
+        drop(a);
+
+        let b = window();
+        assert!(b.dark.get() && b.status.get() && b.scrollbar.get() && b.ruler.get());
+        assert_eq!(face(b.edit.get()), ("Georgia".into(), 360));
+        b.install(None, Content::Plain(String::new()), None);
+        let e = b.edit.get();
+        e.msg(EM_REPLACESEL, 1, wide("Typed").as_ptr() as _);
+        e.msg(EM_SETSEL, 0, -1);
+        assert_eq!(face(e), ("Georgia".into(), 360));
+        // Documents keep their own fonts.
+        let doc = Editor::create(b.hwnd, Content::Rich(br"{\rtf1{\fonttbl{\f0 Arial;}}\f0\fs20 Doc}".to_vec())).unwrap();
+        doc.msg(EM_SETSEL, 0, -1);
+        assert_eq!(face(doc), ("Arial".into(), 200));
+        DestroyWindow(doc.0);
+        // Clear formatting still returns to Calibri 12.
+        b.command(CLEAR_FORMAT);
+        e.msg(EM_SETSEL, 0, -1);
+        assert_eq!(face(e), ("Calibri".into(), 240));
+        // Turning a setting off is remembered too.
+        b.command(DARK);
+        assert!(!prefs::get().dark);
+        DestroyWindow(b.hwnd);
+        prefs::update(|p| *p = prefs::Prefs::default());
         OleUninitialize();
     }
 }

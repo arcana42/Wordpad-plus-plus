@@ -5,6 +5,26 @@ use windows_sys::Win32::{
     UI::Shell::{DefSubclassProc, SetWindowSubclass},
 };
 
+// Only extend the frame under the ribbon and page rail. In particular,
+// Rich Edit, the find controls and the document must never be translucent.
+pub unsafe fn backdrop(app: &App, top: i32, left: i32) {
+    let wanted = app.dark.get().then_some((top, left));
+    if app.glass.get() == wanted {
+        return;
+    }
+    let kind = if wanted.is_some() { DWMSBT_TABBEDWINDOW } else { DWMSBT_NONE };
+    let ok = DwmSetWindowAttribute(
+        app.hwnd, DWMWA_SYSTEMBACKDROP_TYPE as _, &kind as *const _ as _, 4,
+    ) >= 0;
+    let mut margins: MARGINS = zeroed();
+    if ok && wanted.is_some() {
+        margins.cyTopHeight = top;
+        margins.cxLeftWidth = left;
+    }
+    let extended = DwmExtendFrameIntoClientArea(app.hwnd, &margins) >= 0;
+    app.glass.set(if ok && extended { wanted } else { None });
+}
+
 pub unsafe fn apply(app: &App, edit: HWND) {
     let owner = app.hwnd;
     let dark = app.dark.get();
@@ -59,13 +79,18 @@ unsafe extern "system" fn render(
 ) -> isize {
     // App is boxed and outlives its child controls.
     let app = &*(data as *const App);
-    if msg == WM_LBUTTONDOWN && w & 8 != 0 {
+    let main = h == app.edit.get().0;
+    if !main && msg == WM_MOUSEWHEEL {
+        return app.edit.get().msg(msg, w, l);
+    }
+    if msg == WM_LBUTTONDOWN && w & 8 != 0 && (main || app.area(h).is_some()) {
         let point = POINT {
             x: l as i16 as i32,
             y: (l >> 16) as i16 as i32,
         };
-        let at = app.edit.get().msg(WM_USER + 39, 0, ptr(&point));
-        if at >= 0 && links::follow(app, at as usize) {
+        let editor = Editor(h);
+        let at = editor.msg(WM_USER + 39, 0, ptr(&point));
+        if at >= 0 && links::follow(app, editor, at as usize) {
             return 0;
         }
     }
@@ -99,7 +124,7 @@ unsafe extern "system" fn render(
         return 0;
     }
     let dark = app.dark.get();
-    if (!dark && app.rules.borrow().is_empty())
+    if (!dark && (!main || app.rules.borrow().is_empty()))
         || !matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND)
     {
         return DefSubclassProc(h, msg, w, l);
@@ -136,7 +161,7 @@ unsafe extern "system" fn render(
     let old = SelectObject(mem, bitmap);
     FillRect(mem, &rect, GetStockObject(WHITE_BRUSH));
     DefSubclassProc(h, WM_PRINTCLIENT, mem as _, PRF_CLIENT as _);
-    app.paint_rules(mem, width);
+    if main { app.paint_rules(mem, width); }
     GdiFlush();
     let area = if msg == WM_PAINT { ps.rcPaint } else { rect };
     let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, width as usize * height as usize);
@@ -147,7 +172,7 @@ unsafe extern "system" fn render(
             // Rich Edit already drew pictures in their original colors. Exclude
             // their on-screen rectangles from the text contrast transform.
             let mut photos = vec![];
-            for &(at, w, h) in app.pictures.borrow().iter() {
+            for &(at, w, h) in app.pictures.borrow().iter().filter(|_| main) {
                 let mut p: POINT = zeroed();
                 app.edit
                     .get()

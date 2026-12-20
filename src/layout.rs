@@ -131,6 +131,10 @@ pub struct Placement {
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Extra {
+    /// Origin of a paragraph in a separate OneNote text outline, in twips.
+    pub note_at: Option<(i32, i32)>,
+    /// Original OneNote page creation time in Unix seconds, on its heading.
+    pub note_created: Option<i64>,
     pub placement: Placement,
     pub page_before: bool,
     pub margins: Option<Arc<margins::Parts>>,
@@ -1067,6 +1071,25 @@ impl App {
     }
     pub unsafe fn layout_command(&self, id: u16) -> Result<()> {
         let e = self.edit.get();
+        // Capture the page location before the modal picker takes focus.
+        if id == PICTURE && self.in_notebook() {
+            let target = self.typing_editor();
+            let point = self.notebook_picture_point();
+            match self.choose_picture() {
+                Ok(Some(pic)) => return self.insert_notebook_picture(e, point, pic),
+                result => {
+                    // Cancelling must not discard an empty click-to-type point.
+                    if target.0 != e.0 && self.edit.get().0 == e.0 && IsWindow(target.0) != 0 {
+                        ShowWindow(target.0, SW_SHOWNA);
+                        SetFocus(target.0);
+                    }
+                    return result.map(|_| ());
+                }
+            }
+        }
+        if matches!(id, REMOVE_PIC | SHRINK_PIC | GROW_PIC) && self.edit_placed_picture(id) {
+            return Ok(());
+        }
         match id {
             PREVIEW => {
                 let Content::Document(doc) = self.capture("pdf")? else {
@@ -1106,27 +1129,8 @@ impl App {
                     return Err("Select an ordinary paragraph to anchor a picture.".into());
                 }
                 if id == PICTURE {
-                    let mut path = vec![0u16; 32768];
-                    let filter = wide("Pictures (*.png, *.jpg, *.jpeg)\0*.png;*.jpg;*.jpeg\0");
-                    let mut ofn: OPENFILENAMEW = zeroed();
-                    ofn.lStructSize = size_of::<OPENFILENAMEW>() as _;
-                    ofn.hwndOwner = self.hwnd;
-                    ofn.lpstrFile = path.as_mut_ptr();
-                    ofn.nMaxFile = path.len() as _;
-                    ofn.lpstrFilter = filter.as_ptr();
-                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
-                    if GetOpenFileNameW(&mut ofn) == 0 {
-                        return Ok(());
-                    }
-                    let path = PathBuf::from(unwide(&path));
-                    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024
-                    {
-                        return Err("Choose a picture smaller than 32 MiB.".into());
-                    }
-                    entry.images.push(pages::picture(
-                        std::fs::read(path).map_err(|e| e.to_string())?,
-                        true,
-                    )?);
+                    let Some(pic) = self.choose_picture()? else { return Ok(()) };
+                    entry.images.push(pic);
                 } else if let Some(pic) = entry.images.last_mut() {
                     match id {
                         FLOAT_SIDE => pic.right = !pic.right,
@@ -1143,6 +1147,7 @@ impl App {
                     }
                 }
                 self.update_pictures(entry)?;
+                if self.in_notebook() { return Ok(()); }
             }
         }
         self.preview_hint();
@@ -1150,5 +1155,24 @@ impl App {
             self.layout_command(PREVIEW)?;
         }
         Ok(())
+    }
+    unsafe fn choose_picture(&self) -> Result<Option<Picture>> {
+        let mut path = vec![0u16; 32768];
+        let filter = wide("Pictures (*.png, *.jpg, *.jpeg)\0*.png;*.jpg;*.jpeg\0");
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as _;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFile = path.as_mut_ptr();
+        ofn.nMaxFile = path.len() as _;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return Ok(None);
+        }
+        let path = PathBuf::from(unwide(&path));
+        if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
+            return Err("Choose a picture smaller than 32 MiB.".into());
+        }
+        pages::picture(std::fs::read(path).map_err(|e| e.to_string())?, true).map(Some)
     }
 }

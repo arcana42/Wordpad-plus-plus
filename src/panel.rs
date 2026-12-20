@@ -152,14 +152,15 @@ unsafe fn apply_para(e: Editor, fields: &[HWND]) -> Result<()> {
 }
 pub unsafe fn show(app: &App, id: u16) -> Result<()> {
     let draw = id == DRAW;
-    let e = app.edit.get();
+    let e = app.typing_editor();
+    let on_page = (draw && app.in_notebook()).then(|| app.notebook_picture_point());
     let link = if id == LINK {
         Some(links::Selection::read(e, None)?)
     } else {
         None
     };
     let editing = link.as_ref().is_some_and(|l| !l.url.is_empty());
-    if draw && e.inside_table() {
+    if draw && on_page.is_none() && e.inside_table() {
         return Err("Place the cursor outside a table to anchor a drawing.".into());
     }
     let panel = Panel {
@@ -410,6 +411,9 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
     SetFocus(e.0);
     if insert {
         let data = panel.sketch.borrow().png()?;
+        if let Some(point) = on_page {
+            return app.insert_notebook_picture(app.edit.get(), point, pages::picture(data, false)?);
+        }
         let mut entry = app
             .objects
             .borrow()

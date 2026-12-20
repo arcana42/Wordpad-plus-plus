@@ -1,6 +1,7 @@
 //! The Wordpad++ look: a sapphire title bar, ribbon, menus, dialogs and
 //! status bar around a white page, or glassy black around a charcoal page in
 //! dark mode. Colors follow the Windows version.
+use crate::dark_chrome as glass;
 use gtk::gdk;
 use std::cell::{Cell, RefCell};
 
@@ -28,8 +29,6 @@ pub const LIGHT: Palette = Palette {
     active: 0x19345f,
     field: 0x1a273a,
 };
-/// Glassy black, like OneNote and Notepad's title bar in dark mode: near
-/// black chrome with a soft sheen from the title bar down the ribbon.
 pub const DARK: Palette = Palette {
     panel: 0x141414,
     paper: 0x1f1f1f,
@@ -41,10 +40,6 @@ pub const DARK: Palette = Palette {
     active: 0x22333f,
     field: 0x232323,
 };
-/// The sheen: the top of the title bar, where the title bar meets the
-/// ribbon, and the ribbon's foot, which is the panel color.
-pub const SHEEN: [u32; 3] = [0x262626, 0x1f1f1f, 0x141414];
-
 thread_local! {
     static DARK_MODE: Cell<bool> = const { Cell::new(false) };
     static FILLS: RefCell<(Option<gtk::CssProvider>, Vec<u32>)> = const { RefCell::new((None, Vec::new())) };
@@ -133,12 +128,13 @@ const SHARED: &str = r#"
 {p} textview.wordpad-page, {p} textview.wordpad-page text { background-color: @paper; color: @text; }
 {p} picture.wordpad-float.selected { outline: 2px solid @accent; outline-offset: 1px; }
 {p} textview.wordpad-cell, {p} textview.wordpad-cell text { background-color: transparent; color: @text; }
+{p} textview.wordpad-area, {p} textview.wordpad-area text { background-color: @paper; color: @text; }
 {p} .wordpad-header-summary { background: @paper; color: @header-ink; font-size: 13px; padding: 0 18px; min-height: 31px; box-shadow: inset 0 -1px @header-line; }
 {p} .wordpad-table-cell { border: 1px solid @cell-border; margin-right: -1px; margin-bottom: -1px; }
 {p} .wordpad-ruler { background: @panel; }
 {p} .wordpad-tab-strip { background: @panel; box-shadow: inset 0 -1px @line; }
 {p} .wordpad-tabs { padding: 5px 14px 0 0; }
-{p} .wordpad-toc-slot { padding: 5px 8px 0 8px; }
+{p} .wordpad-toc-slot { padding: 5px 0 0 8px; }
 {p} .wordpad-toc-slot button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; opacity: 0; }
 {p} .wordpad-toc-slot button.wordpad-tab:hover { background: @hover; opacity: 1; }
 {p} .wordpad-toc-slot button.wordpad-tab.active { background: @paper; color: @text; border-color: @accent; opacity: 1; }
@@ -235,16 +231,67 @@ fn css() -> String {
         }
         out.push_str(&block);
     }
-    // Dark mode's glass: the sheen runs down the title bar and the ribbon.
-    let [top, middle, foot] = SHEEN;
-    out.push_str(&format!(
-        ".wordpad.wordpad-dark headerbar.wordpad-titlebar {{ background: linear-gradient(to bottom, {}, {}); box-shadow: inset 0 1px rgba(255,255,255,0.05), inset 0 -1px transparent; }}\n\
-         .wordpad.wordpad-dark .wordpad-ribbon {{ background: linear-gradient(to bottom, {}, {}); }}\n",
-        hex(top),
-        hex(middle),
-        hex(middle),
-        hex(foot),
-    ));
+    let stops = |colors: &[(i32, u32)]| {
+        colors.iter().map(|(p, c)| format!("{} {p}%", hex(*c)))
+            .collect::<Vec<_>>().join(", ")
+    };
+    let hover = hex(LIGHT.hover);
+    let ink = hex(LIGHT.ink);
+    let top = stops(&glass::TOP);
+    let side = stops(&glass::SIDE);
+    let menu_hover = hex(glass::MENU_HOVER);
+    let menu_line = hex(glass::MENU_EDGE);
+    out.push_str(&format!(r#"
+.wordpad:not(.wordpad-dark) .wordpad-toc-slot button.wordpad-tab.active,
+.wordpad:not(.wordpad-dark) .wordpad-page-tabs button.wordpad-page-tab.active,
+.wordpad:not(.wordpad-dark) .wordpad-page-tabs button.wordpad-toc-row.active {{
+    background: {hover}; color: {ink};
+}}
+.wordpad headerbar.wordpad-titlebar button.wordpad-menu-title:hover,
+.wordpad headerbar.wordpad-titlebar button.wordpad-menu-title:checked,
+.wordpad popover.wordpad-menu.notebook-menu button:hover,
+.wordpad popover.wordpad-menu.notebook-menu button:focus {{
+    background: {menu_hover};
+}}
+.wordpad popover.wordpad-menu.notebook-menu .side {{
+    background: transparent;
+    border-left-color: {menu_line};
+}}
+.wordpad popover.wordpad-menu.notebook-menu > contents {{
+    background: linear-gradient(to right, {top});
+    background-size: 280% 100%;
+    background-position: left top;
+    border-color: {menu_line};
+    color: #f5f5f5;
+}}
+.wordpad popover.wordpad-menu.notebook-menu button {{ color: #f5f5f5; }}
+.wordpad popover.wordpad-menu.notebook-menu .menu-line {{ background: {menu_line}; }}
+.wordpad popover.wordpad-menu.notebook-menu .split {{ border-left-color: {menu_line}; }}
+.wordpad.wordpad-dark .wordpad-tab-strip,
+.wordpad.wordpad-dark headerbar.wordpad-titlebar,
+.wordpad.wordpad-dark .wordpad-ribbon {{
+    background: linear-gradient(to right, {top});
+}}
+.wordpad.wordpad-dark headerbar.wordpad-titlebar {{ box-shadow: none; }}
+.wordpad.wordpad-dark .wordpad-tabs button.wordpad-tab:not(.active) {{
+    background: transparent;
+    border-color: transparent;
+}}
+.wordpad.wordpad-dark .wordpad-tabs button.wordpad-tab:not(.active):not(:hover)
+    + button.wordpad-tab:not(.active):not(:hover) {{
+    background-image: linear-gradient(#373b43, #373b43);
+    background-position: left center;
+    background-repeat: no-repeat;
+    background-size: 1px 55%;
+}}
+.wordpad.wordpad-dark .wordpad-tabs button.wordpad-tab:not(.active):hover {{
+    background: #1c2028;
+    border-radius: 6px;
+}}
+.wordpad.wordpad-dark .wordpad-page-strip {{
+    background: linear-gradient(to bottom, {side});
+}}
+"#));
     out
 }
 

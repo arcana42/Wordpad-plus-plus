@@ -72,7 +72,8 @@ pub unsafe fn print(app: &App, editor: Editor, name: &str) -> files::Result<()> 
     let hwnd = app.hwnd;
     let advanced = {
         let objects = app.objects.borrow();
-        objects.paper.is_some()
+        app.in_notebook()
+            || objects.paper.is_some()
             || objects.margins.is_some()
             || objects.columns.is_some()
             || !objects.entries.is_empty()

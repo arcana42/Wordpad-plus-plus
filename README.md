@@ -1,10 +1,30 @@
 # Wordpad++
 
-Wordpad++ is a rich-text editor for Windows 10/11 x64 and Linux, written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
+[Release notes for 0.6](Wordpad-0.6-Release-Notes.md) · [Windows setup wizard](setup/README.md) · [Windows UI tests](qa/UI-README.md)
+
+Wordpad++ is a document and OneNote notebook editor for Windows 10/11 x64 and Linux, written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
+
+## Application icons
+
+Writer-Blue-Quill is the default on Windows and Linux. The shared file
+`src/wordpad.ico` is a copy of `icons/Writer-Blue-Quill.ico`. Keep those
+files identical when updating the design.
+
+On Windows, use `build.ps1` to embed the four icons. In a shortcut's
+Properties, choose **Change Icon** and browse to **Wordpad++.exe**.
+The icons appear in this order, starting at index 0.
+
+1. Writer-Blue-Quill
+2. Writer-Blue
+3. Writer-Purple
+4. Writer-Purple-Quill
+
+On Linux, run `sh linux/install.sh` from this source directory to rebuild
+and install the application and its Blue Quill icons. The prebuilt Linux archive also includes all icon sizes in `icons/hicolor`.
 
 ## Run
 
-[Download Wordpad++.exe for Windows x64](https://github.com/arcana42/Wordpad-plus-plus/releases/latest/download/Wordpad%2B%2B.exe) and open it. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
+Run Wordpad-plus-plus-0.6-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.6.exe directly. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
 
 ## Auto save
 
@@ -39,7 +59,7 @@ The [WordPad ribbon reference](https://www.uc.edu/content/dam/refresh/cont-ed-62
 
 Click **A** for the text color palette. Click anywhere on the highlighter to open its palette. The bar underneath shows the selected highlight color. Both tools start with black selected. Yellow is in the bottom-right corner of the highlight palette. A swatch applies to the selected text or what you type next. **Automatic** resets text color. **No color** clears highlighting. **More colors** opens the Windows color dialog.
 
-Keyboard shortcuts remain active without labels in the menus. Recent documents appear by filename and folder. The status bar starts hidden. Select **View → Status bar** to show it.
+Keyboard shortcuts remain active without labels in the menus. Recent documents appear by filename and folder. The status bar starts hidden the first time. Select **View → Status bar** to show it. Wordpad++ remembers that choice.
 
 **View** includes zoom, ruler, status bar, ribbon visibility, paragraph settings and appearance. Word wrap, measurement units and columns each open a submenu. Choose no wrap, wrap to window or wrap to page. Page wrapping limits the editing width to the approximate printable width at the current zoom. The ruler can show inches, centimeters, points or picas.
 
@@ -71,9 +91,13 @@ Choose **Object → Browse for file…** to insert a copy of a local file as a W
 
 ## OneNote
 
-OneNote sections (`.one`), notebooks (the `.onetoc2` table of contents, with the section files beside it) and notebook packages (`.onepkg`) open as notebooks. Each section gets a tab along the top, in place of the ruler, in its OneNote colour; sections in section groups are named "Group › Section". When a section has more than one page, its pages appear as tabs on the left, and the window widens to make room for them (unless it is maximized). **View → Ruler** becomes **View → Tabs** to show or hide the tabs. **Ctrl+Page Down** and **Ctrl+Page Up** move between pages. Text formatting, lists, links, tables, pictures and attached files are kept, and ink drawings and handwriting become pictures. If a notebook's table of contents lists no section that is on this computer, Wordpad++ reads the section files in its folder instead. Each page keeps its own undo history while the notebook is open.
+OneNote sections (`.one`), notebooks (the `.onetoc2` table of contents, with the section files beside it) and notebook packages (`.onepkg`) open as notebooks. Section names appear on tabs above the page. The original section colours are saved with the notebook. Sections in section groups are named "Group › Section". When a section has more than one page, its pages appear as tabs on the left, and the window widens to make room for them (unless it is maximized). **View → Ruler** becomes **View → Tabs** to show or hide the tabs. **Ctrl+Page Down** and **Ctrl+Page Up** move between pages. Text formatting, lists, links, tables, pictures and attached files are kept, and ink drawings and handwriting become pictures. If a notebook's table of contents lists no section that is on this computer, Wordpad++ reads the section files in its folder instead. Each page keeps its own undo history while the notebook is open.
 
 **New notebooks.** Choose **File → New → Notebook** (the arrow beside **New**) to start an empty notebook with one section and one page, ready for typing below the page title. **File → New** itself, or **New → Document**, still starts an ordinary document. Saving a new notebook asks for a file name and suggests a OneNote section.
+
+**Typing anywhere.** Click a blank spot on a notebook page and type. Each text area has its own cursor and undo history. Click existing text to edit it. On Windows, press Esc to return to the main text. The OneNote formats keep the areas in place when you reopen the notebook. Linear exports such as plain text put this text after the main paragraphs.
+
+**Inserting pictures in 0.6.** Click a blank spot on a notebook page and choose **Image**. Pick a PNG or JPEG to place it there. If the cursor is in a separate text area that already contains text, the picture goes below that area. Drag to reposition it. The Windows **Object** menu can resize or remove a selected picture. Use **Ctrl+Z** to undo a picture change. Print preview uses a flowing print layout.
 
 **Placing pictures anywhere.** On a notebook page, press a picture in the text and drag it: it leaves the text and stays wherever you drop it on the page, over the text, as pictures do in OneNote. Click a placed picture to select it (it is outlined), drag it to move it, press Delete to remove it, and Ctrl+Z to undo. Placed pictures scroll and zoom with the page, and the OneNote formats save them at their place on the page. Pictures that OneNote itself placed on a page open where OneNote put them. Other formats keep a placed picture with the page's first paragraph; an Obsidian vault keeps it at the top of its note.
 
@@ -87,6 +111,10 @@ Saving a notebook asks for a new file. Pictures keep their size, their side (Swi
 - **Obsidian vault (folder)**: a folder with one Markdown note per page, a subfolder per section, and pictures and attached files in `attachments`.
 
 The OneNote sections, notebooks and packages Wordpad++ writes open in Microsoft OneNote (tested with OneNote for Microsoft 365 on Windows 11): text and its formatting, links, bullet and numbered lists, tables, pictures (in the text and placed on the page), attached files and sub-pages all show. When OneNote first opens a notebook saved by Wordpad++, it lists the sections in alphabetical order rather than Wordpad++'s order. Wordpad++ also reads the files back with its own OneNote reader, including files that OneNote has since changed.
+
+## Windows installer and Markdown
+
+The [Windows installer](setup/README.md) registers Wordpad++ under **Open with**. DOCX, RTF, ODT and Markdown (.md) use the blue quill. OneNote files (.one, .onepkg and .onetoc2) use the purple quill. On Windows, standalone Markdown files open as editable UTF-8 source. Save as Markdown to keep the text, including its Markdown syntax. Rich formatting and embedded objects are omitted when saving plain text.
 
 ## Obsidian vaults
 
@@ -146,9 +174,10 @@ The editor limits file and RTF stream sizes to 64 MiB and checks Office packages
 ## Window and appearance
 
 - On first launch, the editor opens at US Letter width (816 logical pixels) and fits the available screen height. Drag any edge to resize. Wordpad++ remembers the normal window size in `%LOCALAPPDATA%\Wordpad++\window-size.txt`. Remove that settings file while the app is closed to reset it.
-- **View → Scroll bar** toggles the slim vertical scroll bar for this session. It starts hidden and remains active in the narrow strip just inside the right window border. The outer resize border still resizes the window. Click the top or bottom of the strip for one line. Click above or below the current scroll position for one page. Hold to repeat, or drag from the current position. Shift-click to jump, or right-click for a scroll menu. The mouse wheel, touchpad, Page Up, Page Down and arrow keys also work.
+- Wordpad++ remembers the ruler, status bar, scroll bar and dark mode settings, and the last font and size you choose from the ribbon or the font dialog, in `%LOCALAPPDATA%\Wordpad++\settings.txt`. Each change is saved right away, and the next window starts with it. New documents, plain text files, Markdown and new notebook text boxes start in the remembered font. Documents with their own fonts keep them, and **Clear formatting** still returns to Calibri 12. Remove `settings.txt` while the app is closed to return to the defaults: everything hidden, light mode and Calibri 12.
+- **View → Scroll bar** toggles the slim vertical scroll bar. It starts hidden the first time and remains active in the narrow strip just inside the right window border. The outer resize border still resizes the window. Click the top or bottom of the strip for one line. Click above or below the current scroll position for one page. Hold to repeat, or drag from the current position. Shift-click to jump, or right-click for a scroll menu. The mouse wheel, touchpad, Page Up, Page Down and arrow keys also work.
 - Wordpad++ edits one document per window. **File** and **View** are at the upper left. The document title shows an asterisk for unsaved changes. **New**, **Open** and **Close** prompt you to save changes.
-- Light mode combines a white page with a sapphire title bar, toolbar, menus, table picker, dialogs and status bar. Link, Paragraph, Drawing and prompts use the same palette. Windows manages the inner file browser, driver-specific controls and some common dialog surfaces. Caption coloring depends on Windows support. Dark mode uses charcoal gray with brighter text and lighter colored ink for improved contrast. It follows Windows colors for the title bar. **View → Dark mode** changes the editor for this session. This does not change document colors.
+- Light mode combines a white page with a sapphire title bar, toolbar, menus, table picker, dialogs and status bar. Link, Paragraph, Drawing and prompts use the same palette. Windows manages the inner file browser, driver-specific controls and some common dialog surfaces. Caption coloring depends on Windows support. Dark mode uses charcoal gray with brighter text and lighter colored ink for improved contrast. It follows Windows colors for the title bar. **View → Dark mode** changes the editor and is remembered for next time. This does not change document colors.
 - Turn on the optional ruler under **View**. Find paragraph settings under View or line spacing. Color resets are in the highlight and text color palettes.
 
 ## Tables and horizontal lines
@@ -173,6 +202,8 @@ Wordpad++ supports ordinary DOCX and ODT tables with empty cells and multiple pa
 - Use **Ctrl+Z** and **Ctrl+Y** to undo and redo. Use **Ctrl+mouse wheel** to zoom and **Ctrl+0** to reset.
 
 ## Linux
+
+The [prebuilt package](linux/README-binary.md) includes a Linux x86-64 executable and an optional installer. Extract wordpad-plus-plus-0.6-linux-x86_64.tar.xz and run ./wordpad-plus-plus. To create that archive from a Linux release build, run `python3 linux/package.py` from the source root. The toolchain requirements below apply to source builds.
 
 The Linux version is a native GTK 4 application with the same look and layout as the Windows version. It opens and saves the same DOCX, ODT, RTF and TXT files, exports the same PDF and uses the same page preview layout as the Windows version. Each window edits one document, and each start of the program opens one window.
 
@@ -207,6 +238,7 @@ Settings and drafts follow the XDG base directories instead of `%LOCALAPPDATA%`:
 - Drafts: `~/.local/share/Wordpad++/Drafts` (or `$XDG_DATA_HOME/Wordpad++/Drafts`). The draft format is the same as on Windows.
 - Recent documents: `~/.local/share/Wordpad++/recent.txt`
 - Window size: `~/.local/share/Wordpad++/window-size.txt`
+- View settings and the remembered font: `~/.local/share/Wordpad++/settings.txt`
 
 ### Differences on Linux
 
@@ -276,7 +308,7 @@ Each download has a detached signature beside it (`.sig`), and `SHA256SUMS` list
 
 ```sh
 gpg --import RELEASE-KEY.asc
-gpg --verify Wordpad++.exe.sig Wordpad++.exe
+gpg --verify Wordpad-plus-plus-0.6-installer.exe.sig Wordpad-plus-plus-0.6-installer.exe
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```

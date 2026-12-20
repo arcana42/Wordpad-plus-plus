@@ -1,0 +1,310 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Wordpad++ Setup - Document and OneNote notebook editor")]
+[assembly: AssemblyDescription("Install Wordpad++ 0.6 for documents, Markdown and OneNote notebooks on Windows x64")]
+[assembly: AssemblyProduct("Wordpad++")]
+[assembly: AssemblyCompany("Wordpad++")]
+[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyFileVersion("0.6.0.0")]
+
+sealed class Setup : Form {
+    [DllImport("msi.dll", CharSet=CharSet.Unicode)]
+    static extern int MsiQueryProductState(string code);
+    [DllImport("shell32.dll")]
+    static extern void SHChangeNotify(int eventId, uint flags, IntPtr a, IntPtr b);
+    static Stream Resource(string name) { return typeof(Setup).Assembly.GetManifestResourceStream(name); }
+    readonly Bitmap blue = new Bitmap(Resource("Blue"));
+    readonly Bitmap purple = new Bitmap(Resource("Purple"));
+    readonly Color ink = Color.FromArgb(23,43,66), muted = Color.FromArgb(70,88,109);
+    readonly Panel page = new Panel();
+    readonly Button back = new Button(), next = new Button(), cancel = new Button();
+    readonly TextBox directory = new TextBox();
+    readonly CheckBox start = new CheckBox(), desktop = new CheckBox(), docs = new CheckBox(), notes = new CheckBox();
+    readonly CheckBox run = new CheckBox(), defaults = new CheckBox();
+    readonly RadioButton repair = new RadioButton(), remove = new RadioButton();
+    readonly bool installed;
+    readonly float scale;
+    int step;
+    bool busy, removed, restart;
+    string problem;
+    [STAThread] static void Main() {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new Setup());
+    }
+
+    public Setup() {
+        Text = "Wordpad++ 0.6 Setup";
+        Icon = Icon.ExtractAssociatedIcon(typeof(Setup).Assembly.Location);
+        Font = new Font("Segoe UI",9.5f);
+        ForeColor = ink;
+        BackColor = Color.FromArgb(243,245,248);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.None;
+        using (Graphics g = CreateGraphics()) scale = g.DpiX/96f;
+        ClientSize = new Size(S(592),S(416));
+        Put(this,page,0,0,592,358);
+        Put(this,back,285,373,91,29);
+        Put(this,next,379,373,91,29);
+        Put(this,cancel,483,373,91,29);
+        back.Text = "< &Back"; cancel.Text = "Cancel";
+        AcceptButton = next; CancelButton = cancel;
+        back.Click += (s,e) => ShowPage(step-1);
+        next.Click += (s,e) => Forward();
+        cancel.Click += (s,e) => Close();
+        FormClosing += (s,e) => {
+            if (busy) { e.Cancel=true; return; }
+            if (step>0 && step<4 && MessageBox.Show(this,"Exit setup without installing Wordpad++?",Text,
+                    MessageBoxButtons.YesNo,MessageBoxIcon.Question) != DialogResult.Yes) e.Cancel=true;
+        };
+        Paint += (s,e) => e.Graphics.DrawLine(Pens.LightGray,0,S(358),Width,S(358));
+        directory.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","Wordpad++");
+        installed = MsiQueryProductState(Identity.Product)==5;
+        if (installed) directory.Text=(string)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Arcana42\WordpadPlusPlus","Core",directory.Text) ?? directory.Text;
+        start.Checked=docs.Checked=notes.Checked=run.Checked=repair.Checked=true;
+        ShowPage(0);
+    }
+    int S(int v) { return (int)Math.Round(scale*v); }
+    T Put<T>(Control host,T control,int x,int y,int w,int h) where T:Control {
+        host.Controls.Add(control);
+        control.SetBounds(S(x),S(y),S(w),S(h));
+        return control;
+    }
+    Label Say(string text,int x,int y,int w,int h,float size=9.5f,bool bold=false) {
+        var l=Put(page,new Label(),x,y,w,h);
+        l.Text=text; l.UseMnemonic=false;
+        l.Font=new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular);
+        l.ForeColor=bold?ink:muted;
+        return l;
+    }
+    void Picture(Bitmap icon,int x,int y,int side) {
+        var pic=Put(page,new PictureBox(),x,y,side,side);
+        pic.Image=new Bitmap(icon,S(side),S(side)); pic.SizeMode=PictureBoxSizeMode.Zoom;
+    }
+    void Banner(string title,string subtitle) {
+        Say(title,24,14,486,29,13,true);
+        Say(subtitle,25,45,506,26);
+        Picture(blue,519,10,53);
+        Put(page,new Panel(),0,78,592,1).BackColor=Color.Gainsboro;
+    }
+    void Artwork() {
+        Panel art=Put(page,new Panel(),0,0,183,358);
+        art.Paint += (s,e) => {
+            Graphics g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var brush=new LinearGradientBrush(art.ClientRectangle,Color.FromArgb(16,78,151),Color.FromArgb(18,138,197),68f))
+                g.FillRectangle(brush,art.ClientRectangle);
+            using(var pen=new Pen(Color.FromArgb(45,Color.White),S(1))) {
+                for(int i=0;i<9;++i) g.DrawEllipse(pen,S(-173+i*6),S(213+i*7),S(421),S(263));
+            }
+            g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+            g.DrawImage(blue,S(27),S(81),S(128),S(128));
+            using(Font f=new Font("Segoe UI",14,FontStyle.Bold))
+                TextRenderer.DrawText(g,"Wordpad++",f,new Rectangle(0,S(213),S(183),S(33)),Color.White,TextFormatFlags.HorizontalCenter);
+            TextRenderer.DrawText(g,"0.6   /   x64",Font,new Rectangle(0,S(249),S(183),S(28)),Color.White,TextFormatFlags.HorizontalCenter);
+        };
+    }
+    void Choice(CheckBox c,string text,int y,Bitmap image) {
+        Put(page,c,32,y,418,26);
+        c.Text=text;
+        if(image!=null) Picture(image,507,y-2,32);
+    }
+    void ShowPage(int p) {
+        step=p;
+        page.SuspendLayout();
+        // Keep selections when navigating back from the component page.
+        foreach(Control c in new Control[]{start,desktop,docs,notes,run,defaults,repair,remove,directory})
+            page.Controls.Remove(c);
+        while(page.Controls.Count>0) {
+            Control c=page.Controls[0];
+            var pic=c as PictureBox;
+            page.Controls.Remove(c);
+            if(pic!=null && pic.Image!=null) pic.Image.Dispose();
+            c.Dispose();
+        }
+        page.BackColor=Color.White;
+        back.Visible=p>=1 && p<=3;
+        cancel.Visible=p<5;
+        next.Enabled=cancel.Enabled=p!=4;
+        next.Text=p==1?"I &Agree":p==3?"&Install":p==5?"&Finish":"&Next >";
+        if (p==0) {
+            Artwork();
+            if (installed) {
+                Say("Change Wordpad++ 0.6",210,37,360,61,16,true);
+                Say("Wordpad++ is already installed for this account. Close the editor before continuing.",212,106,349,72);
+                Put(page,repair,214,195,347,27).Text="Repair the current installation";
+                Put(page,remove,214,230,347,27).Text="Uninstall Wordpad++";
+                next.Text="&Continue";
+            } else {
+                Say("Welcome to the Wordpad++\r\nSetup Wizard",210,35,367,86,16,true);
+                Say("Install Wordpad++ 0.6 to edit documents, Markdown files and OneNote notebooks.",212,135,341,64,10);
+                Say("You can choose where to install the editor, create shortcuts and select the file types to open with Wordpad++.",212,206,343,85,10);
+                Say("Click Next to continue.",212,305,345,28);
+            }
+        } else if (p==1) {
+            Banner("License Agreement","Review the license terms before installing Wordpad++.");
+            var box=Put(page,new TextBox(),23,98,546,199);
+            box.Multiline=true; box.ReadOnly=true; box.ScrollBars=ScrollBars.Vertical;
+            box.BackColor=Color.White; box.Font=new Font("Consolas",9f);
+            box.SetBounds(S(23),S(98),S(546),S(199));
+            using(var r=new StreamReader(Resource("License"))) box.Text=r.ReadToEnd().Replace("\r\n","\n").Replace("\n","\r\n");
+            Say("Click I Agree to accept the license and continue.",24,312,539,32);
+        } else if (p==2) {
+            Banner("Choose Install Location","Choose a folder for Wordpad++.");
+            Say("Setup will install Wordpad++ in the folder below. To use a different folder, click Browse.",26,106,534,56);
+            Say("Destination folder",26,174,428,25,9.5f,true);
+            Put(page,directory,27,203,425,26);
+            var browse=Put(page,new Button(),459,200,105,30);
+            browse.Text="B&rowse...";
+            browse.Click += (s,e) => {
+                using(var d=new FolderBrowserDialog()) {
+                    d.Description="Select a parent folder for Wordpad++.";
+                    if(d.ShowDialog(this)==DialogResult.OK)
+                        directory.Text=String.Equals(Path.GetFileName(d.SelectedPath),"Wordpad++",StringComparison.OrdinalIgnoreCase)?
+                            d.SelectedPath:Path.Combine(d.SelectedPath,"Wordpad++");
+                }
+            };
+            Say("Space required on disk  •  approximately 5 MB",27,269,530,28);
+        } else if (p==3) {
+            Banner("Choose Components","Choose shortcuts and file associations for Wordpad++.");
+            var core=Put(page,new CheckBox(),32,93,450,26);
+            core.Text="Wordpad++ 0.6  (required)"; core.Checked=true; core.Enabled=false;
+            Choice(start,"Create a Start menu shortcut",123,null);
+            Choice(desktop,"Create a desktop shortcut",153,null);
+            Put(page,new Panel(),28,192,536,1).BackColor=Color.Gainsboro;
+            Choice(docs,"Documents     .docx, .rtf, .odt, .md",204,blue);
+            Choice(notes,"OneNote         .one, .onepkg, .onetoc2",242,purple);
+            Say("Selected file types will list Wordpad++ under Open with. You can choose your defaults in Windows Settings after installation.",32,295,523,56);
+        } else if (p==4) {
+            Banner(removed?"Uninstalling Wordpad++":installed?"Repairing Wordpad++":"Installing Wordpad++","Please wait while Windows Installer finishes.");
+            var bar=Put(page,new ProgressBar(),27,162,538,21);
+            bar.Style=ProgressBarStyle.Marquee;
+            Say(directory.Text,27,199,539,70);
+            next.Text="Please wait";
+        } else {
+            Artwork();
+            if (problem!=null) {
+                Say("Setup could not finish",210,38,365,73,15,true);
+                var error=Put(page,new TextBox(),212,119,352,184);
+                error.ReadOnly=true; error.Multiline=true; error.ScrollBars=ScrollBars.Vertical;
+                error.SetBounds(S(212),S(119),S(352),S(184)); error.Text=problem;
+            } else if (restart) {
+                Say("Restart required",210,43,360,82,16,true);
+                Say("Windows needs to restart to finish setup. Click Finish, save your work and restart Windows when ready.",212,145,343,142,10);
+            } else if (removed) {
+                Say("Wordpad++ was removed",210,43,360,82,16,true);
+                Say("Your documents and notebooks have been kept. Click Finish to close Setup.",212,145,343,97,10);
+            } else {
+                Say("Wordpad++ is ready",210,43,363,70,16,true);
+                Say("Setup has finished. Click Finish to close the wizard.",212,127,342,71,10);
+                Put(page,run,212,207,348,28).Text="Run Wordpad++";
+                if (docs.Checked || notes.Checked)
+                    Put(page,defaults,212,245,353,34).Text="Open Windows Default apps settings";
+            }
+        }
+        page.ResumeLayout(false);
+        next.Select();
+    }
+    string Selected() {
+        var list=new List<string>{"Core"};
+        if(start.Checked) list.Add("Start");
+        if(desktop.Checked) list.Add("Desktop");
+        if(docs.Checked) list.Add("Documents");
+        if(notes.Checked) list.Add("Notes");
+        return String.Join(",",list);
+    }
+    static string Destination(string input) {
+        string path=input.Trim().TrimEnd('\\','/');
+        if (path.Length<4 || path.Length>224 || path[1]!=':' || path[2]!='\\' ||
+            path.IndexOfAny(Path.GetInvalidPathChars())>=0 || path.Contains("\"") ||
+            !String.Equals(Path.GetFullPath(path),path,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Choose a full local folder path, such as C:\\Apps\\Wordpad++.");
+        if (File.Exists(path) || (Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any()))
+            throw new IOException("Choose an empty folder or a new folder for Wordpad++.");
+        return path;
+    }
+    static void Launch(string name) {
+        try { Process.Start(new ProcessStartInfo(name) {UseShellExecute=true}); }
+        catch (Exception ex) { MessageBox.Show(ex.Message,"Wordpad++ Setup"); }
+    }
+    async void Forward() {
+        if (busy) return;
+        if (step==5) {
+            if (!removed && !restart && problem==null) {
+                if (run.Checked) Launch(Path.Combine(directory.Text,"Wordpad++.exe"));
+                if (defaults.Checked) Launch("ms-settings:defaultapps");
+            }
+            Close(); return;
+        }
+        if (step==2) {
+            try { directory.Text=Destination(directory.Text); }
+            catch (Exception ex) { MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning); return; }
+        }
+        if (!installed && step<3) { ShowPage(step+1); return; }
+        removed=installed && remove.Checked;
+        if (removed && MessageBox.Show(this,"Remove Wordpad++ from this account? Your documents will be kept.",
+            Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes) return;
+        string dir=directory.Text, selected=Selected();
+        busy=true;
+        ShowPage(4);
+        try {
+            await Task.Run(() => Apply(dir,selected));
+            SHChangeNotify(0x08000000,0,IntPtr.Zero,IntPtr.Zero);
+        } catch(Exception ex) { problem=ex.Message; }
+        busy=false;
+        ShowPage(5);
+    }
+    static void Extract(string path) {
+        using(var source=Resource("Package"))
+        using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None))
+        using(var sha=SHA256.Create()) {
+            source.CopyTo(file); file.Position=0;
+            if (!BitConverter.ToString(sha.ComputeHash(file)).Replace("-","").Equals(Identity.Hash,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The installer is damaged. Please download it again.");
+        }
+    }
+    void Apply(string path,string selected) {
+        string temp=Path.Combine(Path.GetTempPath(),"WordpadSetup-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        string msi=Path.Combine(temp,"Wordpad.msi"), log=Path.Combine(temp,"Setup.log");
+        bool ok=false;
+        try {
+            string action;
+            if (removed) action="/x "+Identity.Product;
+            else {
+                Extract(msi);
+                action="/i \""+msi+"\" INSTALLDIR=\""+path.TrimEnd('\\')+"\" "+
+                    (installed?"REINSTALL=ALL REINSTALLMODE=vamus":"ADDLOCAL="+selected);
+            }
+            var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"msiexec.exe"),
+                action+" /qn /norestart /L*v \""+log+"\"") {UseShellExecute=false,WorkingDirectory=temp};
+            using(var process=Process.Start(info)) {
+                process.WaitForExit();
+                int code=process.ExitCode;
+                if(code!=0 && code!=3010)
+                    throw new IOException(new System.ComponentModel.Win32Exception(code).Message+" ("+code+")\r\n\r\nSetup log\r\n"+log);
+                restart=code==3010;
+            }
+            ok=true;
+        } finally {
+            try {
+                File.Delete(msi);
+                if (ok) { File.Delete(log); Directory.Delete(temp,false); }
+            } catch(IOException) {} catch(UnauthorizedAccessException) {}
+        }
+    }
+}

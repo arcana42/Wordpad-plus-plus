@@ -35,6 +35,46 @@ pub struct Page {
     pub blocks: Vec<Block>,
 }
 
+/// A text area is kept as real paragraphs so exports to linear formats
+/// still contain its text. Consecutive paragraphs share one outline.
+pub type TextArea = ((i32, i32), Vec<Block>);
+
+pub fn area_origin(b: &Block) -> Option<(i32, i32)> {
+    match b {
+        Block::Para(p) => p.extra.note_at,
+        Block::Table(_) => None,
+    }
+}
+
+pub fn take_areas(doc: &mut Vec<Block>) -> Vec<TextArea> {
+    let mut areas: Vec<TextArea> = Vec::new();
+    let Some(start) = doc.iter().position(|b| area_origin(b).is_some()) else { return areas };
+    for mut block in doc.split_off(start) {
+        let at = match &mut block {
+            Block::Para(p) => p.extra.note_at.take(),
+            _ => None,
+        };
+        if let Some(at) = at {
+            if areas.last().map(|a| a.0) != Some(at) {
+                areas.push((at, Vec::new()));
+            }
+            areas.last_mut().unwrap().1.push(block);
+        } else {
+            doc.push(block);
+        }
+    }
+    areas
+}
+
+pub fn append_area(doc: &mut Vec<Block>, at: (i32, i32), mut blocks: Vec<Block>) {
+    for block in &mut blocks {
+        if let Block::Para(p) = block {
+            p.extra.note_at = Some(at);
+        }
+    }
+    doc.extend(blocks);
+}
+
 /// Indent per outline level, in twips (a quarter inch).
 const INDENT: i32 = 360;
 /// OneNote's default text: Calibri 11 pt.
@@ -341,6 +381,7 @@ fn convert_section(section: &onenote_parser::section::Section, name: String) -> 
 fn page_head(title: &str, created: i64) -> Vec<Block> {
     let mut out = Vec::new();
     let mut heading = Paragraph::default();
+    heading.extra.note_created = Some(created);
     heading.runs.push((
         Font {
             face: "Calibri Light".into(),
@@ -442,6 +483,13 @@ fn convert_page(page: &OnePage) -> Page {
         items.push((start, Item::Drawing(list)));
     }
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut areas = vec![];
+    // The first outline in storage order is the main flow. A separate
+    // outline may be above it, even on a page with no body text yet.
+    let main = page.contents().iter().find_map(|item| match item {
+        PageContent::Outline(o) => Some(o),
+        _ => None,
+    });
     for (_, item) in items {
         match item {
             Item::Drawing(list) => {
@@ -449,7 +497,24 @@ fn convert_page(page: &OnePage) -> Page {
                     out.push(Block::Para(p));
                 }
             }
-            Item::Content(PageContent::Outline(o)) => outline(o.items(), 0, &mut out),
+            Item::Content(PageContent::Outline(o)) => {
+                let mut blocks = Vec::new();
+                outline(o.items(), 0, &mut blocks);
+                // Keep tables, attachments and pictures in the main editor.
+                let positioned = main.is_some_and(|first| !std::ptr::eq(first, o));
+                let origin = o.offset_horizontal().zip(o.offset_vertical())
+                    .filter(|(x,y)| x.is_finite() && y.is_finite() && *x >= 0. && *y >= 0.);
+                if let Some((x, y)) = origin.filter(|_| positioned && blocks.iter().all(|b| {
+                    matches!(b, Block::Para(p) if p.extra.images.is_empty() && p.extra.nested.is_none()
+                        && p.runs.iter().all(|(f,_)| f.attachment.is_none()))
+                })) {
+                    let at = (((x * 720.).round() as i32 - crate::onenote_write::TEXT_LEFT).max(0),
+                              (y * 720.).round() as i32);
+                    append_area(&mut areas, at, blocks);
+                } else {
+                    out.extend(blocks);
+                }
+            }
             Item::Content(PageContent::Image(i)) => {
                 if let Some(mut p) = picture(i) {
                     // A picture on the page itself, not in an outline, keeps
@@ -482,6 +547,7 @@ fn convert_page(page: &OnePage) -> Page {
     if out.len() == 1 {
         out.push(Block::Para(Paragraph::default()));
     }
+    out.extend(areas);
     Page {
         title,
         level: page.level(),

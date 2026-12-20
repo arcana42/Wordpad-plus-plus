@@ -253,13 +253,14 @@ fn click_drag_and_release() {
                 y: top + 10
             }));
             assert_eq!(first(), 0);
+            assert!(!app.begin_scroll(point(top + height - 8)));
+            app.command(SHOW_SCROLL);
             assert!(app.begin_scroll(point(top + height - 8)));
             app.end_scroll();
             assert_eq!(first(), 1);
             app.begin_scroll(point(top + 8));
             app.end_scroll();
             assert_eq!(first(), 0);
-            app.command(SHOW_SCROLL);
             let old_thumb = app.scroll_thumb();
             assert!(old_thumb.2);
             app.begin_scroll(point(top + height * 3 / 4));

@@ -9,6 +9,8 @@
 //! editor keeps its own history of insertions, deletions and tag changes.
 #[path = "edit/floats.rs"]
 mod floats;
+#[path = "edit/areas.rs"]
+mod areas;
 
 use crate::linux::widgets::{Picture, View};
 use crate::{
@@ -192,6 +194,7 @@ pub struct Inner {
     free: Cell<bool>,
     /// Pictures placed freely, shown over the page.
     floats: RefCell<Vec<floats::Float>>,
+    areas: RefCell<Vec<areas::Area>>,
     float_pending: Cell<bool>,
     /// A picture being dragged out of the text, and the faint copy shown.
     drag: RefCell<Option<floats::Drag>>,
@@ -220,6 +223,15 @@ pub enum Item {
     Table(Table),
 }
 
+/// The font chosen last, which new documents and plain text start in.
+pub fn default_font() -> Font {
+    let p = crate::prefs::get();
+    Font {
+        face: p.face,
+        size: p.size,
+        ..Font::default()
+    }
+}
 impl Editor {
     /// Create an editor for a whole document.
     pub fn new(content: Content) -> Result<Self> {
@@ -227,17 +239,19 @@ impl Editor {
         e.focus.replace(Rc::downgrade(&e.0));
         let doc = match content {
             Content::Document(doc) => doc,
-            Content::Plain(text) => text
-                .split('\n')
-                .map(|line| {
-                    let mut p = Paragraph::default();
-                    let line = line.trim_end_matches('\r');
-                    if !line.is_empty() {
-                        p.runs.push((Font::default(), line.into()));
-                    }
-                    Block::Para(p)
-                })
-                .collect(),
+            // Plain text and new documents use the remembered font. Empty
+            // lines get an empty run so their paragraph marks use it too.
+            Content::Plain(text) => {
+                let font = default_font();
+                text.split('\n')
+                    .map(|line| {
+                        let mut p = Paragraph::default();
+                        p.runs
+                            .push((font.clone(), line.trim_end_matches('\r').into()));
+                        Block::Para(p)
+                    })
+                    .collect()
+            }
             Content::Rich(bytes) => crate::linux::rtf::decode(&bytes)?,
         };
         e.install(doc)?;
@@ -311,6 +325,7 @@ impl Editor {
             base: if cell { 5 } else { MARGIN },
             free: Cell::new(false),
             floats: RefCell::default(),
+            areas: RefCell::default(),
             float_pending: Cell::new(false),
             drag: RefCell::default(),
             ghost: RefCell::default(),
@@ -476,10 +491,12 @@ impl Editor {
             .into_iter()
             .find(|t| class(t).is_some_and(|v| v.0 == c))
     }
+    /// The font of a character. Text not yet given a font (typing, before
+    /// its tag is applied) has the default font that it will be given.
     fn font_at(&self, it: &gtk::TextIter) -> Font {
         self.tag_at(it, Class::Font)
             .and_then(|t| self.font_of(&t))
-            .unwrap_or_default()
+            .unwrap_or_else(default_font)
     }
     fn layout_at_line(&self, line: i32) -> Layout {
         let Some(it) = self.buffer.iter_at_line(line) else {
@@ -678,6 +695,7 @@ impl Editor {
                 }
             }
         });
+        self.connect_areas();
         self.connect_picture_drag();
         let w = self.weak();
         b.connect_modified_changed(move |_| {
@@ -1021,7 +1039,7 @@ impl Editor {
                     next.forward_char();
                     if self.tag_at(&it, Class::Font).is_none() {
                         self.buffer
-                            .apply_tag(&self.font_tag(&Font::default()), &it, &next);
+                            .apply_tag(&self.font_tag(&default_font()), &it, &next);
                     }
                     it = next;
                 }
@@ -1571,6 +1589,7 @@ impl Editor {
                 p.extra.columns = meta.columns;
             }
         }
+        self.capture_areas(&mut doc);
         doc
     }
     fn paragraphs(&self) -> Vec<Paragraph> {
@@ -1593,6 +1612,9 @@ impl Editor {
     pub fn set_dirty(&self, on: bool) {
         self.buffer.set_modified(on);
         if !on {
+            for a in self.areas.borrow().iter() {
+                a.editor.set_dirty(false);
+            }
             for t in self.tables.borrow().iter() {
                 for cell in t.rows.borrow().iter().flatten() {
                     cell.set_dirty(false);
@@ -1604,6 +1626,12 @@ impl Editor {
     pub fn visible_text(&self) -> String {
         let (a, b) = self.buffer.bounds();
         let mut s = self.buffer.text(&a, &b, false).to_string();
+        for area in self.areas.borrow().iter() {
+            if area.editor.buffer.char_count() > 0 {
+                s.push('\n');
+                s.push_str(&area.editor.visible_text());
+            }
+        }
         for t in self
             .tables
             .borrow()
@@ -1676,6 +1704,9 @@ impl Editor {
         self.schedule_floats();
     }
     fn restyle(&self) {
+        for area in self.areas.borrow().iter() {
+            area.editor.restyle();
+        }
         for (f, t) in self.fonts.borrow().0.iter() {
             self.style_font(t, f);
         }
@@ -1707,6 +1738,7 @@ impl Editor {
     fn set_width(&self, w: i32) {
         let w = w.max(60);
         if self.width.replace(w) != w {
+            if !self.areas.borrow().is_empty() { self.schedule_floats(); }
             let me = self.weak();
             glib::idle_add_local_once(move || {
                 if let Some(e) = Editor::up(&me) {

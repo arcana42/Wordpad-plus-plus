@@ -58,6 +58,12 @@ fn editor_workflows() {
     notebook_edits();
     notebook_pictures();
     free_pictures();
+    let application = gtk::Application::new(
+        Some("io.github.arcana42.WordpadPlusPlus.Tests"),
+        gtk::gio::ApplicationFlags::NON_UNIQUE,
+    );
+    application.register(None::<&gtk::gio::Cancellable>).unwrap();
+    super::window::remembered_settings(&application);
 }
 
 /// On notebook pages a picture can be placed anywhere on the page: it

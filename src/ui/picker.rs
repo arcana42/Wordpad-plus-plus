@@ -134,6 +134,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
 }
 
 pub(super) unsafe fn choose(app: &App, anchor: Box2) -> Option<(usize, usize)> {
+    let target = app.typing_editor();
     let class = WNDCLASSW {
         lpfnWndProc: Some(proc),
         hInstance: GetModuleHandleW(null()),
@@ -286,12 +287,20 @@ pub(super) unsafe fn choose(app: &App, anchor: Box2) -> Option<(usize, usize)> {
     }
     DestroyWindow(h);
     if IsWindow(app.hwnd) != 0 {
-        SetFocus(app.edit.get().0);
+        if IsWindow(target.0) != 0 {
+            SetFocus(target.0);
+        }
     }
     result
 }
 #[test]
 fn grid_bounds() {
+    for col in 0..COLS {
+        for row in 0..ROWS {
+            assert_eq!(grid(12 + col * STEP + STEP / 2, 40 + row * STEP + STEP / 2),
+                Some((col + 1, row + 1)));
+        }
+    }
     assert_eq!(grid(12, 40), Some((1, 1)));
     assert_eq!(grid(241, 223), Some((10, 8)));
     assert_eq!(grid(242, 40), None);

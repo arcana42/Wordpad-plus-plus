@@ -3,6 +3,8 @@
 //! ODT, page layout and PDF code.
 #![windows_subsystem = "windows"]
 
+mod dark_chrome;
+
 #[cfg(windows)]
 include!("windows_main.rs");
 

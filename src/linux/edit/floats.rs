@@ -32,7 +32,7 @@ impl Editor {
     }
 
     /// Buffer pixels for a position on the page, in twips.
-    fn float_px(&self, at: (i32, i32)) -> (i32, i32) {
+    pub(super) fn float_px(&self, at: (i32, i32)) -> (i32, i32) {
         let z = self.zoom.get();
         (
             self.base + (at.0 as f64 / 15. * z).round() as i32,
@@ -40,7 +40,7 @@ impl Editor {
         )
     }
     /// A position on the page, in twips, for buffer pixels.
-    fn float_at(&self, x: i32, y: i32) -> (i32, i32) {
+    pub(super) fn float_at(&self, x: i32, y: i32) -> (i32, i32) {
         let z = self.zoom.get().max(0.1);
         (
             (((x - self.base) as f64 / z) * 15.).round().max(0.) as i32,
@@ -100,6 +100,7 @@ impl Editor {
         if self.cell {
             return;
         }
+        self.sync_areas();
         let placed: Vec<(i32, Picture)> =
             self.buffer_pictures().into_iter().filter(|(_, p)| p.placed()).collect();
         let mut floats = self.floats.borrow_mut();
@@ -306,7 +307,7 @@ impl Editor {
     }
 
     /// The picture in the text under a point of the view, if any.
-    fn picture_under(&self, x: f64, y: f64) -> Option<(i32, Picture, gdk::Rectangle)> {
+    pub(super) fn picture_under(&self, x: f64, y: f64) -> Option<(i32, Picture, gdk::Rectangle)> {
         let (bx, by) =
             self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
         let it = self.view.iter_at_location(bx, by)?;

@@ -58,7 +58,8 @@ try {
         $env:Path = "$env:CARGO_HOME\bin;$env:Path"
     }
     if ($Test) {
-        cargo test --release --locked -- --include-ignored
+        # The out-of-process Windows print host can require manual interaction.
+        cargo test --release --locked -- --include-ignored --skip printer_cancel
         if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
     }
     cargo build --release --locked

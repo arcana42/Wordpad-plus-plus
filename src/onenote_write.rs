@@ -1141,7 +1141,7 @@ impl PageWriter {
         self.element(vec![id], children, list)
     }
     /// An outline, laid out the way OneNote lays out its own.
-    fn outline(&mut self, elements: Vec<ExGuid>, title: bool, vertical: f32) -> ExGuid {
+    fn outline(&mut self, elements: Vec<ExGuid>, title: bool, at: Option<(i32, i32)>) -> ExGuid {
         let mut props = vec![
             (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
             (prop::ELEMENT_CHILD_NODES, Value::Objects(elements)),
@@ -1162,10 +1162,11 @@ impl PageWriter {
                 (prop::LAYOUT_MAX_WIDTH, float(12.0)),
             ]);
         } else {
+            let (x, y) = at.unwrap_or((0, 1800));
             props.extend([
-                (prop::LAYOUT_MAX_WIDTH, float(13.0)),
-                (prop::OFFSET_HORIZ, float(1.0)),
-                (prop::OFFSET_VERT, float(vertical)),
+                (prop::LAYOUT_MAX_WIDTH, float(if at.is_some() { AREA_WIDTH } else { 13.0 })),
+                (prop::OFFSET_HORIZ, float((x as f32 + TEXT_LEFT as f32) / 720.)),
+                (prop::OFFSET_VERT, float(y as f32 / 720.)),
                 (prop::LAYOUT_ALIGNMENT_SELF, Value::U32(9)),
             ]);
         }
@@ -1174,7 +1175,7 @@ impl PageWriter {
 }
 
 /// Turns the body's paragraphs into nested outline elements, by indent.
-fn body_elements(w: &mut PageWriter, blocks: &[Block]) -> Vec<ExGuid> {
+fn body_elements<'a>(w: &mut PageWriter, blocks: impl IntoIterator<Item = &'a Block>) -> Vec<ExGuid> {
     // Each item: its depth, the element or rich text, its list, and children.
     struct Item {
         depth: i32,
@@ -1318,6 +1319,8 @@ struct WrittenPage {
 /// How far the page's text is from the left of the page, in twips: the
 /// title's outline offset.
 pub const TEXT_LEFT: i32 = 720;
+/// Four inches in OneNote's half-inch units.
+const AREA_WIDTH: f32 = 8.0;
 
 fn write_page(page: &Page) -> WrittenPage {
     let mut w = PageWriter::new();
@@ -1330,7 +1333,7 @@ fn write_page(page: &Page) -> WrittenPage {
     };
     let title_text = w.rich_text(&[(title_font, title.clone())], title_style, true);
     let title_element = w.element(vec![title_text], vec![], None);
-    let title_outline = w.outline(vec![title_element], true, 0.0);
+    let title_outline = w.outline(vec![title_element], true, None);
     let mut title_props = vec![
         (prop::LAST_MODIFIED_TIME, Value::U32(w.now)),
         (prop::OFFSET_HORIZ, float(0.0)),
@@ -1341,10 +1344,22 @@ fn write_page(page: &Page) -> WrittenPage {
     title_props.push((0x14001CF1, Value::U32(0)));
     title_props.push((prop::ELEMENT_CHILD_NODES, Value::Objects(vec![title_outline])));
     let title_node = w.add(jcid::TITLE, title_props);
-    let elements = body_elements(&mut w, body);
+    use crate::onenote::area_origin;
+    let mut elements = body_elements(&mut w, body.iter().filter(|b| area_origin(b).is_none()));
+    // Always keep the body first, even when all text is in separate outlines.
+    if elements.is_empty() && body.iter().any(|b| area_origin(b).is_some()) {
+        elements = body_elements(&mut w, &[Block::Para(Paragraph::default())]);
+    }
     let mut page_children = vec![];
     if !elements.is_empty() {
-        page_children.push(w.outline(elements, false, 2.5));
+        page_children.push(w.outline(elements, false, None));
+    }
+    for blocks in body.chunk_by(|a, b| area_origin(a) == area_origin(b)) {
+        let Some(at) = area_origin(&blocks[0]) else { continue };
+        let elements = body_elements(&mut w, blocks);
+        if !elements.is_empty() {
+            page_children.push(w.outline(elements, false, Some(at)));
+        }
     }
     // Pictures placed freely are on the page itself, wherever their
     // paragraph is (the title's included).
@@ -1406,7 +1421,16 @@ fn write_page(page: &Page) -> WrittenPage {
         ],
     );
     let guid = new_guid();
-    let created = filetime();
+    // Keep the page's original date across Save As. The revision above
+    // still records the current modification time.
+    let created = page.blocks.first().and_then(|b| match b {
+        Block::Para(p) => p.extra.note_created,
+        _ => None,
+    })
+    .and_then(|unix| unix.checked_add(11_644_473_600))
+    .and_then(|s| u64::try_from(s).ok())
+    .and_then(|s| s.checked_mul(10_000_000))
+    .unwrap_or_else(filetime);
     let metadata = page_metadata(&mut w, &title, page.level, guid, created);
     WrittenPage {
         space: Space {
@@ -1758,6 +1782,8 @@ fn package_parts(native: &[u8]) -> Option<(String, Vec<u8>)> {
 pub(crate) mod tests {
     use super::*;
     use crate::odt::Paragraph;
+    include!("../qa/matrix.rs");
+    include!("../qa/after.rs");
 
     fn para(text: &str) -> Block {
         let mut p = Paragraph::default();

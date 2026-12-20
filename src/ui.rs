@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod areas;
 pub(crate) mod dialogs;
 pub(crate) mod floats;
 mod flyout;
@@ -6,11 +7,13 @@ pub(crate) mod notebook;
 use notebook::{SIDEBAR, TABS_HEIGHT};
 mod picker;
 mod ribbon;
+#[cfg(test)]
+mod audit;
+#[cfg(test)]
+use audit::TrackPopupMenu;
 
 const ICON: &str = "Segoe MDL2 Assets";
-/// Dark mode's glass: the top of the title bar, where it meets the ribbon,
-/// and the ribbon's foot, which is the panel color. The same as on Linux.
-const SHEEN: [u32; 3] = [0x262626, 0x1f1f1f, 0x141414];
+use crate::dark_chrome as glass;
 
 pub unsafe fn font(height: i32, weight: i32, name: &str) -> HFONT {
     CreateFontW(
@@ -113,20 +116,37 @@ impl Canvas<'_> {
         SelectObject(self.dc, old);
         DeleteObject(f);
     }
-    /// A vertical sheen: `top` at the top, `middle` where the title bar
-    /// meets the ribbon, 42 pixels down, and `foot` at the bottom.
-    unsafe fn sheen(&self, b: Box2, [top, middle, foot]: [u32; 3]) {
-        let mix = |a: u32, z: u32, t: i32, n: i32| {
-            let ch = |s: u32| {
-                let (x, y) = ((a >> s & 255) as i32, (z >> s & 255) as i32);
-                ((x + (y - x) * t / n.max(1)) as u32) << s
-            };
-            ch(16) | ch(8) | ch(0)
-        };
-        let split = 42.min(b.3);
-        for y in 0..b.3 {
-            let color = if y < split { mix(top, middle, y, split) } else { mix(middle, foot, y - split, b.3 - split) };
-            self.fill(Box2(b.0, b.1 + y, b.2, 1), color);
+    // Paint contiguous bands of equal RGB together. The title and ribbon
+    // use one continuous horizontal gradient, including when folded.
+    unsafe fn glass(&self, b: Box2, stops: &[(i32, u32)], horizontal: bool) {
+        let length = if horizontal { b.2 } else { b.3 };
+        for pair in stops.windows(2) {
+            let (p, a) = pair[0];
+            let (q, z) = pair[1];
+            let start = length * p / 100;
+            let end = length * q / 100;
+            let n = end - start;
+            if n <= 0 { continue; }
+            let mut first = start;
+            let mut last = a;
+            for x in start + 1..=end {
+                let mix = |shift: u32| {
+                    let v = ((a >> shift) & 255) as i32;
+                    let w = ((z >> shift) & 255) as i32;
+                    (((v * (end - x) + w * (x - start) + n / 2) / n) as u32) << shift
+                };
+                let next = mix(16) | mix(8) | mix(0);
+                if next != last || x == end {
+                    let band = if horizontal {
+                        Box2(b.0 + first, b.1, x - first, b.3)
+                    } else {
+                        Box2(b.0, b.1 + first, b.2, x - first)
+                    };
+                    self.fill(band, last);
+                    first = x;
+                    last = next;
+                }
+            }
         }
     }
     unsafe fn label(&self, b: Box2, s: &str, size: i32, c: u32) {
@@ -308,6 +328,9 @@ impl App {
         (self.px(b.1), self.px(b.3))
     }
     pub unsafe fn on_track(&self, pt: POINT) -> bool {
+        if !self.scrollbar.get() {
+            return false;
+        }
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
         pt.x >= self.px(w - 18)
@@ -413,6 +436,7 @@ impl App {
         let side = 18;
         let width = (b.2 - 2 * side).max(1);
         theme::apply(self, e.0);
+        theme::backdrop(self, p(if self.bars().0 { b.1 } else { self.ribbon_bottom() }), p(b.0));
         MoveWindow(
             e.0,
             p(b.0 + side),
@@ -428,6 +452,7 @@ impl App {
         e.msg(WM_USER + 72, 0, isize::from(self.wrap.get() == NOWRAP));
         e.msg(WM_USER + 225, self.zoom.get() as usize, 100);
         ShowWindow(e.0, SW_SHOWNA);
+        self.position_areas(true);
         for (h, x) in [(self.search, 26), (self.replace, 300)] {
             MoveWindow(h, p(x), p(self.ribbon_bottom() + 14), p(166), p(20), 1);
             ShowWindow(
@@ -447,10 +472,61 @@ impl App {
         let (w, h) = self.dimensions();
         if w > 0 && h > 0 {
             let mem = CreateCompatibleDC(dc);
-            let bitmap = CreateCompatibleBitmap(dc, self.px(w), self.px(h));
+            let (width, height) = (self.px(w), self.px(h));
+            let mut bits = null_mut();
+            let mut bitmap = null_mut();
+            if self.glass.get().is_some() {
+                let mut info: BITMAPINFO = zeroed();
+                info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as _;
+                info.bmiHeader.biWidth = width;
+                info.bmiHeader.biHeight = -height;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            }
+            if bitmap.is_null() {
+                bits = null_mut();
+                bitmap = CreateCompatibleBitmap(dc, width, height);
+            }
             let prev = SelectObject(mem, bitmap);
             self.draw(mem, w, h);
-            BitBlt(dc, 0, 0, self.px(w), self.px(h), mem, 0, 0, SRCCOPY);
+            if let Some((top, left)) = self.glass.get().filter(|_| !bits.is_null()) {
+                GdiFlush();
+                let pixels = std::slice::from_raw_parts_mut(
+                    bits.cast::<u32>(), width as usize * height as usize,
+                );
+                let page = self.page(w, h);
+                let sidebar = self.px(page.1)..self.px(page.1 + page.3);
+                // Cover the system caption glyphs under our custom window buttons.
+                let buttons = width.saturating_sub(self.px(150)).max(0);
+                let title_height = self.px(42);
+                for (y, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
+                    let y = y as i32;
+                    let len = if y < top { width } else { left.min(width) };
+                    let glass_end = if y < title_height {
+                        buttons
+                    } else if y < top || sidebar.contains(&y) {
+                        len
+                    } else {
+                        0
+                    } as usize;
+                    for (x, pixel) in row[..len as usize].iter_mut().enumerate() {
+                        // GDI leaves alpha undefined. Keep controls and text opaque.
+                        // Let 1/8 of the dark system material through the tint.
+                        // Compensate for the measured contribution of dark Mica Alt.
+                        let color = *pixel & 0xffffff;
+                        *pixel = if x < glass_end && (0x090a0d..=0x0c111c).contains(&color)
+                            && (10..=17).contains(&(color >> 8 & 255))
+                            && (12..=28).contains(&(color & 255))
+                        {
+                            0xdf000000 | (color - 0x010102)
+                        } else {
+                            0xff000000 | color
+                        };
+                    }
+                }
+            }
+            BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
             SelectObject(mem, prev);
             DeleteObject(bitmap);
             DeleteDC(mem);
@@ -475,7 +551,7 @@ impl App {
             foreground: ink,
             hover,
         };
-        let editor = self.edit.get();
+        let editor = self.typing_editor();
         let (f, p) = self
             .ribbon_snapshot
             .get()
@@ -484,10 +560,13 @@ impl App {
         c.fill(Box2(0, 0, w, h), panel);
         c.fill(Box2(0, 0, w, 42), caption.background);
         if dark {
-            // The sheen runs from the top of the title bar down the ribbon,
-            // with a faint highlight along the top edge.
-            c.sheen(Box2(0, 0, w, self.ribbon_bottom()), SHEEN);
-            c.fill(Box2(0, 0, w, 1), 0x2e2e2e);
+            c.glass(Box2(0, 0, w, self.ribbon_bottom()), &glass::TOP, true);
+            if self.bars().0 {
+                c.glass(Box2(0, page.1 - TABS_HEIGHT, w, TABS_HEIGHT), &glass::TOP, true);
+            }
+            if page.0 > 0 {
+                c.glass(Box2(0, page.1, page.0, page.3), &glass::SIDE, false);
+            }
         }
         c.fill(page, paper);
         if self.scrollbar.get() {
@@ -537,7 +616,9 @@ impl App {
         drop(margins);
         let title = self.title();
         c.label(Box2(109, 0, w - 288, 42), &title, 13, caption.foreground);
-        c.fill(Box2(0, 41, w, 1), line);
+        if !dark {
+            c.fill(Box2(0, 41, w, 1), line);
+        }
         let bottom = self.ribbon_bottom();
         if !self.folded.get() {
             ribbon::separators(&c, w, line);
@@ -650,7 +731,13 @@ impl App {
             }
             let hot = hovered == id;
             let header = b.1 < 42;
-            let hover = if header { caption.hover } else { hover };
+            let hover = if matches!(id, FILE | VIEW) {
+                glass::MENU_HOVER
+            } else if header {
+                caption.hover
+            } else {
+                hover
+            };
             let ink = if header { caption.foreground } else { ink };
             let active = match id {
                 BOLD => f.active(edit::BOLD),
@@ -901,9 +988,9 @@ impl App {
     }
     pub unsafe fn menu(&self, id: u16) {
         if let Some((_, b)) = self.buttons().into_iter().find(|(k, _)| *k == id) {
-            if id == TABLE && !self.edit.get().inside_table() {
+            if id == TABLE && !self.typing_editor().inside_table() {
                 if let Some((cols, rows)) = picker::choose(self, b) {
-                    if self.edit.get().insert_table(cols, rows) {
+                    if self.typing_editor().insert_table(cols, rows) {
                         self.update();
                     }
                 }
@@ -1019,7 +1106,7 @@ impl App {
             HEADING => HEADING_ITEMS,
             _ => &[],
         };
-        let para = self.edit.get().para();
+        let para = self.typing_editor().para();
         let objects = if id == OBJECTS {
             tools::embedded_objects(self)
         } else {
@@ -1049,19 +1136,21 @@ impl App {
                 item(OBJECT_FIRST + i as u16, &obj.label, false);
             }
         }
+        let placed = self.float_selected.get().is_some();
         if id == OBJECTS
-            && self
+            && (placed || self
                 .objects
                 .borrow()
                 .get(self.edit.get().slot())
-                .is_some_and(|p| !p.images.is_empty())
+                .is_some_and(|p| !p.images.is_empty()))
         {
             item(0, "", false);
             for &(cmd, title) in PICTURE_ITEMS {
+                if placed && cmd == FLOAT_SIDE { continue; }
                 item(cmd, title, false);
             }
         }
-        let f = self.edit.get().format();
+        let f = self.typing_editor().format();
         if id == FONT {
             for (n, name) in FONTS.iter().enumerate() {
                 item(100 + n as u16, name, *name == f.name());
@@ -1173,7 +1262,7 @@ mod tests {
         unsafe {
             OleInitialize(null());
             LoadLibraryW(w!("Msftedit.dll"));
-            let (width, height) = (LETTER_WIDTH, 900);
+            let (width, height) = (1340, 650);
             let h = CreateWindowExW(
                 0,
                 w!("STATIC"),
@@ -1248,11 +1337,32 @@ mod tests {
                 ("-color", false, COLOR),
                 ("-highlight", true, MARK),
                 ("-dark-file", true, FILE),
+                ("-dark-save", true, AS),
                 ("-view", false, VIEW),
+                ("-dark-view", true, VIEW),
+                ("-dark-wrap", true, NOWRAP),
+                ("-dark-notebook", true, 0),
+                ("-light-notebook", false, 0),
             ] {
-                app.hover.set(if id == AS { FILE } else { id });
+                app.hover.set(match id { AS => FILE, NOWRAP => VIEW, _ => id });
                 app.dark.set(dark);
-                if id == VIEW {
+                if suffix == "-dark-notebook" {
+                    let sections = [("Field notes", 0xb88be7), ("Research", 0x65b6ca), ("Planning", 0xe3a96f)]
+                        .into_iter().map(|(name, color)| crate::onenote::Section {
+                            name: name.into(),
+                            color: Some(color),
+                            pages: ["Cedar Ridge", "Trail observations", "Site photographs", "Next visit"]
+                                .into_iter().map(|title| crate::onenote::Page {
+                                    title: title.into(), level: 0, blocks: structure::sample(),
+                                }).collect(),
+                        }).collect();
+                    app.install_notebook(Some("Field notes.onepkg".into()), sections, None, (0, 0));
+                    app.tabs.set(true);
+                    app.show_pages.set(true);
+                    app.toc_open.set(false);
+                }
+                let e = app.edit.get();
+                if suffix == "-view" {
                     e.msg(EM_SETSEL, usize::MAX, -1);
                     e.msg(EM_REPLACESEL, 0, wide(&"\r".repeat(120)).as_ptr() as _);
                     e.msg(EM_SETSEL, 0, 0);
@@ -1260,12 +1370,44 @@ mod tests {
                 }
                 app.scrollbar.set(id == VIEW);
                 app.layout();
+                if suffix.ends_with("-notebook") {
+                    for width in [650, w] {
+                        let tabs = app.notebook_buttons(width, app.page(width, height));
+                        let sections: Vec<_> = tabs.iter()
+                            .filter(|(id, _)| (SECTION_FIRST..=SECTION_LAST).contains(id))
+                            .map(|(_, b)| *b).collect();
+                        assert_eq!(sections.len(), 3);
+                        for pair in sections.windows(2) {
+                            let (a, b) = (pair[0], pair[1]);
+                            assert_eq!(a.0 + a.2, b.0);
+                            assert!(a.inside(b.0 - 1, b.1) && !a.inside(b.0, b.1));
+                            assert!(b.inside(b.0, b.1));
+                        }
+                    }
+                }
+                if suffix == "-dark-notebook" {
+                    for (x, y, text) in [(700, 92, "Bring the trail map on Friday."),
+                                          (480, 310, "Check the west ridge before sunset.")] {
+                        assert!(app.click_paper(e, POINT { x, y }));
+                        let a = app.page_areas(e.0).last().unwrap().editor;
+                        a.msg(EM_REPLACESEL, 1, wide(text).as_ptr() as _);
+                    }
+                    app.position_areas(true);
+                }
                 SetViewportOrgEx(dc, 0, 0, null_mut());
                 app.draw(dc, w, height);
                 let mut r: RECT = zeroed();
                 GetWindowRect(e.0, &mut r);
                 SetViewportOrgEx(dc, r.left, r.top, null_mut());
                 e.msg(WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                for a in app.page_areas(e.0) {
+                    GetWindowRect(a.editor.0, &mut r);
+                    SetViewportOrgEx(dc, r.left, r.top, null_mut());
+                    let saved = SaveDC(dc);
+                    IntersectClipRect(dc, 0, 0, r.right - r.left, r.bottom - r.top);
+                    a.editor.msg(WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                    RestoreDC(dc, saved);
+                }
                 if matches!(id, OBJECTS | HEADING | ALIGN_MENU) {
                     let anchor = app.buttons().into_iter().find(|a| a.0 == id).unwrap().1;
                     SetViewportOrgEx(

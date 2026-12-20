@@ -1,5 +1,8 @@
 //! Shared layout and keyboard navigation for File, View and the two color palettes.
 use super::*;
+#[cfg(test)]
+#[path="audit/flyouts.rs"]
+mod audit_flyouts;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Choice {
@@ -478,9 +481,25 @@ impl<'a> Menu<'a> {
             .or(Some(i))
     }
 
+    fn view_extension(&self) -> Option<Box2> {
+        if self.id != VIEW || self.pane == 0 {
+            return None;
+        }
+        let mut rows = self.items.iter().filter(|i| i.rect.0 > 206);
+        let first = rows.next()?.rect;
+        let last = rows.next_back().map_or(first, |i| i.rect);
+        let top = first.1 - 5;
+        Some(Box2(206, top, self.bounds.2 - 206, last.1 + last.3 + 5 - top))
+    }
     unsafe fn draw(&self, dc: HDC) {
         let c = Canvas { dc, app: self.app };
         SetBkMode(dc, TRANSPARENT as _);
+        let glass_menu = matches!(self.id, FILE | VIEW);
+        let mut colors = menu_colors(glass_menu || self.app.dark.get());
+        if glass_menu {
+            colors.hover = glass::MENU_HOVER;
+            colors.line = glass::MENU_EDGE;
+        }
         let MenuColors {
             panel,
             side,
@@ -489,16 +508,33 @@ impl<'a> Menu<'a> {
             line,
             accent,
             hover,
-        } = menu_colors(self.app.dark.get());
-        let Box2(_, _, w, h) = self.bounds;
+        } = colors;
+        let Box2(left, _, w, h) = self.bounds;
         c.fill(Box2(0, 0, w, h), line);
-        c.fill(Box2(1, 1, w - 2, h - 2), panel);
-        if self.id == FILE {
-            c.fill(Box2(206, 1, w - 207, h - 2), side);
+        let split = self.id == FILE || (self.id == VIEW && self.pane != 0);
+        let body = Box2(1, 1, w - 2, h - 2);
+        if glass_menu {
+            // Use the title bar's coordinate system even when a pane opens.
+            // Scaling the stops to the popup made its right half look navy.
+            let saved = SaveDC(dc);
+            let r = c.rect(body);
+            IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+            let width = self.app.dimensions().0.max(left + w);
+            c.glass(Box2(-left, 1, width, h - 2), &glass::TOP, true);
+            RestoreDC(dc, saved);
+            if let Some(Box2(x, y, width, height)) = self.view_extension() {
+                for edge in [y, y + height - 1] {
+                    c.fill(Box2(x, edge, width, 1), line);
+                }
+            }
+        } else {
+            c.fill(body, panel);
+            if split {
+                c.fill(Box2(206, 1, w - 207, h - 2), side);
+            }
+        }
+        if split {
             c.fill(Box2(205, 1, 1, h - 2), line);
-        } else if self.id == VIEW && self.pane != 0 {
-            c.fill(Box2(205, 0, 1, h), line);
-            c.fill(Box2(206, 1, w - 207, h - 2), side);
         }
         for b in &self.lines {
             c.fill(*b, line);
@@ -542,7 +578,7 @@ impl<'a> Menu<'a> {
                 }
                 continue;
             }
-            if hot || self.id == VIEW && item.choice == Choice::Expand(self.pane) {
+            if hot || self.pane != 0 && item.choice == Choice::Expand(self.pane) {
                 c.round(item.rect, hover, 4);
             }
             if let Choice::Expand(NEW | AS | PRINT) = item.choice {
@@ -633,9 +669,31 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         let dc = BeginPaint(h, &mut ps);
         let mem = CreateCompatibleDC(dc);
         let (width, height) = (menu.app.px(menu.bounds.2), menu.app.px(menu.bounds.3));
-        let bmp = CreateCompatibleBitmap(dc, width, height);
+        // A child popup straddles the DWM frame and the opaque editor.
+        // Set alpha explicitly so Windows cannot tint only the upper rows.
+        let mut bits = null_mut();
+        let mut bmp = null_mut();
+        if matches!(menu.id, FILE | VIEW) && menu.app.glass.get().is_some() {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as _;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        }
+        if bmp.is_null() {
+            bits = null_mut();
+            bmp = CreateCompatibleBitmap(dc, width, height);
+        }
         let old = SelectObject(mem, bmp);
         menu.draw(mem);
+        if !bits.is_null() {
+            GdiFlush();
+            for p in std::slice::from_raw_parts_mut(bits.cast::<u32>(), width as usize * height as usize) {
+                *p |= 0xff000000;
+            }
+        }
         BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp);
@@ -647,6 +705,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
 }
 unsafe fn choose(menu: &Menu) -> Option<Choice> {
     let app = menu.app;
+    let restore = app.typing_editor().0;
     let class = WNDCLASSW {
         lpfnWndProc: Some(proc),
         hInstance: GetModuleHandleW(null()),
@@ -673,12 +732,9 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
     if hwnd.is_null() {
         return None;
     }
-    if menu.id == VIEW && menu.pane != 0 {
-        let mut rows = menu.items.iter().filter(|i| i.rect.0 > 206);
-        let top = rows.next().unwrap().rect.1;
-        let bottom = rows.next_back().unwrap().rect.1 + 34;
+    if let Some(Box2(_, top, _, height)) = menu.view_extension() {
         let region = CreateRectRgn(0, 0, app.px(206), app.px(h));
-        let sub = CreateRectRgn(app.px(206), app.px(top - 5), app.px(w), app.px(bottom + 5));
+        let sub = CreateRectRgn(app.px(206), app.px(top), app.px(w), app.px(top + height));
         CombineRgn(region, region, sub, RGN_OR);
         DeleteObject(sub);
         if SetWindowRgn(hwnd, region, 1) == 0 {
@@ -824,7 +880,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
     }
     if IsWindow(app.hwnd) != 0 {
         if GetActiveWindow() == app.hwnd {
-            SetFocus(app.edit.get().0);
+            SetFocus(if IsWindow(restore) != 0 { restore } else { app.edit.get().0 });
         }
         InvalidateRect(app.edit.get().0, null(), 0);
     }
@@ -832,7 +888,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
 }
 impl App {
     pub(crate) unsafe fn set_color(&self, mark: bool, value: Option<u32>) {
-        let editor = self.edit.get();
+        let editor = self.typing_editor();
         if mark {
             self.marker.set(value)
         } else {
@@ -901,12 +957,18 @@ impl App {
 }
 #[cfg(test)]
 pub(super) unsafe fn preview(app: &App, id: u16, dc: HDC) {
-    let mut menu = Menu::new(app, if id == AS { FILE } else { id });
-    if id == AS {
-        menu.set_pane(AS);
+    let mut menu = Menu::new(app, match id { AS => FILE, NOWRAP => VIEW, _ => id });
+    if matches!(id, AS | NOWRAP) {
+        menu.set_pane(id);
     }
+    let saved = SaveDC(dc);
     SetViewportOrgEx(dc, app.px(menu.bounds.0), app.px(menu.bounds.1), null_mut());
+    if let Some(Box2(x, y, width, height)) = menu.view_extension() {
+        ExcludeClipRect(dc, app.px(x), 0, app.px(x + width), app.px(y));
+        ExcludeClipRect(dc, app.px(x), app.px(y + height), app.px(x + width), app.px(menu.bounds.3));
+    }
     menu.draw(dc);
+    RestoreDC(dc, saved);
 }
 
 #[test]

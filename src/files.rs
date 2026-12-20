@@ -193,7 +193,7 @@ pub(crate) fn decode(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8
             Ok((Content::Document(doc), Some(data)))
         }
         "rtf" if data.starts_with(br"{\rtf") => Ok((Content::Rich(data), None)),
-        "txt" => {
+        "txt" | "md" => {
             let text = String::from_utf8(data).map_err(|_| "Text files must use UTF-8.")?;
             if text.contains('\0') {
                 return Err("Binary data in text file.".into());
@@ -203,7 +203,7 @@ pub(crate) fn decode(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8
                 None,
             ))
         }
-        _ => Err("Open a valid .docx, .odt, .rtf or UTF-8 .txt file.".into()),
+        _ => Err("Open a valid .docx, .odt, .rtf, UTF-8 .md or .txt file.".into()),
     }
 }
 
@@ -222,7 +222,7 @@ pub fn save(path: &Path, content: Content) -> Result<()> {
         }
         ("pdf", Content::Document(doc)) => crate::pdf::encode(&doc)?,
         ("rtf", Content::Rich(data)) => data,
-        ("txt", Content::Plain(text)) => text.into_bytes(),
+        ("txt" | "md", Content::Plain(text)) => text.into_bytes(),
         _ => return Err("Unsupported file extension.".into()),
     };
     write_bytes(path, &bytes)
@@ -258,6 +258,19 @@ pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn standalone_markdown() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Project notes 漢字.MD");
+        let source = "# Café\r\n\r\n**Bold** and [notes](notes.md)";
+        fs::write(&path, source).unwrap();
+        assert!(crate::obsidian::open(&path).is_none());
+        let Content::Plain(text) = load(&path).unwrap() else { panic!() };
+        assert_eq!(text, source);
+        save(&path, Content::Plain(text)).unwrap();
+        assert_eq!(read(&path).unwrap(), source.as_bytes());
+        assert!(decode(vec![0, 1], "md").is_err());
+    }
     #[test]
     fn failed_save_preserves_original() {
         let dir = TempDir::new().unwrap();

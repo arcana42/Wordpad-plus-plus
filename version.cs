@@ -44,7 +44,7 @@ public static class WordpadFileVersion {
             Block("StringFileInfo",true,empty,
                 Block("040904B0",true,empty,
                     Field("Comments","Free software under the GNU General Public License, version 2"),
-                    Field("FileDescription","Wordpad++"),
+                    Field("FileDescription","Wordpad++ - Document and OneNote notebook editor"),
                     Field("FileVersion",version),
                     Field("OriginalFilename",Path.GetFileName(path)),
                     Field("ProductName","Wordpad++"),
@@ -58,9 +58,20 @@ public static class WordpadFileVersion {
             throw error;
         }
         try {
-            using(var icon=new BinaryReader(File.OpenRead(Path.Combine(Path.GetDirectoryName(path),"src","wordpad.ico"))))
+            // Group 1 is also loaded by the main window. Keep shortcut indices stable.
+            string root = Path.GetDirectoryName(path);
+            string[] files = {
+                Path.Combine(root, "src", "wordpad.ico"),
+                Path.Combine(root, "icons", "Writer-Blue.ico"),
+                Path.Combine(root, "icons", "Writer-Purple.ico"),
+                Path.Combine(root, "icons", "Writer-Purple-Quill.ico")
+            };
+            int imageId = 0, groupId = 0;
+            foreach (string file in files)
+            using(var icon=new BinaryReader(File.OpenRead(file)))
             using(var group=new MemoryStream())
             using(var writer=new BinaryWriter(group)){
+                groupId++;
                 writer.Write(icon.ReadBytes(4));
                 ushort count=icon.ReadUInt16();
                 writer.Write(count);
@@ -69,13 +80,14 @@ public static class WordpadFileVersion {
                     writer.Write(icon.ReadBytes(8));
                     int size=icon.ReadInt32();
                     writer.Write(size);
-                    writer.Write((ushort)n);
+                    writer.Write(checked((ushort)++imageId));
                     int offset=icon.ReadInt32();
                     icon.BaseStream.Position=offset;
                     var data=icon.ReadBytes(size);
-                    if(data.Length!=size || !UpdateResource(handle,(IntPtr)3,(IntPtr)n,0x409,data,(uint)size)) throw new Win32Exception();
+                    if(data.Length!=size) throw new InvalidDataException(file);
+                    if(!UpdateResource(handle,(IntPtr)3,(IntPtr)imageId,0x409,data,(uint)size)) throw new Win32Exception();
                 }
-                if(!UpdateResource(handle,(IntPtr)14,(IntPtr)1,0x409,group.ToArray(),(uint)group.Length)) throw new Win32Exception();
+                if(!UpdateResource(handle,(IntPtr)14,(IntPtr)groupId,0x409,group.ToArray(),(uint)group.Length)) throw new Win32Exception();
             }
         } catch { EndUpdateResource(handle,true); throw; }
         if (!EndUpdateResource(handle,false)) throw new Win32Exception();

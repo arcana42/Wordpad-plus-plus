@@ -21,6 +21,7 @@ pub struct NoteSection {
     /// The page last shown in this section.
     pub current: usize,
 }
+pub(super) type PictureState = (Vec<layout::Picture>, Option<(usize, layout::Extra)>);
 /// A page: a tab on the left.
 pub struct NotePage {
     pub title: String,
@@ -36,7 +37,8 @@ pub struct NotePage {
     /// earlier states of them to undo, each with the paragraph to restore
     /// when a picture was taken out of the text: where it is and its layout.
     pub floats: Vec<layout::Picture>,
-    pub float_undo: Vec<(Vec<layout::Picture>, Option<(usize, layout::Extra)>)>,
+    pub float_undo: Vec<PictureState>,
+    pub float_redo: Vec<PictureState>,
     /// The title line changed while the page was not open, so a vault saves
     /// the note from its blocks.
     pub retitled: bool,
@@ -48,7 +50,6 @@ pub const SIDEBAR: i32 = 210;
 // Sizes follow the Linux version's tabs.
 const ROW: i32 = 34;
 const ROW_GAP: i32 = 4;
-const TAB_GAP: i32 = 4;
 // Rows of the Table of Contents.
 const TOC_ROW: i32 = 28;
 const TOC_GAP: i32 = 4;
@@ -70,6 +71,7 @@ impl App {
     }
     pub unsafe fn set_clean(&self) {
         self.renamed.set(false);
+        for a in self.areas.borrow().iter() { a.editor.msg(EM_SETMODIFY, 0, 0); }
         self.edit.get().msg(EM_SETMODIFY, 0, 0);
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
             if let Some(e) = p.editor {
@@ -120,6 +122,7 @@ impl App {
                         note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
                         floats: vec![],
                         float_undo: vec![],
+                        float_redo: vec![],
                         retitled: false,
                     })
                     .collect(),
@@ -133,7 +136,7 @@ impl App {
         let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else {
             return;
         };
-        let (e, objects, floats) = match Self::make_editor(self.hwnd, &first.blocks) {
+        let (e, objects, floats, areas) = match Self::make_editor(self.hwnd, &first.blocks) {
             Ok(v) => v,
             Err(err) => {
                 self.message(&err, MB_ICONERROR);
@@ -146,6 +149,7 @@ impl App {
         let count = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
         self.ribbon_snapshot.set(None);
         self.leave_notebook();
+        self.areas.replace(areas);
         DestroyWindow(self.edit.replace(e).0);
         self.objects.replace(objects);
         self.notebook.replace(list);
@@ -176,6 +180,7 @@ impl App {
     /// Closes the notebook's pages, except the one shown, which the caller
     /// replaces.
     pub unsafe fn leave_notebook(&self) {
+        for a in self.areas.take() { DestroyWindow(a.editor.0); }
         let current = self.edit.get().0;
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
             if let Some(e) = p.editor {
@@ -200,14 +205,18 @@ impl App {
     unsafe fn make_editor(
         parent: HWND,
         blocks: &odt::Text,
-    ) -> files::Result<(Editor, layout::Objects, Vec<layout::Picture>)> {
+    ) -> files::Result<(Editor, layout::Objects, Vec<layout::Picture>, Vec<super::areas::Area>)> {
         let mut doc = blocks.clone();
         let floats = super::floats::take_placed(&mut doc);
+        let areas = onenote::take_areas(&mut doc);
         let mut objects = layout::Objects::default();
         objects.project(&mut doc)?;
         let e = Editor::create(parent, Content::Document(doc))?;
         super::floats::attach(e);
-        Ok((e, objects, floats))
+        match super::areas::Area::load(parent, e.0, areas) {
+            Ok(areas) => Ok((e, objects, floats, areas)),
+            Err(err) => { DestroyWindow(e.0); Err(err) }
+        }
     }
     /// Shows page `page` of section `section`.
     pub unsafe fn show_page(&self, section: usize, page: usize) {
@@ -235,7 +244,8 @@ impl App {
         let mut sections = self.notebook.borrow_mut();
         if let Some(made) = made {
             match made {
-                Ok((e, objects, floats)) => {
+                Ok((e, objects, floats, areas)) => {
+                    self.areas.borrow_mut().extend(areas);
                     let p = &mut sections[section].pages[page];
                     // A page renamed before it was opened still needs saving.
                     if std::mem::take(&mut p.retitled) {
@@ -486,6 +496,7 @@ impl App {
                     note: new.note,
                     floats: vec![],
                     float_undo: vec![],
+                    float_redo: vec![],
                     retitled: true,
                 },
             );
@@ -767,37 +778,47 @@ impl App {
         // when it shows, at the window's edge when not.
         let left = if self.bars().1 { SIDEBAR } else { 0 };
         let sections = self.notebook.borrow();
+        let room = (w - left - 14).max(1);
+        let count = sections.len().min((SECTION_LAST - SECTION_FIRST + 1) as usize);
+        // When the strip is crowded, keep the current tab and its neighbours
+        // reachable. Measure only the visible names while moving the mouse.
+        let visible = count.min((room / 52).max(3) as usize);
+        let first = self.section.get().saturating_sub(visible / 2).min(count - visible);
         let wants: Vec<i32> = sections
             .iter()
+            .skip(first)
+            .take(visible)
             .map(|s| {
-                // The section's own name, 14 pixels each side, and the color dot.
-                (unsafe { label_width(tabs::short_name(&s.name)) } + 28 + if s.color.is_some() { 16 } else { 0 })
+                (unsafe { label_width(tabs::short_name(&s.name)) } + 28)
                     .clamp(48, 240)
             })
             .collect();
-        let room = (w - left - 14 - TAB_GAP * wants.len() as i32).max(1);
         let total: i32 = wants.iter().sum();
-        let scale = if total > room { room as f64 / total as f64 } else { 1. };
+        let spare = (room - 40 * visible as i32).max(0);
+        let scale = if total > room { spare as f64 / (total - 40 * visible as i32).max(1) as f64 } else { 1. };
         let mut x = left;
         let y = page.1 - 27;
         wants
             .iter()
             .enumerate()
             .map(|(i, &want)| {
-                let width = ((want as f64 * scale) as i32).max(36);
-                let b = (SECTION_FIRST + i as u16, Box2(x, y, width, 27));
-                x += width + TAB_GAP;
+                let width = if visible < count {
+                    room * (i + 1) as i32 / visible as i32 - (x - left)
+                } else {
+                    40 + ((want - 40) as f64 * scale) as i32
+                };
+                let b = (SECTION_FIRST + (first + i) as u16, Box2(x, y, width, 27));
+                x += width;
                 b
             })
-            .take((SECTION_LAST - SECTION_FIRST) as usize + 1)
             .collect()
     }
     /// The Table of Contents tab, in the strip above the sidebar. It is
     /// always there to point at, but drawn only while pointed at or open.
     fn toc_box(&self, page: Box2) -> Option<Box2> {
         let (tabs, side) = self.bars();
-        // It spans the sidebar, inset as the page tabs are.
-        (tabs && side).then(|| Box2(8, page.1 - 27, SIDEBAR - 16, 27))
+        // Align its left edge with the page tabs and meet the first section.
+        (tabs && side).then(|| Box2(8, page.1 - 27, SIDEBAR - 8, 27))
     }
     /// Page tabs that are in view, scrolled by the mouse wheel, or the rows
     /// of the Table of Contents while it is open.
@@ -917,12 +938,10 @@ impl App {
         if !tabs && !side {
             return;
         }
-        // The Linux version's palette and shapes: each tab is outlined in
-        // the line color, the active one in the accent color and on paper.
+        // The active tab joins the page in both themes.
         let dark = self.dark.get();
         let pick = |a, b| if dark { a } else { b };
         let ink = pick(0xf5f5f5, 0xe9f0fc);
-        let field = pick(0x232323, 0x1a273a);
         let paper = pick(0x1f1f1f, 0xffffff);
         let paper_ink = pick(0xfafafa, 0x1b2430);
         let line = pick(0x2a2a2a, 0x26334b);
@@ -946,27 +965,27 @@ impl App {
         // The Table of Contents tab shows only while pointed at or open.
         let toc_open = self.toc_open.get();
         if let Some(b) = self.toc_box(page).filter(|_| toc_open || hot == TOC_TAB) {
-            tab(b, toc_open, if toc_open { paper } else { hover });
-            c.text(b, TOC_LABEL, 12, if toc_open { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
+            tab(b, toc_open, if toc_open && dark { paper } else { hover });
+            c.text(b, TOC_LABEL, 12, if toc_open && dark { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
         }
         for (id, b) in if tabs { self.section_boxes(w, page) } else { vec![] } {
             let i = (id - SECTION_FIRST) as usize;
             let Some(s) = sections.get(i) else { continue };
             let active = i == shown;
-            let fill = if active {
-                paper
-            } else if hot == id {
-                hover
+            if active {
+                tab(b, true, paper);
+            } else if dark {
+                // Leave the continuous glass strip visible through idle tabs.
+                // Short dividers separate labels without gaps in the hit boxes.
+                if hot == id {
+                    c.round(Box2(b.0, b.1, b.2, b.3 - 1), 0x1c2028, 6);
+                } else if i > 0 && i - 1 != shown && hot != id - 1 {
+                    c.fill(Box2(b.0, b.1 + 6, 1, b.3 - 12), 0x373b43);
+                }
             } else {
-                field
-            };
-            tab(b, active, fill);
-            // The color dot and the name, centered together.
-            let dot = if s.color.is_some() { 16 } else { 0 };
-            let text = Box2(b.0 + 14 + dot, b.1, b.2 - 28 - dot, b.3);
-            if let Some(color) = s.color {
-                c.round(Box2(b.0 + 12, b.1 + b.3 / 2 - 5, 10, 10), color, 5);
+                tab(b, false, if hot == id { hover } else { 0x1a273a });
             }
+            let text = Box2(b.0 + 14, b.1, b.2 - 28, b.3);
             // The section's own name; its groups show in its tooltip.
             let name = tabs::short_name(&s.name);
             c.text(text, name, 12, if active { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
@@ -975,6 +994,8 @@ impl App {
             self.draw_rename_frame(c, accent);
             return;
         }
+        // Light notebook navigation stays sapphire, including the current row.
+        let (paper, paper_ink) = if dark { (paper, paper_ink) } else { (hover, ink) };
         c.fill(Box2(SIDEBAR - 1, page.1, 1, page.3), line);
         let Some(section) = sections.get(shown) else { return };
         // Keep the page tabs inside their strip when scrolled.
@@ -1007,7 +1028,7 @@ impl App {
                     RowKind::Page { section: si, page: pi } => {
                         let active = (*si, *pi) == (shown, section.current);
                         if active {
-                            // On paper, with the accent along its left side.
+                            // Keep a narrow accent on the selected row.
                             c.round(b, accent, 5);
                             c.round(Box2(b.0 + 3, b.1, b.2 - 3, b.3), paper, 5);
                             c.fill(Box2(b.0 + 3, b.1, 5, b.3), paper);
@@ -1076,19 +1097,20 @@ impl App {
             docs.push(self.page_blocks(p)?);
         }
         let mut doc = onenote::combine(&docs);
-        if matches!(ext, "docx" | "odt") {
+        if matches!(ext, "docx" | "odt" | "pdf") {
             return Ok(Content::Document(doc));
         }
         // RTF and text come from Rich Edit: convert through a hidden one,
         // with placed pictures in the text.
         for b in doc.iter_mut() {
             if let odt::Block::Para(p) = b {
+                p.extra.note_at = None;
                 for pic in &mut p.extra.images {
                     pic.at = None;
                 }
             }
         }
-        let (e, _, _) = Self::make_editor(self.hwnd, &doc)?;
+        let (e, _, _, _) = Self::make_editor(self.hwnd, &doc)?;
         let out = e.export_for(ext);
         DestroyWindow(e.0);
         out
@@ -1191,6 +1213,7 @@ impl App {
             None => return Ok(p.blocks.clone()),
         };
         super::floats::give_placed(&mut doc, &p.floats);
+        if let Some(e) = p.editor { self.capture_areas(e, &mut doc)?; }
         Ok(doc)
     }
     unsafe fn capture_editor(e: Editor, objects: &layout::Objects) -> files::Result<odt::Text> {

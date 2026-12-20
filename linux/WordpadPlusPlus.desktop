@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Wordpad++
-GenericName=Word Processor
+GenericName=Document and OneNote Notebook Editor
 Comment=Edit DOCX, ODT, RTF and text documents, open and save OneNote notebooks and Obsidian vaults, and export PDF
 Exec=wordpad-plus-plus %f
 Icon=io.github.arcana42.WordpadPlusPlus

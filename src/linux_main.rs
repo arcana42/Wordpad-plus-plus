@@ -15,6 +15,7 @@ mod tabs;
 mod pages;
 mod pdf;
 mod preserve;
+mod prefs;
 mod recent;
 mod shapes;
 #[allow(dead_code)]

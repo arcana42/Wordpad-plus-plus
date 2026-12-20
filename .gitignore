@@ -1,4 +1,5 @@
 /target/
+/setup/out/
 /*.exe
 /Preview*.png
 # Release packages

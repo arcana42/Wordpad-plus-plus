@@ -196,6 +196,7 @@ fn divider() -> gtk::Box {
 
 impl App {
     pub fn new(application: &gtk::Application) -> Rc<Self> {
+        let prefs = crate::prefs::get();
         let window = gtk::ApplicationWindow::new(application);
         window.add_css_class("wordpad");
         window.set_title(Some("Wordpad++"));
@@ -296,7 +297,7 @@ impl App {
         ruler.set_visible(false);
         root.append(&ruler);
         // OneNote section tabs take the ruler's place.
-        let tab_row = hbox(3);
+        let tab_row = hbox(0);
         tab_row.add_css_class("wordpad-tabs");
         let tab_scroll = gtk::ScrolledWindow::new();
         tab_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
@@ -453,9 +454,9 @@ impl App {
             toast_label,
             ink: Cell::new(Some(0)),
             marker: Cell::new(Some(0)),
-            show_status: Cell::new(false),
+            show_status: Cell::new(prefs.status),
             show_ribbon: Cell::new(true),
-            show_ruler: Cell::new(false),
+            show_ruler: Cell::new(prefs.ruler),
             notebook: RefCell::default(),
             section: Cell::new(0),
             show_tabs: Cell::new(true),
@@ -471,14 +472,17 @@ impl App {
             renamed: Cell::new(false),
             vault: RefCell::default(),
             widened: Cell::new(0),
-            show_scroll: Cell::new(false),
-            dark: Cell::new(false),
+            show_scroll: Cell::new(prefs.scrollbar),
+            dark: Cell::new(prefs.dark),
             wrap: Cell::new(1),
             units: Cell::new(Units::Inches),
         });
         app.me.replace(Rc::downgrade(&app));
         hover_cell.replace(Rc::downgrade(&app));
-        style::set_dark(false);
+        // Bring back the ruler, status bar, scroll bar and theme from last time.
+        app.apply_dark();
+        app.apply_status();
+        app.apply_scroll();
         app.actions();
         app.connect_window(hover);
         app.attach(editor);
@@ -562,7 +566,10 @@ impl App {
                         item(
                             name,
                             Icon::None,
-                            run(Box::new(move |a| a.active().set_face(name))),
+                            run(Box::new(move |a| {
+                                a.active().set_face(name);
+                                crate::prefs::remember_font(Some(name), None);
+                            })),
                         ),
                         same && font.face == name,
                     ));
@@ -580,7 +587,10 @@ impl App {
                         item(
                             &s.to_string(),
                             Icon::None,
-                            run(Box::new(move |a| a.active().set_size(s as f64))),
+                            run(Box::new(move |a| {
+                                a.active().set_size(s as f64);
+                                crate::prefs::remember_font(None, Some(s * 20));
+                            })),
                         ),
                         same && font.size == s * 20,
                     ));
@@ -1007,6 +1017,7 @@ impl App {
         );
         self.file_pane(&f.right, "recent");
         let popover = menus::shell(&self.file_button, &f.root);
+        popover.add_css_class("notebook-menu");
         popover.set_halign(gtk::Align::Start);
         // Number keys choose a recent document.
         let keys = gtk::EventControllerKey::new();
@@ -1391,6 +1402,7 @@ impl App {
             left.append(&line);
         }
         let popover = menus::shell(&self.view_button, &f.root);
+        popover.add_css_class("notebook-menu");
         popover.set_halign(gtk::Align::Start);
         popover.popup();
         if let Some(first) = f.left.first_child().and_then(|r| r.first_child()) {
@@ -1758,10 +1770,8 @@ impl App {
             None,
             Box::new(|a, _| {
                 a.show_status.set(!a.show_status.get());
-                a.status_bar.set_visible(a.show_status.get());
-                if a.show_status.get() {
-                    a.toast.set_reveal_child(false);
-                }
+                a.apply_status();
+                crate::prefs::update(|p| p.status = a.show_status.get());
                 a.update();
             }),
         );
@@ -1789,6 +1799,7 @@ impl App {
             Box::new(|a, _| {
                 if a.notebook.borrow().is_empty() {
                     a.show_ruler.set(!a.show_ruler.get());
+                    crate::prefs::update(|p| p.ruler = a.show_ruler.get());
                 } else {
                     a.show_tabs.set(!a.show_tabs.get());
                 }
@@ -1815,15 +1826,8 @@ impl App {
             None,
             Box::new(|a, _| {
                 a.show_scroll.set(!a.show_scroll.get());
-                a.holder.set_overlay_scrolling(!a.show_scroll.get());
-                a.holder.set_policy(
-                    gtk::PolicyType::Automatic,
-                    if a.show_scroll.get() {
-                        gtk::PolicyType::Always
-                    } else {
-                        gtk::PolicyType::External
-                    },
-                );
+                a.apply_scroll();
+                crate::prefs::update(|p| p.scrollbar = a.show_scroll.get());
             }),
         );
         add(
@@ -1832,12 +1836,8 @@ impl App {
             Box::new(|a, _| {
                 let on = !a.dark.get();
                 a.dark.set(on);
-                style::set_dark(on);
-                if on {
-                    a.window.add_css_class("wordpad-dark");
-                } else {
-                    a.window.remove_css_class("wordpad-dark");
-                }
+                a.apply_dark();
+                crate::prefs::update(|p| p.dark = on);
                 a.editor.borrow().set_dark(on);
                 a.ribbon.root.queue_draw();
                 let mut c = a.ribbon.root.first_child();
@@ -3104,12 +3104,10 @@ impl App {
             s.current = focus.1;
         }
         let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else { return };
-        let e = match Editor::new(Content::Document(first.blocks.clone())) {
+        let e = match Editor::notebook_page(first.blocks.clone()) {
             Ok(e) => e,
             Err(err) => return self.message(&err),
         };
-        // On notebook pages pictures can be placed anywhere, as in OneNote.
-        e.set_free_pictures(true);
         first.editor = Some(e.clone());
         self.leave_notebook();
         let (sections, pages) = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
@@ -3157,6 +3155,36 @@ impl App {
     }
     /// Shows the ruler, or the section tabs while a OneNote notebook is open,
     /// with the page tabs on the left unless View, Sidebar hides them.
+    /// Show or hide the status bar to match View → Status bar.
+    fn apply_status(&self) {
+        self.status_bar.set_visible(self.show_status.get());
+        if self.show_status.get() {
+            self.toast.set_reveal_child(false);
+        }
+    }
+    /// A shown scroll bar is always there; otherwise it overlays the page.
+    fn apply_scroll(&self) {
+        let on = self.show_scroll.get();
+        self.holder.set_overlay_scrolling(!on);
+        self.holder.set_policy(
+            gtk::PolicyType::Automatic,
+            if on {
+                gtk::PolicyType::Always
+            } else {
+                gtk::PolicyType::External
+            },
+        );
+    }
+    /// Switch the window's colors to match View → Dark mode.
+    fn apply_dark(&self) {
+        let on = self.dark.get();
+        style::set_dark(on);
+        if on {
+            self.window.add_css_class("wordpad-dark");
+        } else {
+            self.window.remove_css_class("wordpad-dark");
+        }
+    }
     fn show_bars(&self) {
         let notebook = !self.notebook.borrow().is_empty();
         let tabs = notebook && self.show_tabs.get();
@@ -3216,7 +3244,7 @@ impl App {
             }
         }
     }
-    /// Section tabs along the top, each with its OneNote colour.
+    /// Show names only. OneNote section colors stay in the document.
     fn build_tabs(self: &Rc<Self>) {
         // A tooltip still showing for a tab that goes would outlive it.
         while let Some(c) = self.tab_row.first_child() {
@@ -3225,22 +3253,6 @@ impl App {
         }
         for (i, s) in self.notebook.borrow().iter().enumerate() {
             let content = hbox(6);
-            if let Some(c) = s.color {
-                let swatch = gtk::DrawingArea::new();
-                swatch.set_content_width(10);
-                swatch.set_content_height(10);
-                swatch.set_valign(gtk::Align::Center);
-                swatch.set_draw_func(move |_, cr, w, h| {
-                    cr.set_source_rgb(
-                        (c >> 16 & 255) as f64 / 255.,
-                        (c >> 8 & 255) as f64 / 255.,
-                        (c & 255) as f64 / 255.,
-                    );
-                    cr.arc(w as f64 / 2., h as f64 / 2., 5., 0., std::f64::consts::TAU);
-                    let _ = cr.fill();
-                });
-                content.append(&swatch);
-            }
             // The tab shows the section's own name; its groups or folders
             // show with it when the pointer rests on the tab.
             let label = gtk::Label::new(Some(crate::tabs::short_name(&s.name)));
@@ -3685,8 +3697,7 @@ impl App {
             if let Some(e) = &p.editor {
                 return Some(e.clone());
             }
-            Editor::new(Content::Document(p.blocks.clone())).inspect(|e| {
-                e.set_free_pictures(true);
+            Editor::notebook_page(p.blocks.clone()).inspect(|e| {
                 // A page renamed before it was opened still needs saving.
                 if std::mem::take(&mut p.retitled) {
                     e.set_dirty(true);
@@ -4214,7 +4225,7 @@ impl App {
                 env!("CARGO_PKG_VERSION_MINOR")
             ))
             .comments(
-                "A rich-text editor for DOCX, ODT, RTF and plain text, with native PDF export.",
+                "Edit DOCX, ODT, RTF and plain text. Open and save OneNote notebooks and Obsidian vaults, and export to PDF.",
             )
             .logo_icon_name(super::APP_ID)
             .build();
@@ -4243,6 +4254,10 @@ impl App {
                     let size = desc.size() as f64 / pango::SCALE as f64;
                     let bold = desc.weight() >= pango::Weight::Semibold;
                     let italic = desc.style() != pango::Style::Normal;
+                    crate::prefs::remember_font(
+                        face.as_deref(),
+                        (size >= 1.).then(|| (size * 20.).round() as i32),
+                    );
                     e.map_font(|f| {
                         if let Some(face) = &face {
                             f.face = face.clone();
@@ -4309,6 +4324,9 @@ impl App {
         );
     }
     fn insert_image(self: &Rc<Self>) {
+        let page = self.editor.borrow().clone();
+        let origin = page.notebook_picture_origin();
+        let target = if origin.is_some() { page } else { self.active() };
         #[allow(deprecated)]
         let d = gtk::FileChooserNative::new(
             Some("Insert picture"),
@@ -4327,7 +4345,6 @@ impl App {
         d.connect_response(move |d, r| {
             if r == gtk::ResponseType::Accept {
                 if let (Some(app), Some(path)) = (me.upgrade(), d.file().and_then(|f| f.path())) {
-                    let e = app.active();
                     match std::fs::metadata(&path) {
                         Ok(m) if m.len() > 32 * 1024 * 1024 => {
                             app.message("Pictures are limited to 32 MiB.")
@@ -4335,9 +4352,13 @@ impl App {
                         _ => match files::read(&path)
                             .and_then(|data| crate::pages::picture(data, false))
                         {
-                            Ok(p) => {
-                                if !e.insert_picture(p) {
+                            Ok(mut p) => {
+                                p.at = origin;
+                                if !target.insert_picture(p) {
                                     app.message("Cannot decode the picture.");
+                                } else if origin.is_some() {
+                                    target.view.grab_focus();
+                                    target.sync_floats();
                                 }
                             }
                             Err(err) => app.message(&err),
@@ -4478,4 +4499,89 @@ pub fn open_window(application: &gtk::Application, file: Option<PathBuf>) -> Rc<
     }
     app.window.present();
     app
+}
+
+/// View settings and the chosen font come back in the next window: toggle
+/// each one through its menu action, pick a font and size from the ribbon
+/// lists, then open a new window and a new document.
+#[cfg(test)]
+pub(super) fn remembered_settings(application: &gtk::Application) {
+    let pump = || {
+        let ctx = glib::MainContext::default();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+        }
+    };
+    let click = |a: &Rc<App>, menu: &str, label: &str| {
+        let row = a
+            .menu_rows(menu)
+            .into_iter()
+            .find_map(|e| match e {
+                Entry::Item(r) if r.label == label => Some(r),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {label} in {menu}"));
+        (row.run)();
+    };
+    crate::prefs::update(|p| *p = crate::prefs::Prefs::default());
+    let a = App::new(application);
+    pump();
+    let font = a.active().format().0;
+    assert_eq!((font.face.as_str(), font.size), ("Calibri", 240));
+    assert!(!a.dark.get() && !a.window.has_css_class("wordpad-dark"));
+    assert!(!a.status_bar.get_visible() && !a.ruler.get_visible());
+    assert_eq!(a.holder.policy().1, gtk::PolicyType::External);
+    for name in ["win.dark", "win.status-bar", "win.ruler", "win.scrollbar"] {
+        WidgetExt::activate_action(&a.window, name, None).unwrap();
+    }
+    click(&a, "font", "Georgia");
+    click(&a, "size", "18");
+    pump();
+    let p = crate::prefs::get();
+    assert!(p.dark && p.status && p.ruler && p.scrollbar, "{p:?}");
+    assert_eq!((p.face.as_str(), p.size), ("Georgia", 360));
+    a.window.destroy();
+
+    // The next window starts with them, and so do new documents and plain text.
+    let b = App::new(application);
+    pump();
+    assert!(b.dark.get() && b.window.has_css_class("wordpad-dark"));
+    assert!(b.status_bar.get_visible() && b.ruler.get_visible());
+    assert_eq!(b.holder.policy().1, gtk::PolicyType::Always);
+    let check = |e: &Editor| {
+        let f = e.format().0;
+        assert_eq!((f.face.as_str(), f.size), ("Georgia", 360));
+    };
+    check(&b.active());
+    b.perform(Action::New);
+    pump();
+    check(&b.active());
+    b.active().buffer.insert_at_cursor("Typed\n\nmore");
+    pump();
+    // The ribbon shows the font being typed in.
+    assert_eq!(b.ribbon.font.text(), "Georgia");
+    assert_eq!(b.ribbon.size.text(), "18");
+    let Content::Document(doc) = b.active().export_for("odt").unwrap() else {
+        panic!("expected a document")
+    };
+    for block in &doc {
+        if let crate::odt::Block::Para(p) = block {
+            for (f, _) in &p.runs {
+                assert_eq!((f.face.as_str(), f.size), ("Georgia", 360), "{doc:?}");
+            }
+        }
+    }
+    let plain = Editor::new(Content::Plain("one\n\ntwo".into())).unwrap();
+    check(&plain);
+    // Clear formatting still returns to Calibri 12.
+    let e = b.active();
+    e.buffer.select_range(&e.buffer.start_iter(), &e.buffer.end_iter());
+    e.clear_format();
+    let f = e.format().0;
+    assert_eq!((f.face.as_str(), f.size), ("Calibri", 240));
+    // Turning a setting off is remembered too.
+    WidgetExt::activate_action(&b.window, "win.dark", None).unwrap();
+    assert!(!crate::prefs::get().dark);
+    b.window.destroy();
+    crate::prefs::update(|p| *p = crate::prefs::Prefs::default());
 }

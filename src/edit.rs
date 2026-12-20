@@ -189,14 +189,21 @@ impl Editor {
         let e = Self(h);
         tools::enable_storage(e);
         e.msg(WM_USER + 53, 0, 64 * 1024 * 1024); // EM_EXLIMITTEXT
-        // Regular Calibri: Wine's Rich Edit would otherwise start in bold.
+        // Regular text: Wine's Rich Edit would otherwise start in bold. Plain
+        // text and new documents use the remembered font; documents set
+        // their own fonts, so they keep Calibri 12 as their base.
+        let prefs = crate::prefs::get();
+        let (face, height) = match content {
+            files::Content::Plain(_) => (prefs.face.as_str(), prefs.size),
+            _ => ("Calibri", 240),
+        };
         let mut fmt = Format {
             mask: FACE | SIZE | COLOR | 15,
-            height: 240,
+            height,
             effects: COLOR,
             ..Default::default()
         };
-        fmt.set_face("Calibri");
+        fmt.set_face(face);
         e.msg(WM_USER + 68, 0, ptr(&fmt));
         let ok = match content {
             files::Content::Plain(text) => SetWindowTextW(h, wide(&text).as_ptr()) != 0,
@@ -370,7 +377,9 @@ impl Editor {
             ..Default::default()
         });
     }
-    pub unsafe fn font_dialog(self, owner: HWND) {
+    /// Show the font dialog and apply the choice. Returns the face and size
+    /// in twips that were chosen.
+    pub unsafe fn font_dialog(self, owner: HWND) -> Option<(String, i32)> {
         let f = self.format();
         let mut lf: LOGFONTW = zeroed();
         lf.lfFaceName = f.face;
@@ -382,15 +391,21 @@ impl Editor {
         cf.hwndOwner = owner;
         cf.lpLogFont = &mut lf;
         cf.Flags = CF_INITTOLOGFONTSTRUCT | CF_SCREENFONTS | CF_NOVERTFONTS;
-        if ChooseFontW(&mut cf) != 0 {
-            self.apply(Format {
-                mask: FACE | SIZE | BOLD | ITALIC,
-                face: lf.lfFaceName,
-                height: cf.iPointSize * 2,
-                effects: u32::from(lf.lfWeight >= 600) | (u32::from(lf.lfItalic != 0) << 1),
-                ..Default::default()
-            })
+        if ChooseFontW(&mut cf) == 0 {
+            return None;
         }
+        self.apply(Format {
+            mask: FACE | SIZE | BOLD | ITALIC,
+            face: lf.lfFaceName,
+            height: cf.iPointSize * 2,
+            effects: u32::from(lf.lfWeight >= 600) | (u32::from(lf.lfItalic != 0) << 1),
+            ..Default::default()
+        });
+        let end = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32);
+        Some((
+            String::from_utf16_lossy(&lf.lfFaceName[..end]),
+            cf.iPointSize * 2,
+        ))
     }
     pub unsafe fn paint_color(self, highlight: bool, value: u32) {
         self.apply(Format {
@@ -652,7 +667,7 @@ impl Editor {
 impl Editor {
     pub unsafe fn export_for(self, ext: &str) -> files::Result<Content> {
         if !matches!(ext, "odt" | "docx" | "pdf") {
-            return self.export(ext == "txt");
+            return self.export(matches!(ext, "txt" | "md"));
         }
         let mut selection = Range::default();
         let mut scroll: POINT = zeroed();
@@ -1142,7 +1157,11 @@ fn grid_range(text: &[u16], caret: usize) -> Option<GridRange> {
             let mut pick = None;
             while !text[pos..].starts_with(&[0xfffb, 13]) {
                 let stop = pos + text[pos..].iter().position(|&v| v == 7)?;
-                if (cell_start..=stop).contains(&caret) {
+                // Select Row and Select Table include Rich Edit's row prefix.
+                // Resolve that prefix to the first cell for the next action.
+                if (cell_start..=stop).contains(&caret)
+                    || (col == 0 && (row_start..cell_start).contains(&caret))
+                {
                     pick = Some((col, cell_start, stop));
                 }
                 pos = stop + 1;

@@ -116,6 +116,12 @@ impl Selection {
         let mut old = Range::default();
         e.msg(WM_USER + 52, 0, mut_ptr(&mut old));
         let buf = e.raw_text()?;
+        // Select All can include Rich Edit's implicit final paragraph mark.
+        // Restore the UI selection below, but only link actual text.
+        let mut selected = old;
+        if selected.end as usize == buf.len() + 1 && selected.start as usize <= buf.len() {
+            selected.end -= 1;
+        }
         let at = hit.unwrap_or(old.start as usize).min(buf.len());
         let stop = |v: &u16| matches!(*v, 7 | 13 | 0xfff9 | 0xfffb);
         let base = buf[..at].iter().rposition(stop).map_or(0, |n| n + 1);
@@ -127,6 +133,7 @@ impl Selection {
         e.msg(WM_USER + 55, 0, ptr(&old));
         e.msg(WM_USER + 222, 0, ptr(&scroll));
         e.msg(WM_USER + 69, 0, mask);
+        let old = selected;
         for f in list {
             let range = Range {
                 start: (base + f.start) as i32,
@@ -188,8 +195,8 @@ impl Selection {
         Ok(())
     }
 }
-pub unsafe fn follow(app: &App, at: usize) -> bool {
-    let Ok(field) = Selection::read(app.edit.get(), Some(at)) else {
+pub unsafe fn follow(app: &App, editor: Editor, at: usize) -> bool {
+    let Ok(field) = Selection::read(editor, Some(at)) else {
         return false;
     };
     if !valid(&field.url) {
