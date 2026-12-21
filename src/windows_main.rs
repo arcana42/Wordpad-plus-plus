@@ -792,10 +792,8 @@ impl App {
         if self.job.borrow().is_some() {
             return;
         }
-        if matches!(action, Action::Close) && self.dirty() && self.keep_on_close() {
-            self.perform(action);
-            return;
-        }
+        // Closing with unsaved changes asks, like New and Open. Auto save's
+        // drafts are for recovery after a crash or when Windows signs out.
         if self.dirty() {
             match self.message(
                 &format!("Save changes to {}?", self.name()),
@@ -2176,14 +2174,29 @@ fn native_window_workflow() {
         app.edit
             .get()
             .msg(EM_REPLACESEL, 1, wide("!").as_ptr() as _);
+        let has_draft = || {
+            drafts
+                .path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|p| extension(&p.path()) == "draft")
+        };
+        // Signing out of Windows keeps the latest changes as a draft.
+        assert_eq!(SendMessageW(h, WM_QUERYENDSESSION, 0, 0), 1);
+        assert!(has_draft());
+        // Closing asks to save; Don't save closes and removes the draft.
+        unsafe extern "system" fn dont_save(owner: HWND, _: u32, timer: usize, _: u32) {
+            let prompt = FindWindowW(w!("#32770"), w!("Wordpad++"));
+            if !prompt.is_null() && !GetDlgItem(prompt, IDNO).is_null() {
+                KillTimer(owner, timer);
+                PostMessageW(GetDlgItem(prompt, IDNO), BM_CLICK, 0, 0);
+            }
+        }
+        SetTimer(h, 77, 50, Some(dont_save));
         SendMessageW(h, WM_CLOSE, 0, 0);
         assert_eq!(IsWindow(h), 0);
-        assert!(drafts
-            .path()
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .any(|p| extension(&p.path()) == "draft"));
+        assert!(!has_draft());
         DeleteObject(app.small_font);
         OleUninitialize();
     }
@@ -2382,6 +2395,28 @@ fn remembered_settings() {
         b.command(CLEAR_FORMAT);
         e.msg(EM_SETSEL, 0, -1);
         assert_eq!(face(e), ("Calibri".into(), 240));
+        // A new notebook, and a page added to it, start on a line in the
+        // remembered font; the page title keeps its own style.
+        e.msg(EM_SETMODIFY, 0, 0);
+        b.command(NEW_NOTEBOOK);
+        assert!(b.in_notebook());
+        let at_end = |b: &App| {
+            let e = b.edit.get();
+            e.msg(EM_SETSEL, -1isize as usize, -1);
+            face(e)
+        };
+        assert_eq!(at_end(&b), ("Georgia".into(), 360));
+        let typed = b.edit.get();
+        typed.msg(EM_REPLACESEL, 1, wide("Note").as_ptr() as _);
+        // The typed word itself is in the remembered font.
+        let mut range = edit::Range::default();
+        typed.msg(WM_USER + 52, 0, mut_ptr(&mut range));
+        typed.msg(EM_SETSEL, (range.start - 4) as usize, range.start as isize);
+        assert_eq!(face(typed), ("Georgia".into(), 360));
+        b.add_page(0, Some(0), false);
+        assert_eq!(b.notebook.borrow()[0].pages.len(), 2);
+        assert_eq!(at_end(&b), ("Georgia".into(), 360));
+        b.set_clean();
         // Turning a setting off is remembered too.
         b.command(DARK);
         assert!(!prefs::get().dark);

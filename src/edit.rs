@@ -1089,6 +1089,9 @@ impl Editor {
         }
         self.msg(WM_USER + 71, 0, ptr(&para));
         pos += p.extra.images.len();
+        // A paragraph with runs but no text keeps the last run's format on
+        // its paragraph mark, so typing on the empty line starts in it.
+        let empty = !p.runs.is_empty() && p.runs.iter().all(|r| r.1.is_empty());
         for (font, s) in p.runs {
             if let Some(url) = &font.link {
                 // When the display text equals the address Rich Edit can
@@ -1098,7 +1101,7 @@ impl Editor {
                     pos += code.len();
                 }
             }
-            let next = pos + s.encode_utf16().count();
+            let next = pos + s.encode_utf16().count() + usize::from(empty);
             self.msg(EM_SETSEL, pos, next as _);
             let mut fmt = Format {
                 mask: FACE | SIZE | COLOR | BACK | 15 | SCRIPT,
@@ -1118,7 +1121,7 @@ impl Editor {
                 fmt.effects |= BACK;
             }
             self.apply(fmt);
-            pos = next;
+            pos = next - usize::from(empty);
         }
         pos + 1
     }

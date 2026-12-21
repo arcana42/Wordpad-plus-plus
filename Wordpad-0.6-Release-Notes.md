@@ -14,8 +14,9 @@ Wordpad++ 0.6 adds free-positioned text and pictures in OneNote notebooks, remem
 ## Remembered settings
 
 - Wordpad++ now starts the way you left it. The ruler, status bar, scroll bar and dark mode settings are saved as soon as you change them, on Windows and Linux.
-- The last font and size you choose from the ribbon lists or the font dialog are remembered too. New documents, plain text and Markdown files and new notebook text boxes start in that font. Documents with their own fonts keep them, and **Clear formatting** still returns to Calibri 12.
+- The last font and size you choose from the ribbon lists or the font dialog are remembered too. New documents, plain text and Markdown files, new notebooks, new notebook pages and new notebook text boxes start in that font. Documents with their own fonts keep them, and **Clear formatting** still returns to Calibri 12.
 - The settings are kept in `settings.txt` beside `window-size.txt`: `%LOCALAPPDATA%\Wordpad++` on Windows and `~/.local/share/Wordpad++` on Linux. Delete the file while Wordpad++ is closed to go back to the defaults.
+- Closing a window with unsaved changes asks whether to save again, also with Auto save on. **Don't save** removes the recovery copy, so the next start no longer reopens it as a recovered copy. Recovery copies still bring your work back after a crash, and on Windows when you sign out.
 - Turning the ruler on or off while a OneNote notebook is open still shows or hides the section tabs and leaves the ruler setting for documents unchanged.
 
 ## Notebook editing

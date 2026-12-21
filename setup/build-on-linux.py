@@ -6,12 +6,15 @@ the .NET Framework C# compiler. This script gives it Linux stand-ins:
 - msi.dll calls go to libmsi (msitools), which imports the same .idt tables.
 - MakeCab's directive file is read and the cabinet made with gcab (MSZIP).
 - The FileVersion check reads the version resource of the executable.
-- csc.exe becomes Mono's mcs against the .NET Framework 4 profile. mcs has
-  no /win32manifest, so the icon, manifest and version details that csc
-  would add go in a Win32 resource file made with windres.
+- csc.exe becomes Mono's mcs, compiling against Mono's .NET Framework 4.8
+  reference assemblies (lib/mono/4.8-api), so every call exists on Windows.
+  Mono's own runtime library has newer overloads, such as
+  String.TrimEnd(char), that .NET Framework lacks. mcs has no
+  /win32manifest, so the icon, manifest and version details that csc would
+  add go in a Win32 resource file made with windres.
 
-Requires the system Python with PyGObject, gir1.2-libmsi-1.0, gcab, mono-mcs
-with the Windows Forms and Drawing assemblies, and x86_64-w64-mingw32-windres.
+Requires the system Python with PyGObject, gir1.2-libmsi-1.0, gcab, mono-devel
+(for the 4.8-api reference assemblies) and x86_64-w64-mingw32-windres.
 
     python3 setup/build-on-linux.py --exe path/to/Wordpad++.exe [--out DIR]
 """
@@ -193,7 +196,10 @@ END
     Path("Setup.rc").write_text(rc, encoding="utf-8")
     subprocess.run(["x86_64-w64-mingw32-windres", "-c", "65001", "-O", "res",
                     "Setup.rc", "Setup.res"], check=True)
-    command = ["mcs", "-nologo", "-target:" + options["target"],
+    api = Path("/usr/lib/mono/4.8-api")
+    if not (api / "mscorlib.dll").exists():
+        raise SystemExit("Install mono-devel for the .NET Framework 4.8 reference assemblies")
+    command = ["mcs", "-nologo", "-sdk:4.8", "-target:" + options["target"],
                "-platform:" + options["platform"], "-optimize+", "-codepage:utf8",
                "-out:" + out, "-win32res:Setup.res",
                "-r:System.dll", "-r:System.Core.dll", "-r:System.Drawing.dll",

@@ -3866,12 +3866,9 @@ impl App {
         if self.busy.get().is_some() {
             return;
         }
-        let dirty = self.dirty();
-        if matches!(action, Action::Close) && dirty && self.keep_on_close() {
-            self.perform(action);
-            return;
-        }
-        if dirty {
+        // Closing with unsaved changes asks, like New and Open. Auto save's
+        // drafts, written as you edit, are for recovery after a crash.
+        if self.dirty() {
             let me = Rc::downgrade(self);
             let action = RefCell::new(Some(action));
             dialogs::ask(
@@ -4077,18 +4074,6 @@ impl App {
             return glib::ControlFlow::Break;
         }
         glib::ControlFlow::Continue
-    }
-    fn keep_on_close(&self) -> bool {
-        if !self.autosave.enabled.get() {
-            return false;
-        }
-        match self.checkpoint(true) {
-            Ok(()) => true,
-            Err(err) => {
-                dialogs::message(self.window.upcast_ref(), "Auto save could not keep the latest changes. Save the document before closing.", Some(&err));
-                false
-            }
-        }
     }
     fn restore(self: &Rc<Self>, requested: Option<&Path>) -> Result<bool> {
         let Some((slot, draft)) = self.autosave.available(requested)? else {
@@ -4579,6 +4564,23 @@ pub(super) fn remembered_settings(application: &gtk::Application) {
     e.clear_format();
     let f = e.format().0;
     assert_eq!((f.face.as_str(), f.size), ("Calibri", 240));
+    // A new notebook, and a page added to it, start on a line in the
+    // remembered font.
+    b.active().set_dirty(false);
+    b.perform(Action::NewNotebook);
+    pump();
+    assert!(!b.notebook.borrow().is_empty());
+    let at_end = |b: &Rc<App>| {
+        let e = b.active();
+        e.buffer.place_cursor(&e.buffer.end_iter());
+        e.format().0
+    };
+    let f = at_end(&b);
+    assert_eq!((f.face.as_str(), f.size), ("Georgia", 360));
+    b.add_page(0, Some(0), false);
+    pump();
+    let f = at_end(&b);
+    assert_eq!((f.face.as_str(), f.size), ("Georgia", 360));
     // Turning a setting off is remembered too.
     WidgetExt::activate_action(&b.window, "win.dark", None).unwrap();
     assert!(!crate::prefs::get().dark);

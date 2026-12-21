@@ -409,13 +409,29 @@ fn page_head(title: &str, created: i64) -> Vec<Block> {
 
 /// A new notebook: one section with one empty page, made now.
 pub fn new_notebook() -> Vec<Section> {
-    one_page("New section", "Untitled page", vec![Block::Para(Paragraph::default())])
+    one_page("New section", "Untitled page", vec![typing_line()])
 }
 
 /// An empty page made now: its title and date, and a line to type on.
 pub fn blank_page(title: &str) -> Page {
-    let mut s = one_page("", title, vec![Block::Para(Paragraph::default())]);
+    let mut s = one_page("", title, vec![typing_line()]);
     s.remove(0).pages.remove(0)
+}
+
+/// The empty line a new page starts on. Its empty run gives the line the
+/// remembered font, so typing there starts in it.
+fn typing_line() -> Block {
+    let p = crate::prefs::get();
+    let mut line = Paragraph::default();
+    line.runs.push((
+        Font {
+            face: p.face,
+            size: p.size,
+            ..Font::default()
+        },
+        String::new(),
+    ));
+    Block::Para(line)
 }
 
 /// A notebook with one section holding one page, made now: `body` under the

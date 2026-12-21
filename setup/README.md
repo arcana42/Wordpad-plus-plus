@@ -24,7 +24,7 @@ The file to distribute is setup\out\Wordpad-plus-plus-0.6-installer.exe. The MSI
 
 ## Build on Linux
 
-`setup/build-on-linux.py` runs `build.py` unchanged with Linux stand-ins: libmsi (msitools) for the Windows Installer API, gcab for MakeCab and Mono's C# compiler for csc. The MSI tables and summary information come out the same as on Windows. The wizard compiles against the .NET Framework 4 profile, and the icon, manifest and version details go in as Win32 resources. On Ubuntu 24.04, install `gir1.2-libmsi-1.0 python3-gi gcab mono-mcs libmono-system-windows-forms4.0-cil libmono-system-drawing4.0-cil binutils-mingw-w64-x86-64`, then run the following with the system Python and a Windows build of Wordpad++ 0.6.
+`setup/build-on-linux.py` runs `build.py` unchanged with Linux stand-ins: libmsi (msitools) for the Windows Installer API, gcab for MakeCab and Mono's C# compiler for csc. The MSI tables and summary information come out the same as on Windows. The wizard compiles against Mono's .NET Framework 4.8 reference assemblies, so it only uses methods that .NET Framework 4.8 has, and the icon, manifest and version details go in as Win32 resources. On Ubuntu 24.04, install `gir1.2-libmsi-1.0 python3-gi gcab mono-devel binutils-mingw-w64-x86-64`, then run the following with the system Python and a Windows build of Wordpad++ 0.6.
 
 ~~~sh
 /usr/bin/python3 setup/build-on-linux.py --exe path/to/Wordpad++.exe --out setup/out
