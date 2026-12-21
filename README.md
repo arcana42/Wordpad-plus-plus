@@ -1,6 +1,6 @@
 # Wordpad++
 
-[Release notes for 0.6](Wordpad-0.6-Release-Notes.md) · [Windows setup wizard](setup/README.md) · [Windows UI tests](qa/UI-README.md)
+[Release notes for 0.6](Wordpad-0.6-Release-Notes.md) · [Windows setup wizard](setup/README.md)
 
 Wordpad++ is a document and OneNote notebook editor for Windows 10/11 x64 and Linux, written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
 
@@ -292,7 +292,7 @@ The optional PowerShell helper `.\build.ps1` copies the release executable into 
 - `WPP_SIGN_PFX`: a `.pfx` file, with `WPP_SIGN_PFX_PASSWORD` if it has a password;
 - `WPP_SIGN_DLIB` and `WPP_SIGN_METADATA`: Azure Artifact Signing (formerly Trusted Signing), the path to `Azure.CodeSigning.Dlib.dll` and to its metadata `.json`.
 
-It uses `signtool.exe` from the Windows SDK and checks the signature with `signtool verify /pa` afterwards. `WPP_SIGN_TIMESTAMP` chooses another timestamp server. To sign a build made on Linux or macOS, `WPP_SIGN_PFX=cert.pfx ./sign-windows.sh Wordpad++.exe` does the same with `osslsigncode`.
+It uses `signtool.exe` from the Windows SDK and checks the signature with `signtool verify /pa` afterwards. `WPP_SIGN_TIMESTAMP` chooses another timestamp server.
 
 Signing names the publisher in Windows' prompts, but SmartScreen still warns about a new program until its signing certificate has built up a reputation through downloads. EV certificates no longer skip this. Sign every release with the same certificate so that reputation carries over.
 

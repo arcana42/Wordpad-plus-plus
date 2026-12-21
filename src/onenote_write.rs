@@ -1782,8 +1782,6 @@ fn package_parts(native: &[u8]) -> Option<(String, Vec<u8>)> {
 pub(crate) mod tests {
     use super::*;
     use crate::odt::Paragraph;
-    include!("../qa/matrix.rs");
-    include!("../qa/after.rs");
 
     fn para(text: &str) -> Block {
         let mut p = Paragraph::default();

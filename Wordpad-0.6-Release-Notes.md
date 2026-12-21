@@ -72,7 +72,7 @@ git apply --check Wordpad-plus-plus-0.5-to-0.6.patch
 git apply Wordpad-plus-plus-0.5-to-0.6.patch
 ~~~
 
-The patch applies to source files. It does not modify an installed copy of Wordpad++. See the project README for builds, setup/README.md for the wizard, linux/README-binary.md for the Linux package and qa/UI-README.md for the Windows test selection.
+The patch applies to source files. It does not modify an installed copy of Wordpad++. See the project README for builds, setup/README.md for the wizard and linux/README-binary.md for the Linux package.
 
 ## Validation and limits
 
@@ -80,4 +80,4 @@ The patch applies to source files. It does not modify an installed copy of Wordp
 - The Linux tests passed (58, including a new test that toggles each setting, picks a font and size from the ribbon lists, opens a new window and checks that everything comes back). A Linux desktop run restored dark mode, the ruler, status bar, scroll bar and font after a restart.
 - A new Windows test checks the same settings. In Wine, 90 Windows tests passed, including it. The 13 that failed and the 6 that hang there fail or hang the same way on the 0.6 source without this change, so they reflect Wine rather than Wordpad++. The Windows build restored the settings in Wine. Earlier 0.6 builds passed 116 tests with 15 exclusions on Windows.
 - The embedded MSI installed, registered all seven file types, created the Start menu shortcut and uninstalled cleanly with Wine's Windows Installer. Installing with the wizard on Windows, repair, launching from Explorer and physical printing remain unverified for this build.
-- The historical OneNote desktop results in qa/README.md apply to 0.5. That run observed section order changes after opening folders in OneNote. The full desktop matrix was not repeated here.
+- The OneNote desktop matrix run for 0.5 observed section order changes after opening folders in OneNote. It was not repeated for 0.6.
