@@ -18,7 +18,10 @@ impl Area {
         let mut result = Vec::new();
         for (at, blocks) in areas {
             match Editor::create(parent, Content::Document(blocks)) {
-                Ok(editor) => result.push(Self { page, editor, at }),
+                Ok(editor) => {
+                    floats::attach_area(editor);
+                    result.push(Self { page, editor, at })
+                }
                 Err(err) => {
                     for a in result {
                         DestroyWindow(a.editor.0);
@@ -161,6 +164,7 @@ impl App {
             let Ok(editor) = Editor::create(self.hwnd, Content::Plain(String::new())) else {
                 return false;
             };
+            floats::attach_area(editor);
             self.areas.borrow_mut().push(Area {
                 page: page.0,
                 editor,

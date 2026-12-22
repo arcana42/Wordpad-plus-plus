@@ -199,6 +199,8 @@ pub struct Inner {
     /// A picture being dragged out of the text, and the faint copy shown.
     drag: RefCell<Option<floats::Drag>>,
     ghost: RefCell<Option<gtk::Picture>>,
+    /// The corner that resizes the chosen placed picture.
+    handle: RefCell<Option<gtk::Box>>,
     /// The placed picture selected, apart from the text selection.
     chosen: RefCell<Option<Picture>>,
 }
@@ -329,6 +331,7 @@ impl Editor {
             float_pending: Cell::new(false),
             drag: RefCell::default(),
             ghost: RefCell::default(),
+            handle: RefCell::default(),
             chosen: RefCell::default(),
         }));
         e.connect();
@@ -746,10 +749,7 @@ impl Editor {
         let w = self.weak();
         click.connect_pressed(move |g, _, x, y| {
             let Some(e) = Editor::up(&w) else { return };
-            if !g
-                .current_event_state()
-                .contains(gdk::ModifierType::CONTROL_MASK)
-            {
+            if !g.current_event_state().contains(crate::linux::PRIMARY) {
                 return;
             }
             let view: &gtk::TextView = e.view.upcast_ref();
@@ -788,8 +788,8 @@ impl Editor {
                 return glib::Propagation::Proceed;
             };
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-            if e.float_key(key) {
+            let ctrl = state.contains(crate::linux::PRIMARY);
+            if e.float_key(key, ctrl) {
                 return glib::Propagation::Stop;
             }
             match key {
@@ -1693,6 +1693,13 @@ impl Editor {
     pub fn zoom(&self) -> f64 {
         self.zoom.get()
     }
+    /// The width there is for pictures, in twips: the page on screen in a
+    /// notebook, or the text's width.
+    pub fn picture_space(&self) -> i32 {
+        let shown = self.view.width();
+        let px = if self.free.get() && shown > 50 { shown } else { self.width.get() };
+        (px.max(1) as f64 * 15. / self.zoom().max(0.1)).round() as i32
+    }
     pub fn set_dark(&self, on: bool) {
         if self.dark.replace(on) != on {
             self.restyle();
@@ -2375,10 +2382,18 @@ impl Editor {
     // ----- clipboard --------------------------------------------------------
 
     fn copy(&self, cut: bool) {
+        // A chosen placed picture is what is copied or cut.
+        if let Some(at) = self.chosen.borrow().clone().and_then(|p| self.offset_of(&p)) {
+            self.select(at, at + 1);
+        }
         let (a, b) = self.selection();
         if a == b {
             return;
         }
+        // A picture on its own also goes to other programs as a picture.
+        let picture = (b == a + 1)
+            .then(|| self.buffer.iter_at_offset(a).paintable()?.downcast::<Picture>().ok()?.texture())
+            .flatten();
         let items = self.capture_range(a, b, false);
         let doc: Vec<Block> = items
             .iter()
@@ -2390,7 +2405,7 @@ impl Editor {
         let s = self.buffer.iter_at_offset(a);
         let e = self.buffer.iter_at_offset(b);
         let text = from_buffer(&self.buffer.text(&s, &e, false)).replace('\u{b}', "\n");
-        crate::linux::clipboard::put(&self.view, doc, text);
+        crate::linux::clipboard::put(&self.view, doc, text, picture);
         if cut {
             self.action(|| {
                 self.buffer.delete_selection(true, self.view.is_editable());

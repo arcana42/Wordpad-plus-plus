@@ -1,8 +1,11 @@
 use super::*;
 pub(crate) mod areas;
 pub(crate) mod dialogs;
+pub(crate) mod clip;
+pub(crate) mod color_emoji;
+pub(crate) mod emoji;
 pub(crate) mod floats;
-mod flyout;
+pub(crate) mod flyout;
 pub(crate) mod notebook;
 use notebook::{SIDEBAR, TABS_HEIGHT};
 mod picker;
@@ -77,6 +80,24 @@ impl Canvas<'_> {
         SelectObject(dc, pen);
         SelectObject(dc, old);
         DeleteObject(brush);
+    }
+    /// A rounded box with a one-pixel `edge`, the same thickness on every
+    /// side at any display scale, and the same size wherever it is.
+    unsafe fn outlined(&self, b: Box2, edge: u32, fill: u32, r: i32) {
+        let p = |n| self.app.px(n);
+        let (x, y) = (p(b.0), p(b.1));
+        let (w, h) = (p(b.2), p(b.3));
+        let round = |l: i32, t: i32, w: i32, h: i32, c: u32, d: i32| {
+            let brush = CreateSolidBrush(rgb(c));
+            let old = SelectObject(self.dc, brush);
+            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            RoundRect(self.dc, l, t, l + w + 1, t + h + 1, d, d);
+            SelectObject(self.dc, pen);
+            SelectObject(self.dc, old);
+            DeleteObject(brush);
+        };
+        round(x, y, w, h, edge, p(r * 2));
+        round(x + 1, y + 1, w - 2, h - 2, fill, (p(r * 2) - 2).max(0));
     }
     unsafe fn text(
         &self,
@@ -204,7 +225,8 @@ const HEADING_ITEMS: &[(u16, &str)] = &[
     (HEADING_FIRST + 5, "Heading 5"),
     (HEADING_FIRST + 6, "Heading 6"),
 ];
-const OBJECT_ITEMS: &[(u16, &str)] = &[(BROWSE_OBJECT, "Browse for file…")];
+// Horizontal line moved here in 0.7, when right-click became the emoji picker.
+const OBJECT_ITEMS: &[(u16, &str)] = &[(BROWSE_OBJECT, "Browse for file…"), (RULE, "Horizontal line")];
 const PICTURE_ITEMS: &[(u16, &str)] = &[
     (FLOAT_SIDE, "Switch picture side"),
     (SHRINK_PIC, "Smaller picture"),
@@ -586,8 +608,11 @@ impl App {
         }
         // Under notebook tabs the edge is the tab strip's border, as on
         // Linux; the page tabs' strip has no light edge.
-        let tabs_shown = self.bars().0;
-        c.fill(Box2(0, page.1 - 1, w, 1), if tabs_shown { line } else { pick(0x0c0c0c, 0xdddddd) });
+        // Above the page tabs, where the Table of Contents tab hides, there
+        // is no line; the tab brings its own when it shows.
+        let (tabs_shown, side) = self.bars();
+        let from = if tabs_shown && side { SIDEBAR } else { 0 };
+        c.fill(Box2(from, page.1 - 1, w - from, 1), if tabs_shown { line } else { pick(0x0c0c0c, 0xdddddd) });
         let margins = self.objects.borrow();
         if let Some((text, align)) = &margins.header {
             let y = page.1;
@@ -616,16 +641,8 @@ impl App {
         drop(margins);
         let title = self.title();
         c.label(Box2(109, 0, w - 288, 42), &title, 13, caption.foreground);
-        if !dark {
-            c.fill(Box2(0, 41, w, 1), line);
-        }
         let bottom = self.ribbon_bottom();
-        if !self.folded.get() {
-            ribbon::separators(&c, w, line);
-            c.fill(Box2(0, bottom - 1, w, 1), line);
-        }
         if self.finding.get() {
-            c.fill(Box2(0, bottom, w, 1), line);
             for (x, field) in [(18, self.search), (292, self.replace)] {
                 let b = Box2(x, bottom + 7, 182, 32);
                 c.round(b, pick(0x232323, 0xffffff), 5);
@@ -689,7 +706,7 @@ impl App {
             );
             let status = if let Some(j) = self.job.borrow().as_ref() {
                 match j.task {
-                    Task::Read => "Opening…",
+                    Task::Read | Task::ReadVersion { .. } => "Opening…",
                     Task::Pdf => "Exporting…",
                     _ => "Saving…",
                 }
@@ -755,6 +772,7 @@ impl App {
                 STATUS => self.status.get(),
                 DARK => self.dark.get(),
                 FIND => self.finding.get(),
+                DRAW => self.inking(),
                 _ => false,
             };
             let color = if hot && id == EXIT {
@@ -764,9 +782,6 @@ impl App {
             } else {
                 ink
             };
-            if matches!(id, FONT | SIZE) {
-                c.round(b, pick(0x232323, 0x1a273a), 4);
-            }
             if hot || active {
                 if matches!(id, MINIMIZE | MAXIMIZE | EXIT) {
                     c.fill(b, if id == EXIT { 0xc42b1c } else { hover });
@@ -855,12 +870,12 @@ impl App {
                         Box2(b.0 + 8, b.1, b.2 - 26, b.3),
                         &value,
                         14,
-                        ink,
+                        color,
                         400,
                         "Segoe UI",
                         DT_LEFT,
                     );
-                    c.glyph(Box2(b.0 + b.2 - 21, b.1, 18, b.3), "\u{e70d}", 9, dim);
+                    c.glyph(Box2(b.0 + b.2 - 21, b.1, 18, b.3), "\u{e70d}", 10, accent);
                 }
                 STRIKE => {
                     c.label(b, "S", 16, color);
@@ -904,6 +919,23 @@ impl App {
     }
 
     pub unsafe fn measure_item(&self, m: &mut MEASUREITEMSTRUCT) -> isize {
+        thread_local! {
+            /// A memory DC and the Segoe UI fonts menus are measured with,
+            /// kept for the life of the window's thread.
+            static MEASURE: RefCell<(HDC, std::collections::HashMap<(i32, i32), HFONT>)> =
+                RefCell::new((unsafe { CreateCompatibleDC(null_mut()) }, std::collections::HashMap::new()));
+        }
+        let measure = |label: &str, px: i32, weight: i32| {
+            MEASURE.with(|m| {
+                let (dc, fonts) = &mut *m.borrow_mut();
+                let f = *fonts.entry((px, weight)).or_insert_with(|| font(px, weight, "Segoe UI"));
+                SelectObject(*dc, f);
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let mut size: SIZE = zeroed();
+                GetTextExtentPoint32W(*dc, wide.as_ptr(), wide.len() as i32, &mut size);
+                size.cx
+            })
+        };
         if m.CtlType != ODT_MENU {
             return 0;
         }
@@ -911,13 +943,19 @@ impl App {
         let Some((label, _)) = rows.get(m.itemData.wrapping_sub(1)) else {
             return 0;
         };
-        m.itemWidth = self.px(if label.chars().count() > 21 {
-            304
-        } else if label.len() < 4 {
-            70
+        // As wide as the label needs: the icon column, the text in the font
+        // it is drawn with, and a margin. The menu takes its widest row.
+        let level = (m.itemID as u16).wrapping_sub(HEADING_FIRST);
+        let heading = (1..=6).contains(&level);
+        let text = if label.is_empty() {
+            0
         } else {
-            213
-        }) as _;
+            let px = self.px(if heading { 22 - level as i32 } else { 14 });
+            measure(label, px, if heading { 600 } else { 400 })
+        };
+        // Windows adds room for a check mark to owner-drawn items itself.
+        let check = GetSystemMetrics(SM_CXMENUCHECK);
+        m.itemWidth = (self.px(32 + 16) + text - check).clamp(self.px(56), self.px(360)) as _;
         m.itemHeight = self.px(if label.is_empty() { 9 } else { 31 }) as _;
         1
     }
@@ -1050,20 +1088,6 @@ impl App {
                 (0, ""),
                 (LINE_UP, "Scroll up"),
                 (LINE_DOWN, "Scroll down"),
-            ],
-            TEXT_CONTEXT => &[
-                (UNDO, "&Undo"),
-                (REDO, "&Redo"),
-                (0, ""),
-                (CUT, "Cu&t"),
-                (COPY, "&Copy"),
-                (PASTE, "&Paste"),
-                (ALL, "Select &all"),
-                (0, ""),
-                (FIND, "&Find and replace…"),
-                (DIALOG, "Font…"),
-                (LINK, "Link…"),
-                (RULE, "Horizontal line"),
             ],
             TABLE => &[
                 (NESTED, "Nested table…"),
@@ -1215,6 +1239,30 @@ mod tests {
         }
     }
     #[test]
+    fn menus_are_as_wide_as_their_labels() {
+        unsafe {
+            crate::scroll::with_editor(|app| {
+                let width = |label: &str, id: u32| {
+                    app.popup.replace(vec![(label.to_owned(), false)]);
+                    let mut m: MEASUREITEMSTRUCT = zeroed();
+                    m.CtlType = ODT_MENU;
+                    m.itemID = id;
+                    m.itemData = 1;
+                    app.measure_item(&mut m);
+                    m.itemWidth as i32
+                };
+                let size = width("72", 200);
+                let custom = width("Custom…", DIALOG as u32);
+                let date = width("Monday, December 21, 2026", DATE_FIRST as u32);
+                // The font size menu is narrow; a long row widens the menu.
+                assert!(size >= app.px(56) && size < app.px(80), "{size}");
+                assert!(custom > size && custom < app.px(130), "{custom}");
+                assert!(date > custom && date <= app.px(360), "{date}");
+                app.popup.borrow_mut().clear();
+            })
+        }
+    }
+    #[test]
     fn alignment_check_tracks_paragraphs() {
         unsafe {
             crate::scroll::with_editor(|app| {
@@ -1251,9 +1299,10 @@ mod tests {
         ribbon::add(&mut buttons, 816);
         for &(id, _) in OBJECT_ITEMS.iter().chain(PICTURE_ITEMS) {
             assert!(!buttons.iter().any(|(button, _)| *button == id));
-            assert_ne!(id, RULE);
-            assert!(!menu_icon(id).is_empty());
+            // Horizontal line (in Object since 0.7) is drawn as a line.
+            assert!(id == RULE || !menu_icon(id).is_empty());
         }
+        assert!(OBJECT_ITEMS.iter().any(|&(id, _)| id == RULE));
     }
     #[test]
     #[ignore = "renders a preview using Windows fonts"]

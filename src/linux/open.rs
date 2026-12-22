@@ -210,6 +210,12 @@ mod tests {
     fn detects_formats() {
         assert_eq!(kind(b"hello\nworld\n", "").unwrap(), "txt");
         assert_eq!(kind(b"# Title\n", "md").unwrap(), "txt");
+        assert_eq!(kind(b"09:41 started\n", "log").unwrap(), "txt");
+        // A .log opened as text saves back as text under its own name.
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("server.log");
+        save(&log, "txt", Content::Plain("09:41 started\n".into())).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"09:41 started\n");
         assert_eq!(kind(br"{\rtf1 hi}", "doc").unwrap(), "rtf");
         assert_eq!(kind(b"\xef\xbb\xbf  {\\rtf1 hi}", "").unwrap(), "rtf");
         assert_eq!(kind(br"{\rtf1 hi}", "txt").unwrap(), "txt");

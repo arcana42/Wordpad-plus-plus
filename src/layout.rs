@@ -34,6 +34,9 @@ pub struct Picture {
     /// Where a picture placed freely on a OneNote page sits, in twips from
     /// the top left of the page's text; such a picture is not in the text.
     pub at: Option<(i32, i32)>,
+    /// The JPEG XL file a picture came from. `data` is its PNG copy, which is
+    /// shown and saved by default; ODT and Obsidian keep this instead.
+    pub original: Option<Arc<[u8]>>,
 }
 impl Picture {
     pub fn display_size(&self) -> (i32, i32) {
@@ -43,6 +46,25 @@ impl Picture {
             .min(12000 * self.width / self.height.max(1))
             .max(1);
         (w, (w * self.height / self.width.max(1)).max(1))
+    }
+    /// Scales the picture, keeping its shape, to three quarters of `space`
+    /// twips across (and no taller than a page): how a Screen Clipping goes in.
+    pub fn fill_three_quarters(&mut self, space: i32) {
+        let (w0, h0) = (self.width.max(1) as i64, self.height.max(1) as i64);
+        let mut w = (space.max(80) as i64 * 3 / 4).clamp(60, 9000);
+        let mut h = w * h0 / w0;
+        if h > 12000 {
+            h = 12000;
+            w = (h * w0 / h0).max(60);
+        }
+        self.width = w as i32;
+        self.height = h.max(60) as i32;
+    }
+    /// The picture's size scaled by `s`, keeping its shape.
+    pub fn scaled(&self, s: f64) -> (i32, i32) {
+        let (w, h) = self.display_size();
+        let w2 = ((w as f64 * s).round() as i32).clamp(60, 31000);
+        (w2, ((w2 as f64 * h as f64 / w as f64).round() as i32).clamp(60, 31000))
     }
     pub fn ext(&self) -> &'static str {
         if self.data.starts_with(b"\x89PNG") {
@@ -56,6 +78,25 @@ impl Picture {
             "image/png"
         } else {
             "image/jpeg"
+        }
+    }
+    /// What formats that keep JPEG XL pictures store: the original when
+    /// there is one, otherwise the picture as usual.
+    pub fn stored(&self) -> &[u8] {
+        self.original.as_deref().unwrap_or(&self.data)
+    }
+    pub fn stored_ext(&self) -> &'static str {
+        if self.original.is_some() {
+            "jxl"
+        } else {
+            self.ext()
+        }
+    }
+    pub fn stored_mime(&self) -> &'static str {
+        if self.original.is_some() {
+            "image/jxl"
+        } else {
+            self.mime()
         }
     }
 }
@@ -591,6 +632,8 @@ impl Objects {
 #[derive(Default)]
 pub struct Media {
     files: HashMap<String, Arc<[u8]>>,
+    /// JPEG XL pictures, by package path; `files` has their PNG copies.
+    originals: HashMap<String, Arc<[u8]>>,
     pub links: HashMap<String, String>,
     parts: HashMap<String, HashMap<String, String>>,
     pub urls: HashMap<String, String>,
@@ -651,6 +694,69 @@ fn placeable(data: &[u8]) -> Option<Vec<u8>> {
 }
 pub fn supported(data: &[u8]) -> bool {
     data.starts_with(b"\x89PNG\r\n\x1a\n") || data.starts_with(&[0xff, 0xd8, 0xff])
+}
+/// Pictures that can be inserted: PNG, JPEG, and JPEG XL (shown as PNG).
+pub fn insertable(data: &[u8]) -> bool {
+    supported(data) || crate::jxl::is_jxl(data)
+}
+
+/// A new picture in the text from PNG, JPEG or JPEG XL data, sized like a
+/// pasted picture: 15 twips a pixel, at most 6.25 by 3.125 inches. `size`
+/// reads the pixel width and height with the platform's image decoder. A
+/// JPEG XL picture is shown and saved as its PNG copy, with the original kept
+/// for formats that store it.
+pub fn new_picture(data: Vec<u8>, right: bool, size: impl Fn(&[u8]) -> Result<(u32, u32)>) -> Result<Picture> {
+    if crate::jxl::is_jxl(&data) {
+        let mut pic = new_picture(crate::jxl::to_png(&data)?, right, size)?;
+        pic.original = Some(data.into());
+        return Ok(pic);
+    }
+    if !supported(&data) {
+        return Err("Select a PNG, JPEG or JPEG XL picture.".into());
+    }
+    let (w, h) = size(&data)?;
+    let (w, h) = (w.max(1) as i64, h.max(1) as i64);
+    let width = 2700
+        .min((w * 15) as i32)
+        .min((4500. * w as f64 / h as f64) as i32)
+        .max(60);
+    Ok(Picture {
+        data: data.into(),
+        right,
+        width,
+        height: ((width as f64 * h as f64 / w as f64) as i32).clamp(60, 31000),
+        y: 0,
+        at: None,
+        original: None,
+    })
+}
+
+/// How a picture of `w` × `h` pixels is drawn with a crop (the fraction cut
+/// from each side: left, top, right, bottom) and a rotation: the cropped
+/// source size, the drawn size (at most 2048 pixels on a side) and the size
+/// of the turned result.
+pub struct Turn {
+    pub source: (f32, f32),
+    pub drawn: (f32, f32),
+    pub size: (i32, i32),
+}
+pub fn turn(w: f32, h: f32, crop: [f32; 4], degrees: f32) -> Result<Turn> {
+    let [left, top, right, bottom] = crop;
+    if !crop.iter().all(|v| v.is_finite() && v.abs() < 10.) || left + right >= 1. || top + bottom >= 1. {
+        return Err("Invalid crop".into());
+    }
+    let (sw, sh) = (w * (1. - left - right), h * (1. - top - bottom));
+    let scale = (2048. / sw.max(sh)).min(1.);
+    let (dw, dh) = (sw * scale, sh * scale);
+    let (s, c) = degrees.to_radians().sin_cos();
+    Ok(Turn {
+        source: (sw, sh),
+        drawn: (dw, dh),
+        size: (
+            (dw * c.abs() + dh * s.abs()).ceil().max(1.) as i32,
+            (dh * c.abs() + dw * s.abs()).ceil().max(1.) as i32,
+        ),
+    })
 }
 // Decode URI escapes before validating each component. No absolute paths,
 // parent traversal or external schemes, even when supplied in escaped form.
@@ -833,6 +939,15 @@ impl Media {
             }
         } else if supported(&data) {
             self.files.insert(name, data.into());
+        } else if crate::jxl::is_jxl(&data) {
+            if let Ok(png) = crate::jxl::to_png(&data) {
+                *total += png.len();
+                if *total > 64 * 1024 * 1024 {
+                    return Err("Embedded pictures exceed the editor limit.".into());
+                }
+                self.files.insert(name.clone(), png.into());
+                self.originals.insert(name, data.into());
+            }
         }
         Ok(())
     }
@@ -904,17 +1019,19 @@ impl Media {
         }
         Ok(media)
     }
-    fn frame_data(&self, frame: Node) -> Option<&Arc<[u8]>> {
+    /// A frame's picture, and the JPEG XL original when it came from one.
+    fn frame_data(&self, frame: Node) -> Option<(&Arc<[u8]>, Option<&Arc<[u8]>>)> {
         frame
             .children()
             .filter(|n| n.has_tag_name((odt::DRAW, "image")))
             .filter_map(package_path)
-            .find_map(|name| self.files.get(&name))
-            .or_else(|| self.files.get(&chart_path(frame)?))
+            .find_map(|name| Some((self.files.get(&name)?, self.originals.get(&name))))
+            .or_else(|| Some((self.files.get(&chart_path(frame)?)?, None)))
     }
     pub fn scoped(&self, path: &str) -> Self {
         Self {
             files: self.files.clone(),
+            originals: self.originals.clone(),
             links: self.parts.get(path).cloned().unwrap_or_default(),
             ..Default::default()
         }
@@ -992,6 +1109,7 @@ impl Media {
                         right,
                         y: offset("positionV").clamp(0, 14400),
                         at: None,
+                        original: None,
                     },
                     crop,
                     deg,
@@ -1006,7 +1124,7 @@ impl Media {
             if odt::is_para(n) && frame.ancestors().find(|a| odt::is_para(*a)) != Some(n) {
                 continue;
             }
-            let Some(data) = self.frame_data(frame) else {
+            let Some((data, original)) = self.frame_data(frame) else {
                 continue;
             };
             let size = |k, default| {
@@ -1034,6 +1152,7 @@ impl Media {
                     right: pos == Some("right") || size("x", 0) > 1800,
                     y: size("y", 0),
                     at: None,
+                    original: original.cloned(),
                 },
                 [0.; 4],
                 deg,
@@ -1146,7 +1265,16 @@ impl App {
                         _ => return Ok(()),
                     }
                 }
-                self.update_pictures(entry)?;
+                if matches!(id, SHRINK_PIC | GROW_PIC) && !entry.images.is_empty() {
+                    // One step to undo, like dragging the corner.
+                    let raw = e.raw_text()?;
+                    let caret = (e.selection().start.max(0) as usize).min(raw.len());
+                    let start = crate::edit::paragraph_start(&raw, caret);
+                    let before = self.objects.borrow().get(e.slot()).cloned().unwrap_or_default();
+                    self.resize_in_text(e, start + entry.images.len() - 1, before, entry);
+                } else {
+                    self.update_pictures(entry)?;
+                }
                 if self.in_notebook() { return Ok(()); }
             }
         }
@@ -1158,7 +1286,7 @@ impl App {
     }
     unsafe fn choose_picture(&self) -> Result<Option<Picture>> {
         let mut path = vec![0u16; 32768];
-        let filter = wide("Pictures (*.png, *.jpg, *.jpeg)\0*.png;*.jpg;*.jpeg\0");
+        let filter = wide("Pictures (*.png, *.jpg, *.jpeg, *.jxl)\0*.png;*.jpg;*.jpeg;*.jxl\0");
         let mut ofn: OPENFILENAMEW = zeroed();
         ofn.lStructSize = size_of::<OPENFILENAMEW>() as _;
         ofn.hwndOwner = self.hwnd;
@@ -1174,5 +1302,40 @@ impl App {
             return Err("Choose a picture smaller than 32 MiB.".into());
         }
         pages::picture(std::fs::read(path).map_err(|e| e.to_string())?, true).map(Some)
+    }
+}
+
+/// How much dragging a picture's corner by `by` scales a picture shown at
+/// `size` pixels, keeping its shape and at least 16 pixels on a side.
+pub fn resize_scale(size: (i32, i32), by: (i32, i32)) -> f64 {
+    let (w, h) = (size.0.max(1) as f64, size.1.max(1) as f64);
+    let s = ((w + by.0 as f64) / w).max((h + by.1 as f64) / h);
+    s.max(16. / w.min(h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corner_drags_keep_the_shape() {
+        assert_eq!(resize_scale((100, 50), (50, 0)), 1.5);
+        assert_eq!(resize_scale((100, 50), (0, 50)), 2.);
+        assert_eq!(resize_scale((100, 50), (-500, -500)), 16. / 50.);
+        let data: std::sync::Arc<[u8]> = std::sync::Arc::from(&b""[..]);
+        let p = Picture { data, right: false, width: 1800, height: 1200, y: 0, at: None, original: None };
+        assert_eq!(p.scaled(1.5), (2700, 1800));
+    }
+
+    #[test]
+    fn clipping_takes_three_quarters_of_the_width() {
+        let data: std::sync::Arc<[u8]> = std::sync::Arc::from(&b""[..]);
+        let mut p = Picture { data, right: false, width: 1500, height: 750, y: 0, at: None, original: None };
+        p.fill_three_quarters(9360);
+        assert_eq!((p.width, p.height), (7020, 3510));
+        // A tall clipping stays on the page.
+        p.height = 30000;
+        p.fill_three_quarters(9360);
+        assert_eq!((p.width, p.height), (2808, 12000));
     }
 }

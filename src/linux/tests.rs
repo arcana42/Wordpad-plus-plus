@@ -58,12 +58,15 @@ fn editor_workflows() {
     notebook_edits();
     notebook_pictures();
     free_pictures();
+    jxl_pictures();
     let application = gtk::Application::new(
         Some("io.github.arcana42.WordpadPlusPlus.Tests"),
         gtk::gio::ApplicationFlags::NON_UNIQUE,
     );
     application.register(None::<&gtk::gio::Cancellable>).unwrap();
     super::window::remembered_settings(&application);
+    super::window::utf8_files_and_versions(&application);
+    super::window::drawing_on_the_page(&application);
 }
 
 /// On notebook pages a picture can be placed anywhere on the page: it
@@ -157,11 +160,11 @@ fn free_pictures() {
     // lets it go. Delete removes a chosen one; undo brings it back.
     e.place_picture(placeholder(&e).unwrap(), Some((4320, 720)));
     assert!(e.has_chosen());
-    assert!(!e.float_key(gtk::gdk::Key::a), "a letter is typed as usual");
+    assert!(!e.float_key(gtk::gdk::Key::a, false), "a letter is typed as usual");
     assert!(!e.has_chosen());
     assert_eq!(shown(&e).len(), 1, "typing keeps the picture");
     e.place_picture(placeholder(&e).unwrap(), Some((4320, 720)));
-    assert!(e.float_key(gtk::gdk::Key::Delete));
+    assert!(e.float_key(gtk::gdk::Key::Delete, false));
     assert!(shown(&e).is_empty(), "Delete removes the chosen picture");
     e.undo();
     assert_eq!(shown(&e), [expect(&e, (4320, 720))]);
@@ -1079,4 +1082,38 @@ fn open_document() {
     let _ = super::preview::paginate(&doc).map_err(|err| println!("PAGES-ERROR {err}"));
     window.destroy();
     println!("OK");
+}
+
+/// A JPEG XL picture shows as PNG in the editor, keeps its original through
+/// editing, and ODT stores the original.
+fn jxl_pictures() {
+    let line = |t: &str| {
+        let mut p = Paragraph::default();
+        p.runs.push((crate::odt::Font::default(), t.to_owned()));
+        Block::Para(p)
+    };
+    let e = Editor::new(Content::Document(vec![line("Before"), line("After")])).unwrap();
+    let window = gtk::Window::new();
+    window.set_child(Some(&e.view));
+    window.present();
+    pump();
+    e.buffer.place_cursor(&e.buffer.start_iter());
+    assert!(e.insert_picture(crate::pages::picture(crate::jxl::tests::SAMPLE.to_vec(), false).unwrap()));
+    let images = |doc: &Text| -> Vec<crate::layout::Picture> {
+        doc.iter()
+            .filter_map(|b| match b {
+                Block::Para(p) => Some(p.extra.images.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let doc = e.document();
+    let pics = images(&doc);
+    assert_eq!(pics.len(), 1);
+    assert_eq!(pics[0].original.as_deref(), Some(crate::jxl::tests::SAMPLE));
+    let odt = crate::odt::encode(&doc).unwrap();
+    let back = images(&crate::odt::decode(&odt).unwrap());
+    assert_eq!(back[0].original.as_deref(), Some(crate::jxl::tests::SAMPLE));
+    window.destroy();
 }

@@ -156,6 +156,12 @@ pub(crate) struct Range {
     pub end: i32,
 }
 
+/// Where the paragraph holding `at` starts. The end of a table row can be
+/// two characters.
+pub(crate) fn paragraph_start(raw: &[u16], at: usize) -> usize {
+    raw[..at].iter().rposition(|v| matches!(*v, 10 | 13)).map_or(0, |n| n + 1)
+}
+
 #[derive(Clone, Copy)]
 pub struct Editor(pub HWND);
 impl Editor {
@@ -261,10 +267,7 @@ impl Editor {
         self.msg(WM_USER + 52, 0, mut_ptr(&mut selection));
         let raw = self.raw_text()?;
         let caret = (selection.start as usize).min(raw.len());
-        let start = raw[..caret]
-            .iter()
-            .rposition(|v| *v == 13)
-            .map_or(0, |n| n + 1);
+        let start = paragraph_start(&raw, caret);
         let end = start + raw[start..].iter().take_while(|v| **v == 0xfffc).count();
         if raw[end..]
             .iter()
@@ -299,6 +302,11 @@ impl Editor {
         p.mask = 0x400;
         self.msg(WM_USER + 71, 0, ptr(&p));
         self.msg(EM_SETMODIFY, 1, 0);
+    }
+    pub unsafe fn selection(self) -> Range {
+        let mut r = Range::default();
+        self.msg(WM_USER + 52, 0, mut_ptr(&mut r)); // EM_EXGETSEL
+        r
     }
     pub unsafe fn slot(self) -> i16 {
         self.para().style
@@ -667,7 +675,7 @@ impl Editor {
 impl Editor {
     pub unsafe fn export_for(self, ext: &str) -> files::Result<Content> {
         if !matches!(ext, "odt" | "docx" | "pdf") {
-            return self.export(matches!(ext, "txt" | "md"));
+            return self.export(files::is_text(ext));
         }
         let mut selection = Range::default();
         let mut scroll: POINT = zeroed();
@@ -1037,6 +1045,14 @@ impl Editor {
         raw: &[u16],
         list: &mut (u16, u16),
     ) -> usize {
+        // Links can take a different number of characters than expected, which
+        // would leave a picture without its size: go by where it really is.
+        if !p.extra.images.is_empty() && raw.get(pos) != Some(&0xfffc) {
+            let starts = |i: &usize| raw[*i] == 0xfffc && (*i == 0 || matches!(raw[*i - 1], 10 | 13));
+            if let Some(i) = (0..raw.len()).filter(starts).min_by_key(|i| i.abs_diff(pos)) {
+                pos = i;
+            }
+        }
         self.msg(EM_SETSEL, pos, pos as _);
         let mut para = self.para();
         para.mask = 1 | 2 | 4 | 8 | 0x20 | 0x40 | 0x80 | 0x100;
@@ -1354,22 +1370,7 @@ impl Editor {
 fn arrows_and_layout() {
     let _lock = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let h = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            800,
-            600,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
+        let h = crate::scroll::test_host(800, 600);
         let app = App::create(h).unwrap();
         let e = app.edit.get();
         SetWindowTextW(e.0, wide(&"one\r\n".repeat(100)).as_ptr());
@@ -1482,22 +1483,7 @@ fn arrows_and_layout() {
 fn table_menu_workflow() {
     let _lock = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let h = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            800,
-            600,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
+        let h = crate::scroll::test_host(800, 600);
         let e = Editor::create(h, Content::Document(structure::sample())).unwrap();
         let original = window_text(e.0);
         assert!(e.find("Cedar ridge", None));
@@ -1531,5 +1517,16 @@ fn table_menu_workflow() {
         assert_eq!(window_text(e.0), original);
         DestroyWindow(h);
         OleUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod paragraph_tests {
+    #[test]
+    fn a_picture_after_a_table_row_starts_its_paragraph() {
+        let raw: Vec<u16> = "A2\tB2\t\r\n\u{fffc}\rnext".encode_utf16().collect();
+        assert_eq!(super::paragraph_start(&raw, 8), 8);
+        assert_eq!(super::paragraph_start(&raw, 12), 10);
+        assert_eq!(super::paragraph_start(&raw, 3), 0);
     }
 }

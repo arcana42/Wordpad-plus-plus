@@ -151,20 +151,10 @@ pub fn raster_image(data: &[u8], crop: [f32; 4], degrees: f32) -> Result<Vec<u8>
         MatrixOrderPrepend, UnitPixel,
     };
     let (img, w, h) = Image::read(data)?;
-    let [left, top, right, bottom] = crop;
-    if !crop.iter().all(|v| v.is_finite() && v.abs() < 10.)
-        || left + right >= 1.
-        || top + bottom >= 1.
-    {
-        return Err("Invalid crop".into());
-    }
     let (w, h) = (w as f32, h as f32);
-    let (sw, sh) = (w * (1. - left - right), h * (1. - top - bottom));
-    let scale = (2048. / sw.max(sh)).min(1.);
-    let (dw, dh) = (sw * scale, sh * scale);
-    let (s, c) = degrees.to_radians().sin_cos();
-    let width = (dw * c.abs() + dh * s.abs()).ceil().max(1.) as i32;
-    let height = (dh * c.abs() + dw * s.abs()).ceil().max(1.) as i32;
+    let [left, top, ..] = crop;
+    let layout::Turn { source: (sw, sh), drawn: (dw, dh), size: (width, height) } =
+        layout::turn(w, h, crop, degrees)?;
     let mut drawn = false;
     let bytes = unsafe {
         raster::png(width, height, |dc| {
@@ -274,22 +264,7 @@ pub unsafe fn draw_embedded(dc: HDC, data: &[u8], x: i32, y: i32, w: i32, h: i32
 }
 #[cfg(windows)]
 pub fn picture(data: Vec<u8>, right: bool) -> Result<Picture> {
-    if !layout::supported(&data) {
-        return Err("Select a PNG or JPEG picture.".into());
-    }
-    let (_, w, h) = Image::read(&data)?;
-    let width = 2700
-        .min((w * 15) as i32)
-        .min((4500. * w as f64 / h as f64) as i32)
-        .max(60);
-    Ok(Picture {
-        data: data.into(),
-        right,
-        width,
-        height: ((width as f64 * h as f64 / w as f64) as i32).clamp(60, 31000),
-        y: 0,
-        at: None,
-    })
+    layout::new_picture(data, right, |d| Image::read(d).map(|(_, w, h)| (w as u32, h as u32)))
 }
 #[cfg(windows)]
 pub struct Canvas {

@@ -250,7 +250,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
             let id = pics.len();
             let side = if picture.right { "right" } else { "left" };
             write!(styles,r#"<style:style style:name="Fig{id}" style:family="graphic"><style:graphic-properties style:wrap="parallel" style:horizontal-pos="{side}" style:horizontal-rel="paragraph" style:vertical-pos="from-top" style:vertical-rel="paragraph" fo:margin="4pt"/></style:style>"#).unwrap();
-            write!(body,r#"<draw:frame draw:style-name="Fig{id}" draw:name="Image{id}" text:anchor-type="paragraph" svg:width="{}pt" svg:height="{}pt" svg:y="{}pt"><draw:image xlink:href="Pictures/image{id}.{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,picture.width as f64/20.,picture.height as f64/20.,picture.y as f64/20.,picture.ext()).unwrap();
+            write!(body,r#"<draw:frame draw:style-name="Fig{id}" draw:name="Image{id}" text:anchor-type="paragraph" svg:width="{}pt" svg:height="{}pt" svg:y="{}pt"><draw:image xlink:href="Pictures/image{id}.{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,picture.width as f64/20.,picture.height as f64/20.,picture.y as f64/20.,picture.stored_ext()).unwrap();
         }
         for (f, value) in &p.runs {
             if let Some(object) = &f.attachment {
@@ -451,7 +451,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         }
     }
     for (i, p) in pics.iter().enumerate() {
-        write!(manifest_media,r#"<manifest:file-entry manifest:full-path="Pictures/image{}.{}" manifest:media-type="{}"/>"#,i+1,p.ext(),p.mime()).unwrap();
+        write!(manifest_media,r#"<manifest:file-entry manifest:full-path="Pictures/image{}.{}" manifest:media-type="{}"/>"#,i+1,p.stored_ext(),p.stored_mime()).unwrap();
     }
     for (i, fmt) in ["1", "a", "A", "i", "I"].iter().enumerate() {
         write!(styles,r#"<text:list-style style:name="L{}"><text:list-level-style-number text:level="1" style:num-format="{fmt}" style:num-suffix="."><style:list-level-properties text:space-before="0.25in" text:min-label-width="0.25in"/></text:list-level-style-number></text:list-style>"#,i+2).unwrap();
@@ -522,11 +522,12 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     }
     for (i, p) in pics.iter().enumerate() {
         zip.start_file(
-            format!("Pictures/image{}.{}", i + 1, p.ext()),
+            format!("Pictures/image{}.{}", i + 1, p.stored_ext()),
             SimpleFileOptions::default(),
         )
         .map_err(|e| e.to_string())?;
-        zip.write_all(&p.data).map_err(|e| e.to_string())?;
+        // JPEG XL pictures keep their original file.
+        zip.write_all(p.stored()).map_err(|e| e.to_string())?;
     }
     if !attachments.is_empty() {
         zip.start_file("ObjectReplacements/file.png", SimpleFileOptions::default())

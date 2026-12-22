@@ -1,6 +1,7 @@
 //! GTK 4 front end for Linux.
 pub mod autosave;
 pub mod canvas;
+pub mod clip;
 pub mod clipboard;
 pub mod dialogs;
 pub mod gdi;
@@ -18,6 +19,85 @@ pub mod window;
 use gtk::{gio, glib, prelude::*};
 
 pub const APP_ID: &str = "io.github.arcana42.WordpadPlusPlus";
+
+/// The shortcut modifier: Command on macOS, Ctrl elsewhere. Accelerators use
+/// GTK's matching <Primary>.
+pub const PRIMARY: gtk::gdk::ModifierType = if cfg!(target_os = "macos") {
+    gtk::gdk::ModifierType::META_MASK
+} else {
+    gtk::gdk::ModifierType::CONTROL_MASK
+};
+
+/// Show shortcuts the macOS way (⌘⇧P rather than Ctrl+Shift+P) on macOS.
+#[cfg(target_os = "macos")]
+pub fn keys(text: &'static str) -> &'static str {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        static SHOWN: RefCell<HashMap<&'static str, &'static str>> = RefCell::default();
+    }
+    if !text.contains("Ctrl+") {
+        return text;
+    }
+    SHOWN.with(|m| {
+        *m.borrow_mut().entry(text).or_insert_with(|| {
+            let mac = text.replace("Ctrl+Shift+", "⇧⌘").replace("Ctrl+", "⌘");
+            Box::leak(mac.into_boxed_str())
+        })
+    })
+}
+#[cfg(not(target_os = "macos"))]
+pub fn keys(text: &'static str) -> &'static str {
+    text
+}
+
+/// Where Wordpad++ keeps files it can make again: ~/Library/Caches on macOS,
+/// $XDG_CACHE_HOME or ~/.cache elsewhere.
+fn cache_dir() -> Option<std::path::PathBuf> {
+    let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if cfg!(target_os = "macos") {
+        return home().map(|h| h.join("Library/Caches"));
+    }
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home().map(|h| h.join(".cache")))
+}
+
+/// In Wordpad++.app, GTK and the libraries under it come from
+/// Contents/Resources: point them there before GTK starts. The image loader
+/// list needs absolute paths, so it is written out for this location.
+#[cfg(target_os = "macos")]
+fn use_bundle() {
+    use std::path::PathBuf;
+    let Some(res) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources")))
+        .filter(|r| r.join("lib").is_dir())
+    else {
+        return;
+    };
+    let set = |key: &str, value: PathBuf| std::env::set_var(key, value);
+    set("XDG_DATA_DIRS", res.join("share"));
+    set("GSETTINGS_SCHEMA_DIR", res.join("share/glib-2.0/schemas"));
+    set("FONTCONFIG_PATH", res.join("etc/fonts"));
+    set("FONTCONFIG_FILE", res.join("etc/fonts/fonts.conf"));
+    set("GTK_DATA_PREFIX", res.clone());
+    set("GTK_EXE_PREFIX", res.clone());
+    set("GTK_PATH", res.join("lib/gtk-4.0"));
+    let loaders = res.join("lib/gdk-pixbuf-2.0/2.10.0");
+    if let (Ok(template), Some(cache)) = (
+        std::fs::read_to_string(loaders.join("loaders.cache.in")),
+        cache_dir().map(|c| c.join("Wordpad++")),
+    ) {
+        let file = cache.join("loaders.cache");
+        let text = template.replace("@LOADERS@", &loaders.join("loaders").to_string_lossy());
+        if std::fs::create_dir_all(&cache).is_ok()
+            && (std::fs::read_to_string(&file).ok().as_deref() == Some(text.as_str())
+                || std::fs::write(&file, &text).is_ok())
+        {
+            set("GDK_PIXBUF_MODULE_FILE", file);
+        }
+    }
+}
 
 /// PNG images in the bundled multi-resolution application icon, by size.
 fn icons() -> Vec<(u32, &'static [u8])> {
@@ -55,10 +135,7 @@ fn register_icon() {
     if theme.has_icon(APP_ID) {
         return;
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")));
-    if let Some(dir) = base.map(|b| b.join("wordpad-plus-plus").join("icons")) {
+    if let Some(dir) = cache_dir().map(|b| b.join("wordpad-plus-plus").join("icons")) {
         if let Some((_, png)) = icons().into_iter().find(|i| i.0 == 128) {
             if std::fs::create_dir_all(&dir).is_ok()
                 && std::fs::write(dir.join(format!("{APP_ID}.png")), png).is_ok()
@@ -72,6 +149,8 @@ fn register_icon() {
 /// Each process shows one document window, as on Windows. Pass a file path
 /// as the first argument to open it.
 pub fn run() -> glib::ExitCode {
+    #[cfg(target_os = "macos")]
+    use_bundle();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--export-icons") {
         let Some(dir) = args.get(2) else {

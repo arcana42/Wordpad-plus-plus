@@ -103,22 +103,7 @@ fn example() -> odt::Text {
 fn complex_office_edit_and_pdf() {
     let _guard = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let h = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            800,
-            600,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
+        let h = crate::scroll::test_host(800, 600);
         let app = App::create(h).unwrap();
         for ext in ["docx", "odt"] {
             let path = PathBuf::from(format!("target/Cedar Ridge.{ext}"));

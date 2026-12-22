@@ -10,7 +10,6 @@ pub enum Icon {
     None,
     Named(&'static str),
     Glyph(&'static str),
-    Rule,
 }
 
 #[derive(Clone)]
@@ -51,15 +50,6 @@ pub fn checked(entry: Entry, on: bool) -> Entry {
         e => e,
     }
 }
-pub fn enabled(entry: Entry, on: bool) -> Entry {
-    match entry {
-        Entry::Item(mut r) => {
-            r.enabled = on;
-            Entry::Item(r)
-        }
-        e => e,
-    }
-}
 pub fn with_heading(entry: Entry, level: u8) -> Entry {
     match entry {
         Entry::Item(mut r) => {
@@ -81,19 +71,6 @@ fn icon_widget(icon: &Icon, checked: bool) -> gtk::Widget {
             Icon::None => None,
             Icon::Named(name) => Some(super::icons::new(name, 16)),
             Icon::Glyph(s) => Some(glyph(s, 15).upcast()),
-            Icon::Rule => {
-                let line = gtk::DrawingArea::new();
-                line.set_content_width(17);
-                line.set_content_height(2);
-                line.set_valign(gtk::Align::Center);
-                line.set_draw_func(|_, cr, w, h| {
-                    let (r, g, b) = super::style::rgb(super::style::palette().accent);
-                    cr.set_source_rgb(r, g, b);
-                    cr.rectangle(0., 0., w as f64, h as f64);
-                    let _ = cr.fill();
-                });
-                Some(line.upcast())
-            }
         }
     };
     if let Some(c) = child {
@@ -132,6 +109,8 @@ fn row_button(row: &Row, width: i32) -> gtk::Button {
     label.add_css_class("menu-row");
     label.set_xalign(0.);
     label.set_hexpand(true);
+    label.set_margin_end(14);
+    label.set_max_width_chars(40);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     content.append(&label);
     if !row.detail.is_empty() {
@@ -216,22 +195,8 @@ pub fn shell(anchor: &impl IsA<gtk::Widget>, child: &impl IsA<gtk::Widget>) -> g
 }
 
 fn list(entries: Vec<Entry>) -> gtk::Box {
-    let width = entries
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Item(r) => Some(r.label.chars().count()),
-            _ => None,
-        })
-        .max()
-        .map_or(213, |n| {
-            if n > 21 {
-                304
-            } else if n < 4 {
-                70
-            } else {
-                213
-            }
-        });
+    // Rows are as wide as the widest label needs.
+    let width = -1;
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     for e in entries {
         match e {
@@ -392,23 +357,8 @@ pub fn row(label: &str, icon: Icon, detail: &str, checked: bool, run: Run) -> Ro
 
 // ----- color palettes -------------------------------------------------------
 
-pub const THEME: [u32; 60] = [
-    0xffffff, 0x000000, 0xeeece1, 0x1f497d, 0x4f81bd, 0xc0504d, 0x9bbb59, 0x8064a2, 0x4bacc6,
-    0xf79646, 0xf2f2f2, 0x808080, 0xddd9c3, 0xc6d9f1, 0xdbe5f1, 0xf2dcdb, 0xebf1de, 0xe4dfec,
-    0xdbeef3, 0xfde9d9, 0xd9d9d9, 0x595959, 0xc4bd97, 0x8db3e2, 0xb8cce4, 0xe6b8b7, 0xd7e4bd,
-    0xccc1da, 0xb7dee8, 0xfbd5b5, 0xbfbfbf, 0x404040, 0x948a54, 0x548dd4, 0x95b3d7, 0xd99694,
-    0xc3d69b, 0xb2a2c7, 0x92cddc, 0xfac090, 0xa6a6a6, 0x262626, 0x494429, 0x17365d, 0x366092,
-    0x953735, 0x76923c, 0x5f497a, 0x31859b, 0xe36c0a, 0x808080, 0x0d0d0d, 0x1d1b10, 0x0f243e,
-    0x244062, 0x632523, 0x4f6128, 0x403152, 0x205867, 0x974806,
-];
-pub const STANDARD: [u32; 10] = [
-    0xc00000, 0xff0000, 0xffc000, 0xffff00, 0x92d050, 0x00b050, 0x00b0f0, 0x0070c0, 0x002060,
-    0x7030a0,
-];
-pub const MARKERS: [u32; 15] = [
-    0x000000, 0x00ff00, 0x00ffff, 0xff00ff, 0x0000ff, 0xff0000, 0x000080, 0x008080, 0x008000,
-    0x800080, 0x800000, 0x808000, 0x808080, 0xc0c0c0, 0xffff00,
-];
+
+pub use crate::shared::{MARKERS, STANDARD, THEME};
 
 fn swatch(color: u32, size: i32, chosen: bool, pick: Rc<dyn Fn(Option<u32>)>) -> gtk::Button {
     let b = gtk::Button::new();
@@ -440,13 +390,23 @@ fn swatch(color: u32, size: i32, chosen: bool, pick: Rc<dyn Fn(Option<u32>)>) ->
 
 /// The text color or highlight palette. `pick(None)` resets the color;
 /// `custom` opens a color chooser.
+/// Which colors a palette flyout picks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Colors {
+    Text,
+    Highlight,
+    /// The pen for drawing on notebook pages: the highlighter's colors.
+    Pen,
+}
+
 pub fn palette(
     anchor: &impl IsA<gtk::Widget>,
-    highlight: bool,
+    kind: Colors,
     current: Option<u32>,
     pick: Rc<dyn Fn(Option<u32>)>,
     custom: Run,
 ) -> gtk::Popover {
+    let highlight = kind != Colors::Text;
     let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.set_size_request(if highlight { 198 } else { 258 }, -1);
     let reset = {
@@ -472,7 +432,10 @@ pub fn palette(
         }
         g
     };
-    if highlight {
+    if kind == Colors::Pen {
+        Flyout::heading(&root, "Pen color");
+        root.append(&grid(&MARKERS, 5, 36, false));
+    } else if highlight {
         Flyout::heading(&root, "Text highlight color");
         root.append(&grid(&MARKERS, 5, 36, false));
         Flyout::row(&root, reset, 32, None);
@@ -498,6 +461,11 @@ pub fn palette(
     );
     let p = shell(anchor, &root);
     p.set_halign(gtk::Align::Start);
+    if kind == Colors::Pen {
+        // The pen is already out: the first press on the page draws, and
+        // typing goes to the page.
+        p.set_autohide(false);
+    }
     p.popup();
     p
 }

@@ -207,25 +207,18 @@ fn track_regions() {
 pub(crate) unsafe fn with_editor(f: impl FnOnce(&App)) {
     with_test_editor(|app| f(app))
 }
+/// A hidden window for tests to build an application in, with Rich Edit
+/// loaded. Callers hold DESKTOP_TEST.
+#[cfg(test)]
+pub(crate) unsafe fn test_host(width: i32, height: i32) -> HWND {
+    OleInitialize(null());
+    LoadLibraryW(w!("Msftedit.dll"));
+    CreateWindowExW(0, w!("STATIC"), null(), WS_POPUP, 0, 0, width, height, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+}
 #[cfg(test)]
 pub(crate) unsafe fn with_test_editor(f: impl FnOnce(&mut App)) {
     let _guard = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    OleInitialize(null());
-    LoadLibraryW(w!("Msftedit.dll"));
-    let h = CreateWindowExW(
-        0,
-        w!("STATIC"),
-        null(),
-        WS_POPUP,
-        0,
-        0,
-        816,
-        640,
-        null_mut(),
-        null_mut(),
-        GetModuleHandleW(null()),
-        null(),
-    );
+    let h = test_host(816, 640);
     let mut app = App::create(h).unwrap();
     app.layout();
     f(&mut app);

@@ -10,4 +10,4 @@ StartupNotify=true
 StartupWMClass=io.github.arcana42.WordpadPlusPlus
 Categories=Office;WordProcessor;GTK;
 Keywords=wordpad;document;docx;odt;rtf;text;pdf;onenote;obsidian;notebook;
-MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/onenote;application/msonenote;application/vnd.oasis.opendocument.text;application/rtf;text/rtf;text/plain;text/markdown;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/onenote;application/msonenote;application/vnd.oasis.opendocument.text;application/rtf;text/rtf;text/plain;text/markdown;text/x-log;text/csv;text/tab-separated-values;text/x-readme;text/xml;application/xml;application/json;application/x-yaml;application/toml;text/x-ini;application/x-shellscript;text/x-python;text/x-csrc;text/x-chdr;text/x-c++src;text/css;text/html;text/javascript;application/x-subrip;text/x-changelog;text/x-makefile;

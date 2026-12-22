@@ -17,15 +17,19 @@ pub enum Pasted {
     Picture(Vec<u8>),
 }
 
-pub fn put(widget: &impl IsA<gtk::Widget>, doc: Text, text: String) {
+pub fn put(widget: &impl IsA<gtk::Widget>, doc: Text, text: String, picture: Option<gdk::Texture>) {
     let token = glib::random_int() as u64 ^ (std::process::id() as u64) << 32;
     let rtf = super::rtf::encode(&doc);
     LOCAL.with(|l| l.replace(Some((token, doc))));
-    let providers = [
+    let mut providers = vec![
         gdk::ContentProvider::for_bytes(MIME, &glib::Bytes::from_owned(token.to_le_bytes())),
         gdk::ContentProvider::for_bytes("text/rtf", &glib::Bytes::from_owned(rtf)),
-        gdk::ContentProvider::for_value(&text.to_value()),
     ];
+    // A picture copied on its own pastes as a picture elsewhere.
+    if let Some(t) = picture {
+        providers.push(gdk::ContentProvider::for_value(&t.to_value()));
+    }
+    providers.push(gdk::ContentProvider::for_value(&text.to_value()));
     let union = gdk::ContentProvider::new_union(&providers);
     let _ = widget.clipboard().set_content(Some(&union));
 }

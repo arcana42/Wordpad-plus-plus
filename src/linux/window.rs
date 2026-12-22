@@ -9,7 +9,7 @@ use crate::{
     preserve, recent,
 };
 use gtk::{gdk, gio, glib, pango, prelude::*};
-use menus::{checked, enabled, item, with_heading, Entry, Flyout, Icon};
+use menus::{checked, item, with_heading, Entry, Flyout, Icon};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -17,25 +17,7 @@ use std::{
     sync::Arc,
 };
 
-const FONTS: [&str; 14] = [
-    "Arial",
-    "Calibri",
-    "Cambria",
-    "Cascadia Mono",
-    "Comic Sans MS",
-    "Consolas",
-    "Courier New",
-    "Georgia",
-    "Palatino Linotype",
-    "Segoe UI",
-    "Tahoma",
-    "Times New Roman",
-    "Trebuchet MS",
-    "Verdana",
-];
-const SIZES: [i32; 17] = [
-    8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
-];
+use crate::shared::{FONTS, SIZES};
 const FORMATS: [(&str, &str); 4] = [
     ("odt", "OpenDocument Text (*.odt)"),
     ("docx", "Word Document (*.docx)"),
@@ -50,10 +32,46 @@ pub enum Action {
     /// A new notebook, in notebook mode with its tabs.
     NewNotebook,
     Open(PathBuf),
+    /// An earlier version of a document, opened as unsaved changes to it.
+    OpenVersion(PathBuf, crate::history::Version),
     Close,
+}
+/// The stroke goes into the drawing on the page, as one placed picture
+/// that grows with each stroke; each step can be undone.
+fn finish_stroke(e: &Editor, ink: &RefCell<crate::ink::Ink>) {
+    let placed = ink.borrow_mut().finish(|d| e.placed_offset(d).is_some());
+    if let Some(p) = placed {
+        match p.replaces.and_then(|d| e.placed_offset(&d)) {
+            Some(at) => e.replace_picture(at, Some(p.picture)),
+            None => {
+                e.insert_picture(p.picture);
+            }
+        }
+        e.sync_floats();
+    }
+}
+
+/// Drawing on a notebook page: the page's view, the layer over it that
+/// takes the strokes, and the strokes.
+fn close_colors(colors: &RefCell<Option<gtk::Popover>>) {
+    let open = colors.borrow_mut().take();
+    if let Some(p) = open {
+        p.popdown();
+    }
+}
+struct Drawing {
+    view: super::widgets::View,
+    area: gtk::DrawingArea,
+    /// The pen colors, while they are open.
+    colors: Rc<RefCell<Option<gtk::Popover>>>,
+    keys: gtk::EventControllerKey,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ink: Rc<RefCell<crate::ink::Ink>>,
 }
 enum Task {
     Read,
+    /// Reading a version of the document at `doc`.
+    ReadVersion { doc: PathBuf, version: crate::history::Version },
     Write(Option<Action>),
     Pdf,
 }
@@ -130,6 +148,15 @@ pub struct App {
     preview_button: gtk::Button,
     hover: RefCell<&'static str>,
     note: RefCell<String>,
+    /// The date of the version open in place of the document, for the title.
+    version: RefCell<Option<String>>,
+    /// Drawing on a notebook page with the Draw button.
+    drawing: RefCell<Option<Drawing>>,
+    /// The pen color for drawing on notebook pages, 0xRRGGBB.
+    pen: Cell<u32>,
+    /// Auto save is saving the document before New, Open or Close: no
+    /// questions, and anything that would need one keeps the recovery copy.
+    quiet: Cell<bool>,
     note_timer: RefCell<Option<glib::SourceId>>,
     find_bar: gtk::Revealer,
     search: gtk::Entry,
@@ -444,6 +471,10 @@ impl App {
             preview_button,
             hover: RefCell::new(""),
             note: RefCell::default(),
+            version: RefCell::default(),
+            drawing: RefCell::default(),
+            pen: Cell::new(crate::ink::COLOR),
+            quiet: Cell::new(false),
             note_timer: RefCell::default(),
             find_bar,
             search,
@@ -509,6 +540,12 @@ impl App {
             "redo" => act("win.redo"),
             "clear" => act("win.clear-format"),
             "picture" => act("win.insert-image"),
+            // In a notebook the Draw button draws at once and offers the pen
+            // colors.
+            "draw" if self.in_notebook() && !self.inking() => {
+                self.toggle_ink();
+                self.palette(menus::Colors::Pen, w);
+            }
             "draw" => act("win.draw"),
             "link" => act("win.insert-link"),
             "find" => {
@@ -520,7 +557,8 @@ impl App {
             }
             "replace" => act("win.replace"),
             "all" => act("win.select-all"),
-            "color" | "mark" => self.palette(id == "mark", w),
+            "color" => self.palette(menus::Colors::Text, w),
+            "mark" => self.palette(menus::Colors::Highlight, w),
             "table" => self.table_menu(w),
             _ => {
                 let rows = self.menu_rows(id);
@@ -709,6 +747,14 @@ impl App {
                     Icon::Named("document-open-symbolic"),
                     run(Box::new(|a| a.browse_object())),
                 ));
+                // Moved here in 0.7, when right-click became the emoji picker.
+                rows.push(item(
+                    "Horizontal line",
+                    Icon::Glyph("―"),
+                    run(Box::new(|a| {
+                        let _ = WidgetExt::activate_action(&a.window, "win.insert-rule", None);
+                    })),
+                ));
                 rows.push(Entry::Line);
                 let objects = self.editor.borrow().objects();
                 let stored = self.package_objects();
@@ -762,10 +808,14 @@ impl App {
         }
         rows
     }
-    fn palette(self: &Rc<Self>, highlight: bool, anchor: &gtk::Widget) {
+    fn palette(self: &Rc<Self>, kind: menus::Colors, anchor: &gtk::Widget) {
+        let highlight = kind == menus::Colors::Highlight;
         let me = self.weak();
         let pick: Rc<dyn Fn(Option<u32>)> = Rc::new(move |c| {
             let Some(a) = me.upgrade() else { return };
+            if kind == menus::Colors::Pen {
+                return a.draw_with(c.unwrap_or(crate::ink::COLOR));
+            }
             if highlight {
                 a.marker.set(c);
                 a.active().set_highlight(c);
@@ -777,10 +827,10 @@ impl App {
             }
             a.active().view.grab_focus();
         });
-        let current = if highlight {
-            self.marker.get()
-        } else {
-            self.ink.get()
+        let current = match kind {
+            menus::Colors::Pen => Some(self.pen.get()),
+            menus::Colors::Highlight => self.marker.get(),
+            menus::Colors::Text => self.ink.get(),
         };
         let me = self.weak();
         let custom_pick = pick.clone();
@@ -803,7 +853,13 @@ impl App {
             });
             d.present();
         });
-        menus::palette(anchor, highlight, current, pick, custom);
+        let shown = menus::palette(anchor, kind, current, pick, custom);
+        if kind == menus::Colors::Pen {
+            if let Some(d) = self.drawing.borrow().as_ref() {
+                d.colors.replace(Some(shown));
+                d.area.grab_focus();
+            }
+        }
     }
     /// The table button: a size picker, or table commands inside a table.
     fn table_menu(self: &Rc<Self>, anchor: &gtk::Widget) {
@@ -1031,6 +1087,15 @@ impl App {
                 Some(c @ '1'..='7') => c as usize - '1' as usize,
                 _ => return glib::Propagation::Proceed,
             };
+            if crate::prefs::get().versions {
+                let doc = a.path.borrow().clone();
+                if let (Some(doc), Some(v)) = (doc, a.versions().get(n).cloned()) {
+                    pw.popdown();
+                    a.request(Action::OpenVersion(doc, v));
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
             let path = a.recent.borrow().paths.get(n).cloned();
             if let Some(p) = path {
                 pw.popdown();
@@ -1197,7 +1262,34 @@ impl App {
                 }
             }
             _ => {
-                Flyout::heading(&body, "Recent documents");
+                // A toggle between recent documents and the version history.
+                let versions = crate::prefs::get().versions;
+                let toggle = hbox(4);
+                toggle.set_margin_start(6);
+                toggle.set_margin_end(6);
+                toggle.set_margin_top(4);
+                toggle.set_homogeneous(true);
+                for (label, on) in [("Recent", false), ("Versions", true)] {
+                    let b = gtk::ToggleButton::with_label(label);
+                    b.add_css_class("pane-switch");
+                    b.set_active(on == versions);
+                    let me = self.weak();
+                    let right2 = right.clone();
+                    b.connect_clicked(move |_| {
+                        if let Some(a) = me.upgrade() {
+                            crate::prefs::update(|p| p.versions = on);
+                            a.file_pane(&right2, "recent");
+                        }
+                    });
+                    toggle.append(&b);
+                }
+                body.append(&toggle);
+                Flyout::line(&body);
+                if versions {
+                    self.version_rows(&body);
+                    right.append(&body);
+                    return;
+                }
                 let paths = self.recent.borrow().paths.clone();
                 if paths.is_empty() {
                     let l = gtk::Label::new(Some("No recent documents"));
@@ -1251,6 +1343,63 @@ impl App {
                 }
             }
         }
+    }
+    /// The versions the File menu lists: the open document's, newest first.
+    fn versions(&self) -> Vec<crate::history::Version> {
+        match self.path.borrow().as_deref() {
+            Some(p) if !self.in_notebook() && crate::history::applies(p) => crate::history::list(p),
+            _ => vec![],
+        }
+    }
+    /// The open document's version history, for the File menu.
+    fn version_rows(self: &Rc<Self>, body: &gtk::Box) {
+        let versions = self.versions();
+        let empty = if self.in_notebook() || self.vault.borrow().is_some() {
+            Some("Notebooks and vaults have no version history.")
+        } else if self.path.borrow().is_none() {
+            Some("Save the document to start its version history.")
+        } else if versions.is_empty() {
+            Some("No versions yet. Each save and auto save adds one.")
+        } else {
+            None
+        };
+        if let Some(text) = empty {
+            let l = gtk::Label::new(Some(text));
+            l.add_css_class("detail");
+            l.set_xalign(0.);
+            l.set_wrap(true);
+            l.set_max_width_chars(28);
+            l.set_margin_start(10);
+            l.set_margin_end(10);
+            l.set_margin_top(10);
+            body.append(&l);
+            return;
+        }
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let doc = self.path.borrow().clone().unwrap_or_default();
+        for (i, v) in versions.into_iter().enumerate() {
+            let me = self.weak();
+            let doc = doc.clone();
+            let when = crate::history::when(&v);
+            let detail = crate::history::detail(&v);
+            Flyout::recent(
+                &list,
+                i,
+                &when,
+                &detail,
+                Rc::new(move || {
+                    if let Some(a) = me.upgrade() {
+                        a.request(Action::OpenVersion(doc.clone(), v.clone()));
+                    }
+                }),
+            );
+        }
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_vexpand(true);
+        scroll.set_min_content_height(300);
+        scroll.set_child(Some(&list));
+        body.append(&scroll);
     }
     fn view_flyout(self: &Rc<Self>) {
         let f = Rc::new(Flyout::new(196));
@@ -1709,6 +1858,10 @@ impl App {
             "draw",
             None,
             Box::new(|a, _| {
+                // In a notebook, Draw draws right on the page.
+                if a.in_notebook() {
+                    return a.toggle_ink();
+                }
                 if a.active().is_cell() {
                     return a.flash("Place the cursor outside a table to anchor a drawing.");
                 }
@@ -1900,43 +2053,43 @@ impl App {
 
         let app = self.window.application().unwrap();
         for (action, keys) in [
-            ("win.new", &["<Ctrl>n"][..]),
-            ("win.open", &["<Ctrl>o"]),
-            ("win.save", &["<Ctrl>s"]),
-            ("win.save-as::", &["<Ctrl><Shift>s"]),
-            ("win.print", &["<Ctrl>p"]),
-            ("win.preview", &["<Ctrl><Shift>p"]),
-            ("win.close", &["<Ctrl>w"]),
-            ("win.undo", &["<Ctrl>z"]),
-            ("win.redo", &["<Ctrl>y", "<Ctrl><Shift>z"]),
-            ("win.paste-text", &["<Ctrl><Shift>v"]),
-            ("win.find", &["<Ctrl>f"]),
-            ("win.replace", &["<Ctrl>h"]),
-            ("win.bold", &["<Ctrl>b"]),
-            ("win.italic", &["<Ctrl>i"]),
-            ("win.underline", &["<Ctrl>u"]),
-            ("win.font-dialog", &["<Ctrl>d"]),
-            ("win.align::left", &["<Ctrl>l"]),
-            ("win.align::center", &["<Ctrl>e"]),
-            ("win.align::right", &["<Ctrl>r"]),
-            ("win.align::justify", &["<Ctrl>j"]),
-            ("win.spacing::1.0", &["<Ctrl>1"]),
-            ("win.spacing::1.5", &["<Ctrl>5"]),
-            ("win.spacing::2.0", &["<Ctrl>2"]),
-            ("win.grow", &["<Ctrl>bracketright"]),
-            ("win.shrink", &["<Ctrl>bracketleft"]),
-            ("win.insert-link", &["<Ctrl>k"]),
-            ("win.insert-date", &["<Ctrl><Shift>d"]),
-            ("win.ribbon", &["<Ctrl>F1"]),
+            ("win.new", &["<Primary>n"][..]),
+            ("win.open", &["<Primary>o"]),
+            ("win.save", &["<Primary>s"]),
+            ("win.save-as::", &["<Primary><Shift>s"]),
+            ("win.print", &["<Primary>p"]),
+            ("win.preview", &["<Primary><Shift>p"]),
+            ("win.close", &["<Primary>w"]),
+            ("win.undo", &["<Primary>z"]),
+            ("win.redo", &["<Primary>y", "<Primary><Shift>z"]),
+            ("win.paste-text", &["<Primary><Shift>v"]),
+            ("win.find", &["<Primary>f"]),
+            ("win.replace", &["<Primary>h"]),
+            ("win.bold", &["<Primary>b"]),
+            ("win.italic", &["<Primary>i"]),
+            ("win.underline", &["<Primary>u"]),
+            ("win.font-dialog", &["<Primary>d"]),
+            ("win.align::left", &["<Primary>l"]),
+            ("win.align::center", &["<Primary>e"]),
+            ("win.align::right", &["<Primary>r"]),
+            ("win.align::justify", &["<Primary>j"]),
+            ("win.spacing::1.0", &["<Primary>1"]),
+            ("win.spacing::1.5", &["<Primary>5"]),
+            ("win.spacing::2.0", &["<Primary>2"]),
+            ("win.grow", &["<Primary>bracketright"]),
+            ("win.shrink", &["<Primary>bracketleft"]),
+            ("win.insert-link", &["<Primary>k"]),
+            ("win.insert-date", &["<Primary><Shift>d"]),
+            ("win.ribbon", &["<Primary>F1"]),
             ("win.context-menu", &["<Shift>F10", "Menu"]),
             (
                 "win.zoom-in",
-                &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
+                &["<Primary>plus", "<Primary>equal", "<Primary>KP_Add"],
             ),
-            ("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]),
-            ("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]),
-            ("win.page-next", &["<Ctrl>Page_Down"]),
-            ("win.page-previous", &["<Ctrl>Page_Up"]),
+            ("win.zoom-out", &["<Primary>minus", "<Primary>KP_Subtract"]),
+            ("win.zoom-reset", &["<Primary>0", "<Primary>KP_0"]),
+            ("win.page-next", &["<Primary>Page_Down"]),
+            ("win.page-previous", &["<Primary>Page_Up"]),
         ] {
             app.set_accels_for_action(action, keys);
         }
@@ -2060,10 +2213,7 @@ impl App {
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
         let me = Rc::downgrade(self);
         scroll.connect_scroll(move |c, _, dy| {
-            if !c
-                .current_event_state()
-                .contains(gdk::ModifierType::CONTROL_MASK)
-            {
+            if !c.current_event_state().contains(crate::linux::PRIMARY) {
                 return glib::Propagation::Proceed;
             }
             if let Some(app) = me.upgrade() {
@@ -2096,67 +2246,219 @@ impl App {
         });
     }
 
-    fn context_menu(self: &Rc<Self>, e: &Editor, x: f64, y: f64) {
+    /// Right-clicking the document opens the emoji picker: every emoji, with
+    /// search, categories, skin tones and recently used ones. The chosen
+    /// emoji replaces the selection, like typing.
+    fn context_menu(self: &Rc<Self>, e: &Editor, x: f64, y: f64) -> gtk::EmojiChooser {
+        let chooser = gtk::EmojiChooser::new();
+        chooser.set_parent(&e.view);
+        chooser.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let editor = e.clone();
         let me = self.weak();
-        let act = |name: &'static str| {
-            let me = me.clone();
-            move || {
+        chooser.connect_emoji_picked(move |_, emoji| {
+            editor.insert_text(emoji);
+            editor.view.grab_focus();
+            if let Some(a) = me.upgrade() {
+                a.update();
+            }
+        });
+        chooser.connect_closed(|c| {
+            let c = c.clone();
+            glib::idle_add_local_once(move || c.unparent());
+        });
+        // Screen Clipping, at the bottom of the chooser.
+        if let Some(column) = chooser.child().and_downcast::<gtk::Box>() {
+            let clip = gtk::Button::with_label("Screen Clipping");
+            clip.add_css_class("flat");
+            clip.add_css_class("screen-clipping");
+            clip.set_margin_top(4);
+            clip.set_halign(gtk::Align::End);
+            let me = self.weak();
+            let c = chooser.clone();
+            clip.connect_clicked(move |_| {
+                c.popdown();
                 if let Some(a) = me.upgrade() {
-                    let _ = WidgetExt::activate_action(&a.window, name, None);
+                    a.screen_clipping();
+                }
+            });
+            column.append(&clip);
+        }
+        chooser.popup();
+        chooser
+    }
+    /// Draws on the notebook page in `color`, carrying on if drawing has
+    /// already started.
+    fn draw_with(self: &Rc<Self>, color: u32) {
+        self.pen.set(color);
+        if self.inking() {
+            if let Some(d) = self.drawing.borrow().as_ref() {
+                d.ink.borrow_mut().color = color;
+            }
+            return;
+        }
+        self.toggle_ink();
+    }
+    /// Whether the Draw button is drawing on the page shown.
+    fn inking(&self) -> bool {
+        self.drawing.borrow().as_ref().is_some_and(|d| d.view == self.editor.borrow().view)
+    }
+    /// Starts or stops drawing on the notebook page with the Draw button: a
+    /// layer over the page takes the strokes, and each joins one picture
+    /// placed on the page (undo takes strokes away).
+    fn toggle_ink(self: &Rc<Self>) {
+        if self.inking() {
+            if let Some(d) = self.drawing.take() {
+                close_colors(&d.colors);
+                self.window.remove_controller(&d.keys);
+                d.area.set_visible(false);
+            }
+            self.editor.borrow().view.grab_focus();
+            self.update_ribbon();
+            return;
+        }
+        if let Some(old) = self.drawing.take() {
+            close_colors(&old.colors);
+            self.window.remove_controller(&old.keys);
+            old.area.set_visible(false);
+        }
+        let e = self.editor.borrow().clone();
+        let colors: Rc<RefCell<Option<gtk::Popover>>> = Rc::default();
+        // The text that has the cursor: typing goes there.
+        let typing = self.active().view.clone();
+        let area = gtk::DrawingArea::new();
+        area.add_css_class("wordpad-ink");
+        area.set_cursor_from_name(Some("crosshair"));
+        area.set_focusable(true);
+        let end = e.buffer.end_iter();
+        let (y, h) = e.view.line_yrange(&end);
+        area.set_size_request(e.view.width().max(1), (y + h).max(e.view.height()).max(1));
+        e.view.add_overlay(&area, 0, 0);
+        let ink = Rc::new(RefCell::new(crate::ink::Ink::with_color(self.pen.get())));
+        {
+            let ink = ink.clone();
+            let e = e.clone();
+            area.set_draw_func(move |_, cr, _, _| {
+                let ink = ink.borrow();
+                if ink.current.is_empty() {
+                    return;
+                }
+                let c = |s: u32| ((ink.color >> s) & 255) as f64 / 255.;
+                cr.set_source_rgb(c(16), c(8), c(0));
+                cr.set_line_width(crate::ink::PEN as f64 / 15. * e.zoom());
+                cr.set_line_cap(gtk::cairo::LineCap::Round);
+                cr.set_line_join(gtk::cairo::LineJoin::Round);
+                for (i, p) in ink.current.iter().enumerate() {
+                    let (x, y) = e.float_px(*p);
+                    if i == 0 {
+                        cr.move_to(x as f64, y as f64);
+                    }
+                    cr.line_to(x as f64 + if ink.current.len() == 1 { 0.5 } else { 0. }, y as f64);
+                }
+                let _ = cr.stroke();
+            });
+        }
+        let drag = gtk::GestureDrag::new();
+        {
+            let (ink, e, a, colors) = (ink.clone(), e.clone(), area.clone(), colors.clone());
+            drag.connect_drag_begin(move |_, x, y| {
+                close_colors(&colors);
+                a.grab_focus();
+                ink.borrow_mut().point(e.float_at(x as i32, y as i32));
+                a.queue_draw();
+            });
+        }
+        {
+            let (ink, e, a) = (ink.clone(), e.clone(), area.clone());
+            drag.connect_drag_update(move |g, dx, dy| {
+                if let Some((x, y)) = g.start_point() {
+                    ink.borrow_mut().point(e.float_at((x + dx) as i32, (y + dy) as i32));
+                    a.queue_draw();
+                }
+            });
+        }
+        {
+            let (ink, e, a) = (ink.clone(), e.clone(), area.clone());
+            drag.connect_drag_end(move |_, _, _| {
+                finish_stroke(&e, &ink);
+                a.queue_draw();
+            });
+        }
+        area.add_controller(drag);
+        let keys = gtk::EventControllerKey::new();
+        let me = self.weak();
+        keys.connect_key_pressed(move |keys, key, _, mods| {
+            use gtk::gdk::{Key, ModifierType};
+            let Some(a) = me.upgrade() else { return glib::Propagation::Proceed };
+            // The search box, for one, keeps its own keys.
+            let page = a.editor.borrow().view.clone();
+            let on_page = RootExt::focus(&a.window).is_some_and(|w| w == page || w.is_ancestor(&page));
+            if !on_page || !a.inking() {
+                return glib::Propagation::Proceed;
+            }
+            if key == Key::Escape {
+                a.toggle_ink();
+                return glib::Propagation::Stop;
+            }
+            // Typing puts the pen away and goes into the text.
+            let command = mods.intersects(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::META_MASK);
+            let types = key.to_unicode().is_some_and(|c| !c.is_control())
+                || matches!(key, Key::Return | Key::KP_Enter | Key::BackSpace | Key::Delete | Key::Tab);
+            if types && !command {
+                a.toggle_ink();
+                typing.grab_focus();
+                keys.forward(&typing);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        // The page takes the focus back after a stroke, so listen for the window.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        self.window.add_controller(keys.clone());
+        area.grab_focus();
+        self.drawing.replace(Some(Drawing { view: e.view.clone(), area, colors, keys, ink }));
+        self.flash("Drawing on the page. Type, click Draw or press Esc to stop.");
+        self.update_ribbon();
+    }
+    /// Screen Clipping: the desktop lets the user pick an area of the
+    /// screen, and it goes in as a picture.
+    fn screen_clipping(self: &Rc<Self>) {
+        self.window.minimize();
+        let me = self.weak();
+        // Give the window a moment to get out of the way.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            super::clip::clip(move |result| {
+                let Some(app) = me.upgrade() else { return };
+                app.window.unminimize();
+                app.window.present();
+                match result {
+                    Ok(Some(png)) => app.insert_picture_data(png, true),
+                    Ok(None) => {}
+                    Err(err) => app.message(&err),
+                }
+            });
+        });
+    }
+    /// Inserts a picture: placed on the page in a notebook, or at the cursor.
+    /// A Screen Clipping takes up three quarters of the width.
+    fn insert_picture_data(self: &Rc<Self>, data: Vec<u8>, clipping: bool) {
+        let page = self.editor.borrow().clone();
+        let origin = page.notebook_picture_origin();
+        let target = if origin.is_some() { page } else { self.active() };
+        match crate::pages::picture(data, false) {
+            Ok(mut p) => {
+                if clipping {
+                    p.fill_three_quarters(target.picture_space());
+                }
+                p.at = origin;
+                if !target.insert_picture(p) {
+                    self.message("Cannot decode the picture.");
+                } else if origin.is_some() {
+                    target.view.grab_focus();
+                    target.sync_floats();
                 }
             }
-        };
-        let has_selection = e.buffer.has_selection();
-        let rows = vec![
-            enabled(
-                item("Undo", Icon::Named("edit-undo-symbolic"), act("win.undo")),
-                e.can_undo(),
-            ),
-            enabled(
-                item("Redo", Icon::Named("edit-redo-symbolic"), act("win.redo")),
-                e.can_redo(),
-            ),
-            Entry::Line,
-            enabled(
-                item("Cut", Icon::Named("edit-cut-symbolic"), act("win.cut")),
-                has_selection,
-            ),
-            enabled(
-                item("Copy", Icon::Named("edit-copy-symbolic"), act("win.copy")),
-                has_selection,
-            ),
-            item(
-                "Paste",
-                Icon::Named("edit-paste-symbolic"),
-                act("win.paste"),
-            ),
-            item(
-                "Select all",
-                Icon::Named("edit-select-all-symbolic"),
-                act("win.select-all"),
-            ),
-            Entry::Line,
-            item(
-                "Find and replace…",
-                Icon::Named("edit-find-symbolic"),
-                act("win.find"),
-            ),
-            item(
-                "Font…",
-                Icon::Named("font-select-symbolic"),
-                act("win.font-dialog"),
-            ),
-            item(
-                "Link…",
-                Icon::Named("insert-link-symbolic"),
-                act("win.insert-link"),
-            ),
-            enabled(
-                item("Horizontal line", Icon::Rule, act("win.insert-rule")),
-                !e.is_cell(),
-            ),
-        ];
-        menus::popup(&e.view, rows, Some((x, y)), false);
+            Err(err) => self.message(&err),
+        }
     }
 
     // ----- ruler ------------------------------------------------------------
@@ -2358,12 +2660,17 @@ impl App {
                 p.file_name().unwrap_or_default().to_string_lossy()
             );
         }
-        self.path
+        let name = self
+            .path
             .borrow()
             .as_deref()
             .and_then(crate::onenote::display_name)
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into())
+            .unwrap_or_else(|| "Untitled".into());
+        match self.version.borrow().as_ref() {
+            Some(date) => format!("{name} (version from {date})"),
+            None => name,
+        }
     }
     fn update(&self) {
         let e = self.editor.borrow().clone();
@@ -2451,6 +2758,7 @@ impl App {
         let (layout, same_layout) = e.layout();
         r.set_active("list", same_layout && layout.list != 0);
         r.set_active("find", self.find_bar.reveals_child());
+        r.set_active("draw", self.inking());
         r.font.set_text(if same { &font.face } else { "Mixed" });
         let pt = font.size as f64 / 20.;
         r.size.set_text(&if !same {
@@ -2745,7 +3053,7 @@ impl App {
         source: Option<Arc<preserve::Source>>,
     ) {
         self.busy.set(Some(match task {
-            Task::Read => "Opening…",
+            Task::Read | Task::ReadVersion { .. } => "Opening…",
             Task::Pdf => "Exporting…",
             Task::Write(_) => "Saving…",
         }));
@@ -2770,10 +3078,12 @@ impl App {
                                     return Ok(Outcome::ConfirmRebuild(content));
                                 };
                                 super::open::write_package(&target, &ext, &bytes)?;
+                                crate::history::record_save(&target);
                                 return Ok(Outcome::Saved { preserved: true });
                             }
                         }
                         super::open::save(&target, &ext, content)?;
+                        crate::history::record_save(&target);
                         Ok(Outcome::Saved { preserved: false })
                     }
                 }
@@ -2787,14 +3097,18 @@ impl App {
     }
     fn finish(self: &Rc<Self>, path: PathBuf, task: Task, result: Result<Outcome>) {
         self.busy.set(None);
+        let quiet = self.quiet.replace(false);
         self.editor.borrow().view.set_sensitive(true);
         let mut then = None;
         match result {
             Err(err) => self.message(&err),
-            Ok(Outcome::Open(content, bytes, kind)) => {
-                self.kind.replace(kind);
-                self.install(Some(path), content, bytes)
-            }
+            Ok(Outcome::Open(content, bytes, kind)) => match task {
+                Task::ReadVersion { doc, version } => self.install_version(doc, version, content, bytes, kind),
+                _ => {
+                    self.kind.replace(kind);
+                    self.install(Some(path), content, bytes)
+                }
+            },
             Ok(Outcome::Notebook(sections)) => self.install_notebook(Some(path), sections, None, (0, 0)),
             Ok(Outcome::Vault(v)) => {
                 let root = v.root.clone();
@@ -2803,6 +3117,13 @@ impl App {
                     self.vault.replace(Some(root));
                     self.kind.replace("vault".into());
                 }
+            }
+            Ok(Outcome::ConfirmRebuild(_)) if quiet && matches!(task, Task::Write(Some(_))) => {
+                // Saving would simplify the document: keep the recovery copy.
+                if let Task::Write(Some(action)) = task {
+                    self.stash_changes(action);
+                }
+                return;
             }
             Ok(Outcome::ConfirmRebuild(content)) => {
                 let me = Rc::downgrade(self);
@@ -2832,6 +3153,7 @@ impl App {
                     let kind = self.format_of(&path);
                     self.kind.replace(kind);
                     self.path.replace(Some(path));
+                    self.version.take();
                     if preserved {
                         self.flash("Saved with original layout");
                     } else {
@@ -2841,7 +3163,7 @@ impl App {
                     then = action;
                 }
                 Task::Pdf => self.flash("PDF exported"),
-                Task::Read => {}
+                Task::Read | Task::ReadVersion { .. } => {}
             },
         }
         self.active().view.grab_focus();
@@ -2850,11 +3172,44 @@ impl App {
             self.perform(action);
         }
     }
+    /// Shows an earlier version in place of the document at `doc`, as
+    /// unsaved changes: saving puts that version back (and is itself kept as
+    /// a version).
+    fn install_version(
+        self: &Rc<Self>,
+        doc: PathBuf,
+        version: crate::history::Version,
+        data: Content,
+        bytes: Option<Vec<u8>>,
+        kind: String,
+    ) {
+        // The document keeps its own format: an auto save version of a .log
+        // file may be RTF, but saving writes the .log as text again.
+        let ext = extension(&doc);
+        let same = version.ext == ext;
+        let kind = if same {
+            kind
+        } else if super::open::known(&ext) {
+            ext
+        } else {
+            "txt".into()
+        };
+        let before = self.editor.borrow().view.clone();
+        self.kind.replace(kind);
+        self.install(Some(doc), data, bytes.filter(|_| same));
+        if self.editor.borrow().view == before {
+            return;
+        }
+        self.editor.borrow().set_dirty(true);
+        self.version.replace(Some(crate::history::title_date(&version)));
+        self.update();
+    }
     fn install(self: &Rc<Self>, path: Option<PathBuf>, data: Content, bytes: Option<Vec<u8>>) {
         let e = match Editor::new(data) {
             Ok(e) => e,
             Err(err) => return self.message(&err),
         };
+        self.version.take();
         self.leave_notebook();
         self.attach(e.clone());
         self.find_bar.set_reveal_child(false);
@@ -3077,6 +3432,7 @@ impl App {
         notes: Option<Vec<Vec<crate::obsidian::Note>>>,
         focus: (usize, usize),
     ) {
+        self.version.take();
         let mut notes = notes.map(|n| n.into_iter().map(|s| s.into_iter()).collect::<Vec<_>>());
         let mut list: Vec<NoteSection> = sections
             .into_iter()
@@ -3853,7 +4209,8 @@ impl App {
         };
         if ext == "rtf" && self.editor.borrow().has_layout() {
             warn("Save as RTF?", "RTF saves the continuous editing view. Headers, columns and nested table layout can be lost.");
-        } else if ext == "txt" {
+        } else if ext == "txt" && self.path.borrow().as_deref() != Some(path.as_path()) {
+            // Saving a text file back to itself doesn't ask: it is text already.
             warn(
                 "Save text only?",
                 "Plain text discards formatting and embedded objects.",
@@ -3866,9 +4223,55 @@ impl App {
         if self.busy.get().is_some() {
             return;
         }
-        // Closing with unsaved changes asks, like New and Open. Auto save's
-        // drafts, written as you edit, are for recovery after a crash.
+        // With Auto save on, unsaved changes are kept without asking.
+        if self.dirty() && self.autosave.enabled.get() {
+            return self.keep_changes(action);
+        }
         if self.dirty() {
+            return self.ask_to_save(action);
+        }
+        self.perform(action);
+    }
+    /// Auto save keeps changes before New, Open or Close without asking. A
+    /// document with a file is saved to it, and the file's previous contents
+    /// stay in its version history. One that can't be saved without a
+    /// question (untitled, read only, an earlier version, or RTF that would
+    /// lose layout) keeps its recovery copy, which opens again next time.
+    fn keep_changes(self: &Rc<Self>, action: Action) {
+        if self.saves_quietly() {
+            self.quiet.set(true);
+            self.save_as(false, false, Some(action), None);
+            if self.busy.get().is_none() {
+                self.quiet.set(false);
+            }
+        } else {
+            self.stash_changes(action);
+        }
+    }
+    fn saves_quietly(&self) -> bool {
+        let Some(path) = self.path.borrow().clone() else { return false };
+        !crate::onenote::is_path(&path)
+            && self.version.borrow().is_none()
+            && !(self.format_of(&path) == "rtf" && self.editor.borrow().has_layout())
+    }
+    /// Writes the recovery copy and leaves it for the next start, then goes on.
+    fn stash_changes(self: &Rc<Self>, action: Action) {
+        match self.checkpoint(true) {
+            Ok(()) => {
+                if !matches!(action, Action::Close) {
+                    // This window moves on; the copy waits for the next start.
+                    self.autosave.leave_draft();
+                }
+                self.perform(action);
+            }
+            Err(err) => {
+                dialogs::message(self.window.upcast_ref(), "Auto save could not keep the latest changes.", Some(&err));
+                self.ask_to_save(action);
+            }
+        }
+    }
+    fn ask_to_save(self: &Rc<Self>, action: Action) {
+        {
             let me = Rc::downgrade(self);
             let action = RefCell::new(Some(action));
             dialogs::ask(
@@ -3892,9 +4295,7 @@ impl App {
                     }
                 },
             );
-            return;
         }
-        self.perform(action);
     }
     fn perform(self: &Rc<Self>, action: Action) {
         match action {
@@ -3911,6 +4312,9 @@ impl App {
                 if !self.resume_draft(Some(&path)) {
                     self.launch(path, Task::Read, None, None);
                 }
+            }
+            Action::OpenVersion(doc, version) => {
+                self.launch(version.file.clone(), Task::ReadVersion { doc, version }, None, None);
             }
             Action::Close => {
                 if !self.dirty() {
@@ -4309,9 +4713,6 @@ impl App {
         );
     }
     fn insert_image(self: &Rc<Self>) {
-        let page = self.editor.borrow().clone();
-        let origin = page.notebook_picture_origin();
-        let target = if origin.is_some() { page } else { self.active() };
         #[allow(deprecated)]
         let d = gtk::FileChooserNative::new(
             Some("Insert picture"),
@@ -4321,8 +4722,8 @@ impl App {
             Some("_Cancel"),
         );
         let f = gtk::FileFilter::new();
-        f.set_name(Some("Pictures (*.png, *.jpg, *.jpeg)"));
-        for ext in ["png", "jpg", "jpeg"] {
+        f.set_name(Some("Pictures (*.png, *.jpg, *.jpeg, *.jxl)"));
+        for ext in ["png", "jpg", "jpeg", "jxl"] {
             f.add_suffix(ext);
         }
         d.add_filter(&f);
@@ -4334,18 +4735,8 @@ impl App {
                         Ok(m) if m.len() > 32 * 1024 * 1024 => {
                             app.message("Pictures are limited to 32 MiB.")
                         }
-                        _ => match files::read(&path)
-                            .and_then(|data| crate::pages::picture(data, false))
-                        {
-                            Ok(mut p) => {
-                                p.at = origin;
-                                if !target.insert_picture(p) {
-                                    app.message("Cannot decode the picture.");
-                                } else if origin.is_some() {
-                                    target.view.grab_focus();
-                                    target.sync_floats();
-                                }
-                            }
+                        _ => match files::read(&path) {
+                            Ok(data) => app.insert_picture_data(data, false),
                             Err(err) => app.message(&err),
                         },
                     }
@@ -4586,4 +4977,249 @@ pub(super) fn remembered_settings(application: &gtk::Application) {
     assert!(!crate::prefs::get().dark);
     b.window.destroy();
     crate::prefs::update(|p| *p = crate::prefs::Prefs::default());
+}
+
+/// A .log file opens as text and saves back as text without asking; each
+/// save keeps a version, and the File menu's Versions pane opens one as
+/// unsaved changes to the document.
+#[cfg(test)]
+pub(super) fn utf8_files_and_versions(application: &gtk::Application) {
+    let ctx = glib::MainContext::default();
+    let wait = |a: &Rc<App>| {
+        for _ in 0..500 {
+            while ctx.iteration(false) {}
+            if a.busy.get().is_none() {
+                for _ in 0..5 {
+                    while ctx.iteration(false) {}
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the job did not finish");
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let log = dir.path().join("server.log");
+    std::fs::write(&log, "09:41 started\n").unwrap();
+    let a = App::new(application);
+    wait(&a);
+    a.perform(Action::Open(log.clone()));
+    wait(&a);
+    assert_eq!(a.active().buffer.text(&a.active().buffer.start_iter(), &a.active().buffer.end_iter(), false), "09:41 started\n");
+    let e = a.active();
+    e.buffer.place_cursor(&e.buffer.end_iter());
+    e.buffer.insert_at_cursor("09:42 ready\n");
+    a.save_as(false, false, None, None);
+    wait(&a);
+    assert!(!a.dirty(), "saving a text file back to itself must not ask");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "09:41 started\n09:42 ready\n");
+    let versions = a.versions();
+    assert_eq!(versions.len(), 1);
+    assert_eq!((versions[0].ext.as_str(), versions[0].auto), ("log", false));
+
+    // The pane lists the versions when Versions is chosen.
+    crate::prefs::update(|p| p.versions = true);
+    let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    a.file_pane(&pane, "recent");
+    let mut labels = vec![];
+    let mut stack: Vec<gtk::Widget> = vec![pane.clone().upcast()];
+    while let Some(w) = stack.pop() {
+        if let Some(l) = w.downcast_ref::<gtk::Label>() {
+            labels.push(l.text().to_string());
+        }
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            c = child.next_sibling();
+            stack.push(child);
+        }
+    }
+    assert!(labels.iter().any(|l| l.starts_with("Today, ")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.starts_with("Saved · ")), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "Versions") && labels.iter().any(|l| l == "Recent"));
+    crate::prefs::update(|p| p.versions = false);
+
+    // An earlier version, written by hand, opens as unsaved changes.
+    let root = crate::history::root().unwrap();
+    crate::history::record_in(&root, &log, "log", b"older\n", false, 1_000).unwrap();
+    let oldest = a.versions().last().unwrap().clone();
+    assert_eq!(oldest.time, 1_000);
+    a.perform(Action::OpenVersion(log.clone(), oldest));
+    wait(&a);
+    let e = a.active();
+    assert_eq!(e.buffer.text(&e.buffer.start_iter(), &e.buffer.end_iter(), false), "older\n");
+    assert!(a.dirty());
+    assert!(a.name().starts_with("server.log (version from "), "{}", a.name());
+    assert_eq!(a.path.borrow().as_deref(), Some(log.as_path()));
+    // Saving puts it back, and that save is a version too.
+    a.save_as(false, false, None, None);
+    wait(&a);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "older\n");
+    assert_eq!(a.name(), "server.log");
+    assert_eq!(a.versions().len(), 3);
+
+    // Right-click opens the emoji picker; a picked emoji replaces the
+    // selection and can be undone.
+    let e = a.active();
+    e.buffer.select_range(&e.buffer.start_iter(), &e.buffer.iter_at_offset(5));
+    let chooser = a.context_menu(&e, 10., 10.);
+    while ctx.iteration(false) {}
+    assert!(chooser.get_visible());
+    assert_eq!(chooser.parent().as_ref(), Some(e.view.upcast_ref::<gtk::Widget>()));
+    let mut stack: Vec<gtk::Widget> = vec![chooser.clone().upcast()];
+    let mut clip = false;
+    while let Some(w) = stack.pop() {
+        if let Some(b) = w.downcast_ref::<gtk::Button>() {
+            clip |= b.label().as_deref() == Some("Screen Clipping");
+        }
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            c = child.next_sibling();
+            stack.push(child);
+        }
+    }
+    assert!(clip, "the chooser ends with a Screen Clipping button");
+    chooser.emit_by_name::<()>("emoji-picked", &[&"🎉"]);
+    while ctx.iteration(false) {}
+    assert_eq!(e.buffer.text(&e.buffer.start_iter(), &e.buffer.end_iter(), false), "🎉\n");
+    assert!(a.dirty());
+    chooser.popdown();
+    for _ in 0..5 {
+        while ctx.iteration(false) {}
+    }
+    assert!(chooser.parent().is_none(), "the picker is removed when it closes");
+    e.undo();
+    assert_eq!(e.buffer.text(&e.buffer.start_iter(), &e.buffer.end_iter(), false), "older\n");
+    e.set_dirty(false);
+    a.window.destroy();
+
+    // With Auto save on, New, Open and Close keep changes without asking.
+    let drafts = dir.path().join("Drafts");
+    autosave::TEST_DIR.with(|d| *d.borrow_mut() = Some(drafts.clone()));
+    let b = App::new(application);
+    autosave::TEST_DIR.with(|d| d.borrow_mut().take());
+    wait(&b);
+    assert!(b.autosave.enabled.get());
+    b.perform(Action::Open(log.clone()));
+    wait(&b);
+    let e = b.active();
+    e.buffer.place_cursor(&e.buffer.end_iter());
+    e.buffer.insert_at_cursor("kept\n");
+    // A file is saved to, with a version of what it held.
+    let before = b.versions().len();
+    b.request(Action::New);
+    wait(&b);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "older\nkept\n");
+    assert!(b.path.borrow().is_none() && !b.dirty());
+    assert_eq!(crate::history::list(&log).len(), before + 1);
+    // Untitled work keeps its recovery copy for the next start.
+    b.active().buffer.insert_at_cursor("Untitled work");
+    b.request(Action::New);
+    wait(&b);
+    assert!(!b.dirty());
+    let (_, draft) = autosave::AutoSave::at(Some(drafts.clone())).available(None).unwrap().expect("a draft waits");
+    let text = match &draft.content {
+        Content::Rich(rtf) => String::from_utf8_lossy(rtf).into_owned(),
+        other => format!("{other:?}"),
+    };
+    assert!(text.contains("Untitled work"), "{text}");
+    b.window.destroy();
+}
+
+/// Draw in a notebook draws right on the page: strokes join one placed
+/// picture, and undo takes the last one away.
+#[cfg(test)]
+pub(super) fn drawing_on_the_page(application: &gtk::Application) {
+    use crate::odt::{Block, Paragraph};
+    let ctx = glib::MainContext::default();
+    let pump = || {
+        for _ in 0..5 {
+            while ctx.iteration(false) {}
+        }
+    };
+    let a = App::new(application);
+    pump();
+    let mut para = Paragraph::default();
+    para.runs.push((Default::default(), "Notes".into()));
+    let sections = vec![crate::onenote::Section {
+        name: "Work".into(),
+        color: None,
+        pages: vec![crate::onenote::Page { title: "One".into(), level: 1, blocks: vec![Block::Para(para)] }],
+    }];
+    a.install_notebook(None, sections, None, (0, 0));
+    pump();
+    // The Draw button draws at once and offers the pen colors.
+    a.command("draw", a.window.upcast_ref());
+    pump();
+    assert!(a.inking());
+    assert!(a.drawing.borrow().as_ref().unwrap().colors.borrow().is_some());
+    a.draw_with(0xff5f1f);
+    pump();
+    assert!(a.inking());
+    assert_eq!(a.drawing.borrow().as_ref().unwrap().ink.borrow().color, 0xff5f1f);
+    a.draw_with(crate::ink::COLOR);
+    assert!(a.inking(), "another pen color carries on drawing");
+    let e = a.editor.borrow().clone();
+    let ink = a.drawing.borrow().as_ref().unwrap().ink.clone();
+    for p in [(1500, 1500), (1800, 1650), (2100, 1500)] {
+        ink.borrow_mut().point(p);
+    }
+    finish_stroke(&e, &ink);
+    pump();
+    let first = ink.borrow().last.clone().unwrap();
+    let at = e.placed_offset(&first).expect("the drawing is placed on the page");
+    let pic = e.pictures_at(at);
+    assert_eq!(pic.and_then(|p| p.at), Some((1500 - crate::ink::PEN, 1500 - crate::ink::PEN)));
+    a.draw_with(0xff5f1f);
+    ink.borrow_mut().point((2400, 2400));
+    finish_stroke(&e, &ink);
+    let colors: Vec<u32> = ink.borrow().strokes.iter().map(|s| s.color).collect();
+    assert_eq!(colors, [crate::ink::COLOR, 0xff5f1f], "each stroke keeps its pen color");
+    pump();
+    assert!(e.placed_offset(&first).is_none(), "the second stroke joins the drawing");
+    let grown = ink.borrow().last.clone().unwrap();
+    assert_eq!(e.placed_offset(&grown), Some(at));
+    e.undo();
+    pump();
+    assert!(e.placed_offset(&first).is_some(), "undo takes the last stroke away");
+    WidgetExt::activate_action(&a.window, "win.draw", None).unwrap();
+    assert!(!a.inking());
+    // A Screen Clipping takes up three quarters of the page's width.
+    let stroke = crate::ink::Stroke { color: 0, points: vec![(0, 0), (3000, 1500)] };
+    let png = crate::ink::picture(&[stroke]).unwrap().data.to_vec();
+    let before = e.all_pictures().len();
+    a.insert_picture_data(png, true);
+    pump();
+    let all = e.all_pictures();
+    assert_eq!(all.len(), before + 1);
+    let clip = all.iter().find(|p| p.width > 3000).expect("the clipping is placed");
+    assert!((clip.width - e.picture_space() * 3 / 4).abs() < 30, "{} of {}", clip.width, e.picture_space());
+    // Its corner resizes it, keeping its shape, as one step to undo; and the
+    // chosen picture is copied as a picture too.
+    let clip = clip.clone();
+    let at = e.placed_offset(&clip.data).unwrap();
+    e.resize_picture(at, 0.5);
+    pump();
+    let half = e.pictures_at(at).unwrap();
+    assert_eq!((half.width, half.height), clip.scaled(0.5));
+    assert_eq!(half.at, clip.at, "it stays in place");
+    assert!(e.has_chosen());
+    e.view.emit_copy_clipboard();
+    let formats = e.view.clipboard().formats();
+    assert!(formats.contains_type(gtk::gdk::Texture::static_type()), "{formats}");
+    e.undo();
+    pump();
+    assert_eq!(e.pictures_at(at).unwrap().width, clip.width);
+    // A picture in the text is resized the same way.
+    let mut inline = clip.clone();
+    inline.at = None;
+    e.buffer.place_cursor(&e.buffer.start_iter());
+    assert!(e.insert_picture(inline.clone()));
+    pump();
+    let at = (0..e.buffer.char_count()).find(|&i| e.pictures_at(i).is_some_and(|p| p.at.is_none())).unwrap();
+    e.resize_picture(at, 0.25);
+    pump();
+    let small = e.pictures_at(at).unwrap();
+    assert_eq!((small.width, small.height, small.at), (inline.scaled(0.25).0, inline.scaled(0.25).1, None));
+    e.set_dirty(false);
+    a.window.destroy();
 }

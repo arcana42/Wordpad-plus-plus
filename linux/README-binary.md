@@ -1,4 +1,4 @@
-# Wordpad++ 0.6 for Linux x86-64
+# Wordpad++ 0.7 for Linux x86-64
 
 Edit DOCX, ODT and RTF documents, open and save OneNote notebooks and Obsidian vaults, and export PDF files.
 

@@ -117,8 +117,13 @@ def verify():
                     assert reg[(key+r"\DefaultIcon","")]==(app+","+str(idx),f),reg[(key+r"\DefaultIcon","")]
                     assert reg[(key+r"\shell\open\command","")]==(app+' "%1"',f)
                     assert reg[("Software\\Classes\\"+ext+r"\OpenWithProgids",prog)]==("",f)
+            # Every file type offers Wordpad++ in Open with (UTF-8 text).
+            text="Software\\Classes\\Arcana42.WordpadPlusPlus.Text"
+            assert reg[(text+r"\shell\open\command","")]==(app+' "%1"',"Documents")
+            assert reg[("Software\\Classes\\*\\OpenWithProgids","Arcana42.WordpadPlusPlus.Text")]==("","Documents")
+            assert reg[(r"Software\Classes\Applications\Wordpad++.exe\shell\open\command","")]==(app+' "%1"',"Documents")
         call("CloseHandle",h)
-    print("Verified cabinet, license, 16 component combinations, per-user scope, 7 Open With registrations and icon settings.")
-    print("Setup SHA256",sha256(Path("Wordpad-plus-plus-0.6-installer.exe").read_bytes()).hexdigest())
+    print("Verified cabinet, license, 16 component combinations, per-user scope, 7 Open With registrations plus Open with for all files and icon settings.")
+    print("Setup SHA256",sha256(Path("Wordpad-plus-plus-0.7-installer.exe").read_bytes()).hexdigest())
 if __name__=="__main__":
     verify()

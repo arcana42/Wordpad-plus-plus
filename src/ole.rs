@@ -216,38 +216,8 @@ unsafe fn insert(e: Editor, path: &Path) -> Result<()> {
     if raw.len() > 16 * 1024 * 1024 {
         return Err("Choose a file smaller than 16 MiB.".into());
     }
-    let mut name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c as u8
-            } else {
-                b'_'
-            }
-        })
-        .collect::<Vec<_>>();
-    name.push(0);
-    let mut native = vec![2, 0];
-    native.extend(&name);
-    native.extend(&name);
-    native.extend(0x30000u32.to_le_bytes());
-    native.extend((name.len() as u32).to_le_bytes());
-    native.extend(&name);
-    native.extend((raw.len() as u32).to_le_bytes());
-    native.extend(raw);
-    let mut data = Vec::new();
-    for n in [0x501u32, 2, 8] {
-        data.extend(n.to_le_bytes())
-    }
-    data.extend(b"Package\0");
-    data.extend([0u8; 8]);
-    data.extend((native.len() as u32).to_le_bytes());
-    data.extend(native);
-    data.extend(0x501u32.to_le_bytes());
-    data.extend([0u8; 4]);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let data = crate::package::ole1(&crate::package::native(&name, &raw));
     let mut rtf =
         br"{\rtf1\ansi{\object\objemb\objw1440\objh720{\*\objclass Package}{\*\objdata ".to_vec();
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -372,7 +342,7 @@ struct Callbacks {
     help: extern "system" fn(Raw, i32) -> i32,
     clip: extern "system" fn(Raw, Raw, u32, Raw) -> i32,
     drag: extern "system" fn(Raw, i32, u32, Raw) -> i32,
-    menu: extern "system" fn(Raw, u16, Raw, Raw, Raw) -> i32,
+    menu: unsafe extern "system" fn(Raw, u16, Raw, Raw, Raw) -> i32,
 }
 pub unsafe fn enable_storage(e: Editor) {
     unsafe extern "system" fn query(this: Raw, iid: *const GUID, out: *mut Raw) -> i32 {
@@ -428,8 +398,20 @@ pub unsafe fn enable_storage(e: Editor) {
     extern "system" fn drag(_: Raw, _: i32, _: u32, _: Raw) -> i32 {
         E_NOTIMPL
     }
-    extern "system" fn menu(_: Raw, _: u16, _: Raw, _: Raw, _: Raw) -> i32 {
-        E_NOTIMPL
+    // GetContextMenu: no menu of Rich Edit's own; the window opens the emoji
+    // picker instead (once, if the right-click already reached it).
+    unsafe extern "system" fn menu(_: Raw, _: u16, _: Raw, _: Raw, out: Raw) -> i32 {
+        if !out.is_null() {
+            *(out as *mut Raw) = null_mut();
+        }
+        let editor = GetFocus();
+        let owner = GetParent(editor);
+        if !owner.is_null() && !crate::ui::emoji::recently_shown() {
+            let mut at: POINT = zeroed();
+            GetCursorPos(&mut at);
+            PostMessageW(owner, WM_CONTEXTMENU, editor as usize, (at.x as u16 as isize) | ((at.y as u16 as isize) << 16));
+        }
+        S_OK
     }
     static TABLE: Callbacks = Callbacks {
         query,

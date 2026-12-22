@@ -392,22 +392,7 @@ mod tests {
     fn preserve_office_packages() {
         let _lock = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            OleInitialize(null());
-            LoadLibraryW(w!("Msftedit.dll"));
-            let h = CreateWindowExW(
-                0,
-                w!("STATIC"),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                800,
-                600,
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
-            );
+            let h = crate::scroll::test_host(800, 600);
             for (ext, main, extra, markup) in [
                 ("docx", "word/document.xml", "word/header1.xml", "<w:cols "),
                 ("odt", "content.xml", "styles.xml", "<text:section "),

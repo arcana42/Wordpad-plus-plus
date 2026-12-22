@@ -1,7 +1,8 @@
 //! View settings and the default font, remembered between sessions in
 //! settings.txt beside window-size.txt: the ruler, status bar, scroll bar,
 //! dark mode, and the last font and size chosen. New blank documents, plain
-//! text files and new notebook text boxes start in that font.
+//! text files and new notebook text boxes start in that font. Also whether
+//! the File menu shows recent documents or version history.
 use std::{cell::RefCell, fs, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,9 @@ pub struct Prefs {
     pub face: String,
     /// The font size in twips (1/20 point).
     pub size: i32,
+    /// The File menu shows the document's version history instead of the
+    /// recent documents.
+    pub versions: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -24,6 +28,7 @@ impl Default for Prefs {
             dark: false,
             face: "Calibri".into(),
             size: 240,
+            versions: false,
         }
     }
 }
@@ -46,6 +51,7 @@ impl Prefs {
                 ("status", Some(v)) => p.status = v,
                 ("scrollbar", Some(v)) => p.scrollbar = v,
                 ("dark", Some(v)) => p.dark = v,
+                ("versions", Some(v)) => p.versions = v,
                 ("font", _) if valid_face(value) => p.face = value.into(),
                 ("size", _) => {
                     if let Ok(size) = value.parse::<i32>() {
@@ -62,13 +68,14 @@ impl Prefs {
     pub fn format(&self) -> String {
         let flag = |v: bool| if v { "1" } else { "0" };
         format!(
-            "ruler={}\nstatus={}\nscrollbar={}\ndark={}\nfont={}\nsize={}\n",
+            "ruler={}\nstatus={}\nscrollbar={}\ndark={}\nfont={}\nsize={}\nversions={}\n",
             flag(self.ruler),
             flag(self.status),
             flag(self.scrollbar),
             flag(self.dark),
             self.face,
-            self.size
+            self.size,
+            flag(self.versions)
         )
     }
 }
@@ -150,6 +157,7 @@ fn settings_round_trip_and_reject_bad_values() {
         dark: true,
         face: "Times New Roman".into(),
         size: 280,
+        versions: true,
     };
     assert_eq!(Prefs::parse(&p.format()), p);
     // Unknown keys, bad values and a missing file keep the defaults.

@@ -131,5 +131,6 @@ pub fn group(g: Node, styles: &HashMap<(&str, &str), Node>) -> Option<Picture> {
         y: 0,
         right: left > 3600,
         at: None,
+        original: None,
     })
 }

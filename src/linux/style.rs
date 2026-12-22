@@ -65,7 +65,7 @@ pub fn rgb(c: u32) -> (f64, f64, f64) {
 /// Rules shared by both palettes. `{p}` stands for the palette prefix.
 const SHARED: &str = r#"
 {p} { background-color: @panel; color: @ink; }
-{p} headerbar.wordpad-titlebar { background: @panel; color: @ink; min-height: 42px; padding: 0 0 0 4px; border: none; box-shadow: inset 0 -1px @line; }
+{p} headerbar.wordpad-titlebar { background: @panel; color: @ink; min-height: 42px; padding: 0 0 0 4px; border: none; box-shadow: none; }
 {p} headerbar.wordpad-titlebar .title { font-size: 13px; font-weight: normal; color: @ink; }
 {p} headerbar.wordpad-titlebar button { color: @ink; background: none; border: none; box-shadow: none; border-radius: 5px; min-height: 32px; padding: 0 9px; margin: 0 1px; }
 {p} headerbar.wordpad-titlebar button.wordpad-menu-title { font-size: 14px; }
@@ -75,19 +75,16 @@ const SHARED: &str = r#"
 {p} headerbar.wordpad-titlebar windowcontrols button.close:hover { background: #c42b1c; }
 {p} headerbar.wordpad-titlebar windowcontrols button.close:hover image, {p} headerbar.wordpad-titlebar windowcontrols button.close:hover .wp-icon { color: white; }
 
-{p} .wordpad-ribbon { background: @panel; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-ribbon { background: @panel; }
 {p} .wordpad-ribbon button { color: @ink; background: none; border: none; box-shadow: none; border-radius: 5px; padding: 0; margin: 0; min-width: 0; min-height: 0; outline-color: @accent; }
 {p} .wordpad-ribbon button:hover { background: @hover; }
 {p} .wordpad-ribbon button.active { background: @active; color: @accent; }
 {p} .wordpad-ribbon button image, {p} .wordpad-ribbon .accent, {p} .wordpad-ribbon button .wp-icon { color: @accent; }
-{p} .wordpad-ribbon button.field { background: @field; border-radius: 4px; }
-{p} .wordpad-ribbon button.field:hover { background: @hover; }
-{p} .wordpad-ribbon .field-chevron { color: @dim; }
 {p} .wordpad-ribbon .big-label { font-size: 12px; }
 {p} .wordpad-ribbon .small-label { font-size: 13px; }
 {p} .wordpad-ribbon .tiny-label { font-size: 11px; }
 {p} .wordpad-ribbon .tool-text { font-size: 16px; }
-{p} .wordpad-ribbon .separator { background: @line; min-width: 1px; }
+{p} .wordpad-ribbon .separator { background: none; min-width: 1px; }
 
 {p} popover.wordpad-menu > contents { background: @menu-panel; color: @menu-ink; border: 1px solid @menu-line; border-radius: 6px; padding: 3px; box-shadow: 0 4px 14px rgba(0,0,0,0.35); }
 {p} popover.wordpad-menu button { background: none; border: none; box-shadow: none; color: @menu-ink; border-radius: 5px; padding: 0 8px 0 4px; min-height: 31px; outline-color: @menu-accent; }
@@ -100,6 +97,8 @@ const SHARED: &str = r#"
 {p} popover.wordpad-menu .side { background: @menu-side; border-left: 1px solid @menu-line; border-radius: 0 5px 5px 0; }
 {p} popover.wordpad-menu .menu-row { font-size: 14px; }
 {p} popover.wordpad-menu .recent-title { font-size: 14px; font-weight: 500; }
+{p} popover.wordpad-menu .pane-switch { font-size: 14px; padding: 0 6px; min-height: 30px; border-bottom: 2px solid transparent; border-radius: 5px 5px 0 0; }
+{p} popover.wordpad-menu .pane-switch:checked { color: @menu-accent; font-weight: 600; background: @menu-hover; border-bottom-color: @menu-accent; }
 {p} popover.wordpad-menu .split { border-left: 1px solid @menu-line; border-radius: 0 5px 5px 0; }
 {p} popover.wordpad-menu .swatch { padding: 0; min-width: 0; min-height: 0; border-radius: 0; border: 2px solid transparent; }
 {p} popover.wordpad-menu .swatch:hover { border-color: #ffc153; background: none; }
@@ -127,16 +126,19 @@ const SHARED: &str = r#"
 {p} .wordpad-page-area { background: @paper; box-shadow: inset 0 1px @page-edge; }
 {p} textview.wordpad-page, {p} textview.wordpad-page text { background-color: @paper; color: @text; }
 {p} picture.wordpad-float.selected { outline: 2px solid @accent; outline-offset: 1px; }
+{p} box.wordpad-float-handle { background: @accent; border: 1px solid white; border-radius: 2px; min-width: 8px; min-height: 8px; }
 {p} textview.wordpad-cell, {p} textview.wordpad-cell text { background-color: transparent; color: @text; }
 {p} textview.wordpad-area, {p} textview.wordpad-area text { background-color: @paper; color: @text; }
 {p} .wordpad-header-summary { background: @paper; color: @header-ink; font-size: 13px; padding: 0 18px; min-height: 31px; box-shadow: inset 0 -1px @header-line; }
 {p} .wordpad-table-cell { border: 1px solid @cell-border; margin-right: -1px; margin-bottom: -1px; }
 {p} .wordpad-ruler { background: @panel; }
-{p} .wordpad-tab-strip { background: @panel; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-tab-strip { background: @panel; }
+{p} .wordpad-tab-strip > scrolledwindow { box-shadow: inset 0 -1px @line; }
 {p} .wordpad-tabs { padding: 5px 14px 0 0; }
 {p} .wordpad-toc-slot { padding: 5px 0 0 8px; }
 {p} .wordpad-toc-slot button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; opacity: 0; }
 {p} .wordpad-toc-slot button.wordpad-tab:hover { background: @hover; opacity: 1; }
+{p} .wordpad-toc-slot button.wordpad-tab:hover:not(.active) { box-shadow: inset 0 -1px @line; }
 {p} .wordpad-toc-slot button.wordpad-tab.active { background: @paper; color: @text; border-color: @accent; opacity: 1; }
 {p} .wordpad-tabs button.wordpad-tab { background: @field; color: @ink; border: 1px solid @line; border-bottom: none; border-radius: 6px 6px 0 0; box-shadow: none; padding: 2px 14px; min-height: 24px; font-size: 12px; }
 {p} .wordpad-tabs button.wordpad-tab:hover { background: @hover; }
@@ -144,8 +146,9 @@ const SHARED: &str = r#"
 {p} .wordpad-page-strip { background: @panel; box-shadow: inset -1px 0 @line; }
 {p} .wordpad-page-tabs { padding: 10px 0 10px 8px; }
 {p} .wordpad-page-tabs button.wordpad-page-tab { background: none; color: @ink; border: 1px solid transparent; border-right: none; border-radius: 6px 0 0 6px; box-shadow: none; padding: 4px 12px; min-height: 26px; font-size: 12px; }
-{p} .wordpad-page-tabs button.wordpad-page-tab:hover { background: @hover; }
-{p} .wordpad-page-tabs button.wordpad-page-tab.active { background: @paper; color: @text; border-color: @accent; }
+{p} .wordpad-page-tabs button.wordpad-page-tab { border-radius: 5px; margin-right: 8px; border: 1px solid transparent; }
+{p} .wordpad-page-tabs button.wordpad-page-tab:hover,
+{p} .wordpad-page-tabs button.wordpad-page-tab.active { background: @hover; border-color: transparent; }
 {p} .wordpad-page-tabs button.wordpad-page-tab.subpage { font-style: italic; }
 {p} .wordpad-page-tabs button.wordpad-toc-row { background: none; color: @ink; border: none; border-radius: 5px; box-shadow: none; padding: 3px 6px; min-height: 24px; font-size: 12px; margin-right: 8px; }
 {p} .wordpad-page-tabs button.wordpad-toc-row:hover { background: @hover; }
@@ -237,6 +240,9 @@ fn css() -> String {
     };
     let hover = hex(LIGHT.hover);
     let ink = hex(LIGHT.ink);
+    // Dark mode outlines the page you're on in the accent blue.
+    let dark_accent = hex(DARK.accent);
+    let dark_row = hex(crate::shared::DARK_ROW);
     let top = stops(&glass::TOP);
     let side = stops(&glass::SIDE);
     let menu_hover = hex(glass::MENU_HOVER);
@@ -290,6 +296,24 @@ fn css() -> String {
 }}
 .wordpad.wordpad-dark .wordpad-page-strip {{
     background: linear-gradient(to bottom, {side});
+}}
+.wordpad.wordpad-dark .wordpad-toc-slot button.wordpad-tab:hover,
+.wordpad.wordpad-dark .wordpad-toc-slot button.wordpad-tab.active {{
+    background: {dark_row};
+}}
+.wordpad.wordpad-dark .wordpad-page-tabs button.wordpad-page-tab,
+.wordpad.wordpad-dark .wordpad-page-tabs button.wordpad-toc-row {{
+    border-radius: 3px;
+}}
+.wordpad.wordpad-dark .wordpad-page-tabs button.wordpad-page-tab:hover,
+.wordpad.wordpad-dark .wordpad-page-tabs button.wordpad-toc-row:hover {{
+    background: {dark_row};
+}}
+.wordpad.wordpad-dark .wordpad-page-tabs button.wordpad-page-tab.active {{
+    background: {dark_row}; color: #e8e8e8; border-color: {dark_accent};
+}}
+.wordpad.wordpad-dark .wordpad-page-tabs button.wordpad-toc-row.active {{
+    background: {dark_row}; color: #e8e8e8;
 }}
 "#));
     out

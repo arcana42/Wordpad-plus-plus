@@ -1,33 +1,19 @@
 // Windows crate root, included from main.rs. Uses Rich Edit, GDI and GDI+.
+// The document modules shared with Linux are declared in main.rs.
 mod autosave;
-mod charts;
-mod docx;
 mod edit;
-mod files;
 mod frame;
 mod layout;
 #[cfg(test)]
 mod layout_tests;
 mod links;
-mod margins;
-mod odt;
-mod onenote;
-mod onenote_write;
-mod obsidian;
-mod tabs;
 // Embedded files in OneNote pages; the Windows editor reads the rest itself.
 #[path = "linux/package.rs"]
 #[allow(dead_code)]
 mod package;
-mod pages;
-mod pdf;
-mod preserve;
-mod prefs;
 mod print;
 mod raster;
-mod recent;
 mod scroll;
-mod shapes;
 mod structure;
 mod theme;
 mod tools;
@@ -88,7 +74,6 @@ unsafe fn window_text(h: HWND) -> String {
 }
 
 const FILE: u16 = 1;
-const TEXT_CONTEXT: u16 = 2;
 const VIEW: u16 = 3;
 const NEW: u16 = 4;
 const NEW_NOTEBOOK: u16 = 43;
@@ -132,35 +117,21 @@ const RENAME_DONE: u32 = WM_APP + 41;
 const OBJECTS: u16 = 40;
 const DIALOG: u16 = 41;
 const ABOUT: u16 = 42;
-const FONTS: [&str; 14] = [
-    "Arial",
-    "Calibri",
-    "Cambria",
-    "Cascadia Mono",
-    "Comic Sans MS",
-    "Consolas",
-    "Courier New",
-    "Georgia",
-    "Palatino Linotype",
-    "Segoe UI",
-    "Tahoma",
-    "Times New Roman",
-    "Trebuchet MS",
-    "Verdana",
-];
-const SIZES: [i32; 17] = [
-    8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
-];
+use crate::shared::{FONTS, SIZES};
 
 enum Action {
     New,
     /// A new notebook, in notebook mode with its tabs.
     NewNotebook,
     Open(PathBuf),
+    /// An earlier version of a document, opened as unsaved changes to it.
+    OpenVersion(PathBuf, history::Version),
     Close,
 }
 enum Task {
     Read,
+    /// Reading a version of the document at `doc`.
+    ReadVersion { doc: PathBuf, version: history::Version },
     Write(Option<Action>),
     Pdf,
 }
@@ -214,6 +185,11 @@ struct App {
     finding: Cell<bool>,
     stats: RefCell<String>,
     note: RefCell<String>,
+    /// The date of the version open in place of the document, for the title.
+    version: RefCell<Option<String>>,
+    /// Auto save is saving the document before New, Open or Close: no
+    /// questions, and anything that would need one keeps the recovery copy.
+    quiet: Cell<bool>,
     /// An open OneNote notebook: sections, with their pages.
     notebook: RefCell<Vec<ui::notebook::NoteSection>>,
     areas: RefCell<Vec<ui::areas::Area>>,
@@ -221,8 +197,22 @@ struct App {
     /// The placed picture selected on the shown page, one being moved, and
     /// whether a change to the text is part of a placed picture's change.
     float_selected: Cell<Option<usize>>,
+    /// Drawing on a notebook page with the Draw button: the page's editor
+    /// and the strokes.
+    drawing: RefCell<Option<(HWND, crate::ink::Ink)>>,
+    /// The pen color for drawing on notebook pages, 0xRRGGBB.
+    pen: Cell<u32>,
+    /// The text that had the cursor when drawing started; typing goes there.
+    ink_from: Cell<HWND>,
+    /// Placed pictures already known to be drawings, or not.
+    #[allow(clippy::type_complexity)]
+    drawings: RefCell<Vec<(std::sync::Arc<[u8]>, bool)>>,
     float_drag: RefCell<Option<ui::floats::FloatDrag>>,
     float_editing: Cell<bool>,
+    /// Picture sizes to undo and redo in the document shown: its editor, and
+    /// each picture's offset with its paragraph's pictures.
+    #[allow(clippy::type_complexity)]
+    sizes: RefCell<(HWND, Vec<(usize, layout::Extra)>, Vec<(usize, layout::Extra)>)>,
     /// The folder of an open Obsidian vault.
     vault: RefCell<Option<PathBuf>>,
     section: Cell<usize>,
@@ -254,6 +244,7 @@ impl App {
     unsafe fn create(hwnd: HWND) -> files::Result<Box<Self>> {
         let prefs = prefs::get();
         let editor = Editor::create(hwnd, Content::Plain(String::new()))?;
+        ui::floats::attach(editor);
         let dpi = GetDpiForWindow(hwnd) as i32;
         let small_font = ui::font(14 * dpi / 96, 400, "Segoe UI");
         let field = |hint: &str| {
@@ -313,12 +304,19 @@ impl App {
             finding: Cell::default(),
             stats: RefCell::default(),
             note: RefCell::default(),
+            version: RefCell::default(),
+            quiet: Cell::new(false),
             notebook: RefCell::default(),
             areas: RefCell::default(),
             placing_areas: Cell::new(false),
             float_selected: Cell::new(None),
+            drawing: RefCell::default(),
+            pen: Cell::new(crate::ink::COLOR),
+            ink_from: Cell::new(null_mut()),
+            drawings: RefCell::default(),
             float_drag: RefCell::default(),
             float_editing: Cell::new(false),
+            sizes: RefCell::new((null_mut(), vec![], vec![])),
             vault: RefCell::default(),
             section: Cell::new(0),
             tabs: Cell::new(true),
@@ -352,12 +350,17 @@ impl App {
                 p.file_name().unwrap_or_default().to_string_lossy()
             );
         }
-        self.path
+        let name = self
+            .path
             .borrow()
             .as_deref()
             .and_then(onenote::display_name)
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into())
+            .unwrap_or_else(|| "Untitled".into());
+        match self.version.borrow().as_ref() {
+            Some(date) => format!("{name} (version from {date})"),
+            None => name,
+        }
     }
     unsafe fn title(&self) -> String {
         format!(
@@ -420,7 +423,7 @@ impl App {
             f
         } else {
             format!(
-                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg;*.md\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Markdown and Obsidian notes (*.md)\0*.md\0"
+                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg;*.md\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Markdown and Obsidian notes (*.md)\0*.md\0All files, opened as UTF-8 text (*.*)\0*.*\0"
             )
         });
         ofn.lpstrFilter = filter.as_ptr();
@@ -440,6 +443,7 @@ impl App {
                         "rtf" => 3,
                         "txt" => 4,
                         "md" => 9,
+                        e if files::is_text(e) => 4,
                         _ => 1,
                     };
                 }
@@ -556,10 +560,12 @@ impl App {
                             return Ok(Outcome::ConfirmRebuild(content));
                         };
                         files::write_package(&target, &bytes)?;
+                        history::record_save(&target);
                         return Ok(Outcome::Saved { preserved: true });
                     }
                 }
                 files::save(&target, content)?;
+                history::record_save(&target);
                 Ok(Outcome::Saved { preserved: false })
             }
         });
@@ -580,6 +586,7 @@ impl App {
         }
         KillTimer(self.hwnd, 1);
         let Job { task, path, worker } = self.job.take().unwrap();
+        let quiet = self.quiet.replace(false);
         EnableWindow(self.edit.get().0, 1);
         for a in self.page_areas(self.edit.get().0) { EnableWindow(a.editor.0, 1); }
         let mut then = None;
@@ -590,13 +597,23 @@ impl App {
             Err(err) => {
                 self.message(&err, MB_ICONERROR);
             }
-            Ok(Outcome::Open(content,bytes))=>self.install(Some(path),content,bytes),
+            Ok(Outcome::Open(content,bytes))=>match task {
+                Task::ReadVersion { doc, version } => self.install_version(doc, version, content, bytes),
+                _ => self.install(Some(path),content,bytes),
+            },
             Ok(Outcome::Notebook(sections)) => self.install_notebook(Some(path), sections, None, (0, 0)),
             Ok(Outcome::Vault(v)) => {
                 let root = v.root.clone();
                 self.install_notebook(Some(v.root), v.sections, Some(v.notes), v.focus);
                 if self.in_notebook() {
                     self.vault.replace(Some(root));
+                }
+            }
+            Ok(Outcome::ConfirmRebuild(_)) if quiet => {
+                // Saving would simplify the document: keep the recovery copy.
+                if let Task::Write(Some(action)) = task {
+                    self.stash_changes(action);
+                    return;
                 }
             }
             Ok(Outcome::ConfirmRebuild(content))=>{
@@ -610,6 +627,7 @@ impl App {
                     self.recent.borrow_mut().remember(&path);
                     self.reset_draft(Some(&path));
                     self.path.replace(Some(path));
+                    self.version.take();
                     if preserved{
                         self.note.replace("Saved with original layout".into());
                         SetTimer(self.hwnd,3,3000,None);
@@ -630,8 +648,26 @@ impl App {
             self.perform(action);
         }
     }
+    /// Shows an earlier version in place of the document at `doc`, as
+    /// unsaved changes: saving puts that version back (and is itself kept as
+    /// a version).
+    unsafe fn install_version(&self, doc: PathBuf, version: history::Version, data: Content, bytes: Option<Vec<u8>>) {
+        let previous = self.edit.get().0;
+        // A package is kept for preservation only in the document's format.
+        let bytes = bytes.filter(|_| version.ext == extension(&doc));
+        self.install(Some(doc), data, bytes);
+        let e = self.edit.get();
+        if e.0 == previous {
+            return;
+        }
+        e.msg(EM_SETMODIFY, 1, 0);
+        self.version.replace(Some(history::title_date(&version)));
+        self.update();
+    }
     unsafe fn install(&self, path: Option<PathBuf>, data: Content, bytes: Option<Vec<u8>>) {
         self.ribbon_snapshot.set(None);
+        self.version.take();
+        self.drawing.take();
         let mut data = data;
         let mut objects = layout::Objects::default();
         if let Content::Document(doc) = &mut data {
@@ -645,6 +681,8 @@ impl App {
                 self.message(&err, MB_ICONERROR);
             }
             Ok(e) => {
+                // Pictures in documents are resized by their corners too.
+                ui::floats::attach(e);
                 self.leave_notebook();
                 DestroyWindow(self.edit.replace(e).0);
                 self.objects.replace(objects);
@@ -735,7 +773,9 @@ impl App {
         }
         if extension(&path)=="rtf" && (self.objects.borrow().margins.is_some()||!self.objects.borrow().entries.is_empty())
             && self.message("RTF saves the continuous editing view. Headers, columns and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
-        let txt = matches!(extension(&path).as_str(), "txt" | "md");
+        // Text files of any kind (.txt, .md, .log, ...) save as plain text.
+        // Saving a text file back to itself doesn't ask: it is text already.
+        let txt = files::is_text(&extension(&path)) && current.as_deref() != Some(path.as_path());
         if txt
             && self.message(
                 "Plain text discards formatting and embedded objects. Save text only?",
@@ -792,9 +832,56 @@ impl App {
         if self.job.borrow().is_some() {
             return;
         }
-        // Closing with unsaved changes asks, like New and Open. Auto save's
-        // drafts are for recovery after a crash or when Windows signs out.
+        // With Auto save on, unsaved changes are kept without asking.
+        if self.dirty() && self.autosave.enabled.get() {
+            return self.keep_changes(action);
+        }
         if self.dirty() {
+            return self.ask_to_save(action);
+        }
+        self.perform(action);
+    }
+    /// Auto save keeps changes before New, Open or Close without asking. A
+    /// document with a file is saved to it, and the file's previous contents
+    /// stay in its version history. One that can't be saved without a
+    /// question (untitled, read only, an earlier version, or RTF that would
+    /// lose layout) keeps its recovery copy, which opens again next time.
+    unsafe fn keep_changes(&self, action: Action) {
+        if self.saves_quietly() {
+            self.quiet.set(true);
+            self.save(false, false, Some(action));
+            if self.job.borrow().is_none() {
+                self.quiet.set(false);
+            }
+        } else {
+            self.stash_changes(action);
+        }
+    }
+    unsafe fn saves_quietly(&self) -> bool {
+        let Some(path) = self.path.borrow().clone() else { return false };
+        let objects = self.objects.borrow();
+        !onenote::is_path(&path)
+            && self.version.borrow().is_none()
+            && !(extension(&path) == "rtf" && (objects.margins.is_some() || !objects.entries.is_empty()))
+    }
+    /// Writes the recovery copy and leaves it for the next start, then goes on.
+    unsafe fn stash_changes(&self, action: Action) {
+        match self.checkpoint(true) {
+            Ok(()) => {
+                if !matches!(action, Action::Close) {
+                    // This window moves on; the copy waits for the next start.
+                    self.autosave.leave_draft();
+                }
+                self.perform(action);
+            }
+            Err(err) => {
+                self.message(&format!("Auto save could not keep the latest changes.\n\n{err}"), MB_ICONWARNING);
+                self.ask_to_save(action);
+            }
+        }
+    }
+    unsafe fn ask_to_save(&self, action: Action) {
+        {
             match self.message(
                 &format!("Save changes to {}?", self.name()),
                 MB_YESNOCANCEL | MB_ICONQUESTION,
@@ -827,6 +914,9 @@ impl App {
                 if !self.resume_draft(Some(&path)) {
                     self.start(path, Task::Read, None);
                 }
+            }
+            Action::OpenVersion(doc, version) => {
+                self.start(version.file.clone(), Task::ReadVersion { doc, version }, None);
             }
             Action::Close => {
                 if !self.dirty() {
@@ -997,6 +1087,14 @@ impl App {
             DATE_FIRST..=DATE_LAST => {
                 let value = tools::dates()[(id - DATE_FIRST) as usize].clone();
                 e.msg(EM_REPLACESEL, 1, wide(&value).as_ptr() as _);
+            }
+            // In a notebook, Draw draws right on the page at once, and offers
+            // the pen colors; while drawing, it stops.
+            DRAW if self.in_notebook() => {
+                self.toggle_ink();
+                if self.inking() {
+                    self.flyout(DRAW);
+                }
             }
             DRAW | LINK | PARAGRAPH => {
                 if let Err(msg) = tools::open(self, id) {
@@ -1209,15 +1307,28 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                     app.rename_prompt(tab, what);
                 } else if app.job.borrow().is_none() && app.on_track(point) && l != -1 {
                     app.menu_at(SCROLL_MENU, point);
-                } else if app.job.borrow().is_none() && w as HWND == app.edit.get().0 {
-                    app.menu_at(
-                        if app.edit.get().inside_table() {
-                            TABLE
-                        } else {
-                            TEXT_CONTEXT
-                        },
-                        point,
-                    );
+                } else if app.job.borrow().is_none()
+                    && (w as HWND == app.edit.get().0 || app.area(w as HWND).is_some())
+                {
+                    if w as HWND == app.edit.get().0 && app.edit.get().inside_table() {
+                        app.menu_at(TABLE, point);
+                    } else {
+                        // Right-click (or the menu key) opens the emoji picker,
+                        // at the caret when opened from the keyboard.
+                        let mut at = point;
+                        if l == -1 {
+                            let edit = w as HWND;
+                            if GetCaretPos(&mut at) != 0 {
+                                at.y += app.px(20);
+                                MapWindowPoints(edit, h, &mut at, 1);
+                            }
+                        }
+                        // The emoji goes into the text box that was clicked.
+                        if GetFocus() != w as HWND {
+                            SetFocus(w as HWND);
+                        }
+                        app.emoji_picker(at);
+                    }
                 } else {
                     return DefWindowProcW(h, msg, w, l);
                 }
@@ -1683,21 +1794,8 @@ mod tests {
 fn native_placed_pictures() {
     let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let instance = GetModuleHandleW(null());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            lpszClassName: w!("WordpadPlusPlusPlacedTest"),
-            ..zeroed()
-        };
-        RegisterClassW(&class);
-        let h = CreateWindowExW(0, class.lpszClassName, null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 1000, 760, null_mut(), null_mut(), instance, null());
-        let mut app = App::create(h).unwrap();
         let drafts = tempfile::tempdir().unwrap();
-        app.autosave = autosave::AutoSave::at(Some(drafts.path().to_path_buf()));
-        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+        let (h, app) = test_window(w!("WordpadPlusPlusPlacedTest"), 760, Some(drafts.path()));
         ShowWindow(h, SW_SHOW);
         app.layout();
         let png = |r: u8, g: u8, b: u8| {
@@ -1752,6 +1850,94 @@ fn native_placed_pictures() {
             }
             SendMessageW(e.0, WM_LBUTTONUP, 0, lparam(from.0 + by.0, from.1 + by.1));
         };
+        // Choosing the placed picture and dragging its corner resizes it,
+        // keeping its shape; it can be copied, and undo puts the size back.
+        let inside_blue = spot((5760, 2880));
+        SendMessageW(e.0, WM_LBUTTONDOWN, 1usize, lparam(inside_blue.0, inside_blue.1));
+        SendMessageW(e.0, WM_LBUTTONUP, 0, lparam(inside_blue.0, inside_blue.1));
+        assert_eq!(app.float_selected.get(), Some(0));
+        let px = |t: i32| (t as f64 * k).round() as i32;
+        drag(e, (origin.x + px(5760 + 1800) - 2, origin.y + px(2880 + 1200) - 2), (px(900), 0));
+        let big = floats(&app)[0].clone();
+        assert!(big.width > 2500 && (big.height * 3 - big.width * 2).abs() < 30, "{}x{}", big.width, big.height);
+        assert_eq!(big.at, Some((5760, 2880)), "resizing keeps it in place");
+        assert!(app.copy_float(e, false));
+        assert!(app.picture_history(false));
+        assert_eq!(floats(&app)[0].width, 1800);
+        app.float_selected.set(None);
+        // A picture in the text is resized by its corner too.
+        let raw = e.raw_text().unwrap();
+        let at = raw.iter().position(|v| *v == 0xfffc).unwrap();
+        let mut top = POINTL { x: 0, y: 0 };
+        e.msg(0xD6, mut_ptr(&mut top) as _, at as isize);
+        drag(e, (top.x + px(1800) - 2, top.y + px(1200) - 2), (px(600), px(400)));
+        e.msg(EM_SETSEL, at, at as isize);
+        let resized = app.objects.borrow().get(e.slot()).unwrap().images[0].clone();
+        assert!(resized.width > 2200 && (resized.height * 3 - resized.width * 2).abs() < 30, "{}x{}", resized.width, resized.height);
+        assert_eq!(objects(e), 1);
+        assert_eq!(floats(&app).len(), 1, "it stays in the text");
+        let width_there = || {
+            let e = app.edit.get();
+            e.msg(EM_SETSEL, at, at as isize);
+            app.objects.borrow().get(e.slot()).unwrap().images[0].width
+        };
+        app.command(UNDO);
+        assert_eq!((width_there(), objects(e)), (1800, 1), "one undo puts the size back");
+        app.command(REDO);
+        assert_eq!((width_there(), objects(e)), (resized.width, 1));
+        // Draw draws right on the page: each stroke joins one transparent
+        // picture placed where it was drawn, and can be undone.
+        // Draw offers the pen colors, which are the highlighter's, with neon
+        // orange; closing them without choosing leaves the pen ready.
+        let pens = crate::ui::flyout::palette_colors(&app, DRAW);
+        assert_eq!(pens.iter().map(|p| p.0).collect::<Vec<_>>(), crate::shared::MARKERS);
+        assert!(pens.contains(&(0xff5f1f, false)) && !pens.iter().any(|p| p.0 == 0x808000));
+        PostMessageW(app.hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        app.command(DRAW);
+        assert!(app.inking());
+        app.draw_with(0xff5f1f);
+        assert!(app.inking());
+        assert!(crate::ui::flyout::palette_colors(&app, DRAW).contains(&(0xff5f1f, true)));
+        let ink_spot = spot((7200, 7200));
+        drag(e, ink_spot, (120, 40));
+        let drawn = floats(&app);
+        assert_eq!(drawn.len(), 2);
+        let ink = drawn[1].at.unwrap();
+        // spot() is 20 pixels (300 twips) past the point it is given.
+        let expected = 7200 + (20. / k) as i32 - crate::ink::PEN;
+        assert!((ink.0 - expected).abs() < 60 && (ink.1 - expected).abs() < 60, "{ink:?}");
+        let png = tiny_skia::Pixmap::decode_png(&drawn[1].data).unwrap();
+        assert!(
+            png.pixels().iter().any(|p| p.alpha() == 255 && p.red() > 200 && p.green() < 140 && p.blue() < 80),
+            "drawn in neon orange"
+        );
+        // Another pen color carries on the same drawing.
+        app.draw_with(crate::ink::COLOR);
+        assert!(app.inking());
+        drag(e, (ink_spot.0, ink_spot.1 + 60), (80, 0));
+        let grown = floats(&app);
+        assert_eq!(grown.len(), 2, "the second stroke joins the drawing");
+        assert!(grown[1].height > drawn[1].height);
+        assert!(app.picture_history(false));
+        assert_eq!(floats(&app)[1].data, drawn[1].data, "undo takes the last stroke away");
+        app.command(DRAW);
+        assert!(!app.inking(), "Draw while drawing stops");
+        app.draw_with(0xff5f1f);
+        SendMessageW(e.0, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        assert!(!app.inking(), "Esc stops drawing");
+        assert!(app.picture_history(false));
+        assert_eq!(floats(&app).len(), 1);
+        // Typing stops it too, and the typing goes into the text.
+        app.toggle_ink();
+        SendMessageW(e.0, WM_KEYDOWN, VK_SHIFT as usize, 0);
+        assert!(app.inking(), "a modifier alone doesn't");
+        let before = e.raw_text().unwrap().len();
+        e.msg(EM_SETSEL, before, before as isize);
+        SendMessageW(e.0, WM_CHAR, 'q' as usize, 0);
+        assert!(!app.inking(), "typing stops drawing");
+        assert_eq!(e.raw_text().unwrap().len(), before + 1);
+        e.msg(EM_UNDO, 0, 0);
+        app.float_selected.set(None);
         // It is drawn where it is placed.
         UpdateWindow(e.0);
         InvalidateRect(e.0, null(), 0);
@@ -1841,34 +2027,8 @@ fn native_onenote_notebook() {
     use ui::notebook::SIDEBAR;
     let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let instance = GetModuleHandleW(null());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            lpszClassName: w!("WordpadPlusPlusNotebookTest"),
-            ..zeroed()
-        };
-        RegisterClassW(&class);
-        let h = CreateWindowExW(
-            0,
-            class.lpszClassName,
-            null(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            0,
-            0,
-            1000,
-            700,
-            null_mut(),
-            null_mut(),
-            instance,
-            null(),
-        );
-        let mut app = App::create(h).unwrap();
         let drafts = tempfile::tempdir().unwrap();
-        app.autosave = autosave::AutoSave::at(Some(drafts.path().to_path_buf()));
-        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+        let (h, app) = test_window(w!("WordpadPlusPlusNotebookTest"), 700, Some(drafts.path()));
         app.layout();
         let para = |text: &str| {
             let mut p = odt::Paragraph::default();
@@ -2054,34 +2214,8 @@ fn native_onenote_notebook() {
 fn native_window_workflow() {
     let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let instance = GetModuleHandleW(null());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            lpszClassName: w!("WordpadPlusPlusTest"),
-            ..zeroed()
-        };
-        RegisterClassW(&class);
-        let h = CreateWindowExW(
-            0,
-            class.lpszClassName,
-            null(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            0,
-            0,
-            1000,
-            700,
-            null_mut(),
-            null_mut(),
-            instance,
-            null(),
-        );
-        let mut app = App::create(h).unwrap();
         let drafts = tempfile::tempdir().unwrap();
-        app.autosave = autosave::AutoSave::at(Some(drafts.path().to_path_buf()));
-        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+        let (h, app) = test_window(w!("WordpadPlusPlusTest"), 700, Some(drafts.path()));
         app.layout();
         app.update();
         let e = app.edit.get();
@@ -2138,13 +2272,35 @@ fn native_window_workflow() {
             .any(|p| extension(&p.path()) == "draft"));
         app.command(NEW);
         assert_eq!(window_text(app.edit.get().0), "");
-        app.request(Action::Open(path));
+        app.request(Action::Open(path.clone()));
         wait();
         assert_eq!(window_text(app.edit.get().0), "One 2 three");
         let loaded = app.edit.get();
         assert!(loaded.find("three", None));
         assert!(loaded.format().active(edit::BOLD));
+        // Version history: each save keeps a version, and the File menu's
+        // Versions pane opens one as unsaved changes to the document.
+        loaded.msg(EM_SETSEL, 0, 0);
+        loaded.msg(EM_REPLACESEL, 1, wide("Changed ").as_ptr() as _);
+        app.command(SAVE);
+        wait();
+        let versions = history::list(&path);
+        assert!(versions.len() >= 2 && versions.iter().all(|v| v.ext == "odt"), "{versions:?}");
+        crate::prefs::update(|p| p.versions = true);
+        let rows = ui::flyout::file_rows(&app);
+        assert_eq!(rows.len(), versions.len().min(7), "{rows:?}");
+        assert!(rows[0].0.starts_with("Today, ") && rows[0].1.starts_with("Saved · "), "{rows:?}");
+        crate::prefs::update(|p| p.versions = false);
+        assert!(ui::flyout::file_rows(&app).is_empty());
+        app.request(Action::OpenVersion(path.clone(), versions.last().unwrap().clone()));
+        wait();
+        assert_eq!(window_text(app.edit.get().0), "One 2 three");
+        assert!(app.edit.get().dirty());
+        assert!(app.title().contains("example.odt (version from "), "{}", app.title());
+        assert_eq!(app.path.borrow().as_deref(), Some(path.as_path()));
+        app.edit.get().msg(EM_SETMODIFY, 0, 0);
         app.command(NEW);
+        assert!(!app.title().contains("version from"));
         assert_eq!(window_text(app.edit.get().0), "");
         app.edit
             .get()
@@ -2185,21 +2341,32 @@ fn native_window_workflow() {
         // Signing out of Windows keeps the latest changes as a draft.
         assert_eq!(SendMessageW(h, WM_QUERYENDSESSION, 0, 0), 1);
         assert!(has_draft());
-        // Closing asks to save; Don't save closes and removes the draft.
-        unsafe extern "system" fn dont_save(owner: HWND, _: u32, timer: usize, _: u32) {
-            let prompt = FindWindowW(w!("#32770"), w!("Wordpad++"));
-            if !prompt.is_null() && !GetDlgItem(prompt, IDNO).is_null() {
-                KillTimer(owner, timer);
-                PostMessageW(GetDlgItem(prompt, IDNO), BM_CLICK, 0, 0);
-            }
-        }
-        SetTimer(h, 77, 50, Some(dont_save));
+        // With Auto save on, closing doesn't ask: untitled work keeps its
+        // draft, which opens again at the next start.
         SendMessageW(h, WM_CLOSE, 0, 0);
         assert_eq!(IsWindow(h), 0);
-        assert!(!has_draft());
+        assert!(has_draft());
         DeleteObject(app.small_font);
         OleUninitialize();
     }
+}
+
+/// A real application window for tests, with Rich Edit loaded and drafts
+/// kept in `drafts` (auto save off without one). Callers hold DESKTOP_TEST.
+#[cfg(test)]
+unsafe fn test_window(name: *const u16, height: i32, drafts: Option<&std::path::Path>) -> (HWND, Box<App>) {
+    OleInitialize(null());
+    LoadLibraryW(w!("Msftedit.dll"));
+    let instance = GetModuleHandleW(null());
+    let class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: name, ..zeroed() };
+    RegisterClassW(&class);
+    let h = CreateWindowExW(0, name, null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 1000, height, null_mut(), null_mut(), instance, null());
+    let mut app = App::create(h).unwrap();
+    if let Some(dir) = drafts {
+        app.autosave = autosave::AutoSave::at(Some(dir.to_path_buf()));
+    }
+    SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+    (h, app)
 }
 
 // The application owns one Rich Edit UI thread. Keep the native tests from
@@ -2212,22 +2379,7 @@ static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn native_odt_rich_text() {
     let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let parent = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            800,
-            600,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
+        let parent = crate::scroll::test_host(800, 600);
         let font = odt::Font {
             link: None,
             attachment: None,
@@ -2325,33 +2477,8 @@ fn native_odt_rich_text() {
 fn remembered_settings() {
     let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let instance = GetModuleHandleW(null());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            lpszClassName: w!("WordpadPlusPlusSettingsTest"),
-            ..zeroed()
-        };
-        RegisterClassW(&class);
         let window = || {
-            let h = CreateWindowExW(
-                0,
-                class.lpszClassName,
-                null(),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                0,
-                0,
-                1000,
-                700,
-                null_mut(),
-                null_mut(),
-                instance,
-                null(),
-            );
-            let app = App::create(h).unwrap();
-            SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
+            let (_, app) = test_window(w!("WordpadPlusPlusSettingsTest"), 700, None);
             app.layout();
             app.update();
             app

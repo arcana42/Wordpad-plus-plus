@@ -345,7 +345,7 @@ impl Reader<'_> {
         };
         let picture = found
             .and_then(|p| crate::files::read(&p).ok())
-            .filter(|d| crate::layout::supported(d))
+            .filter(|d| crate::layout::insertable(d))
             .and_then(|d| {
                 let hash: [u8; 16] = md5::Md5::digest(&d).into();
                 crate::pages::picture(d, false).ok().map(|p| (hash, p))
@@ -784,12 +784,15 @@ impl Writer<'_> {
     }
     fn picture_link(&mut self, pic: &crate::layout::Picture) -> Result<String> {
         self.close_code();
-        let hash: [u8; 16] = md5::Md5::digest(&pic.data).into();
+        // A JPEG XL picture is saved as its original file.
+        let data = pic.stored();
+        let hash: [u8; 16] = md5::Md5::digest(data).into();
         if let Some(link) = self.pictures.get(&hash) {
             return Ok(link.clone());
         }
         // A new picture: save it, Obsidian style.
         let ext = match () {
+            _ if pic.original.is_some() => "jxl",
             _ if pic.data.starts_with(b"\x89PNG") => "png",
             _ if pic.data.starts_with(&[0xFF, 0xD8]) => "jpg",
             _ if pic.data.starts_with(b"GIF8") => "gif",
@@ -801,13 +804,13 @@ impl Writer<'_> {
         let mut name = format!("Pasted image {stamp}.{ext}");
         let mut n = 1;
         while folder.join(&name).exists() {
-            if std::fs::read(folder.join(&name)).is_ok_and(|d| d == *pic.data) {
+            if std::fs::read(folder.join(&name)).is_ok_and(|d| d == data) {
                 break;
             }
             n += 1;
             name = format!("Pasted image {stamp} {n}.{ext}");
         }
-        crate::files::write_bytes(&folder.join(&name), &pic.data)?;
+        crate::files::write_bytes(&folder.join(&name), data)?;
         Ok(format!("![[{name}]]"))
     }
     fn table(&mut self, t: &Table) {

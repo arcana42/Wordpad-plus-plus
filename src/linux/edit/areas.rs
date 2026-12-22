@@ -124,7 +124,7 @@ impl Editor {
             if !e.free.get()
                 || count != 1
                 || g.current_event_state()
-                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+                    .intersects(crate::linux::PRIMARY | gdk::ModifierType::SHIFT_MASK)
             {
                 return;
             }
@@ -135,6 +135,7 @@ impl Editor {
                 }
                 if widget.has_css_class("wordpad-cell")
                     || widget.has_css_class("wordpad-float")
+                    || widget.has_css_class("wordpad-ink")
                     || widget.has_css_class("wordpad-table-cell")
                 {
                     return;

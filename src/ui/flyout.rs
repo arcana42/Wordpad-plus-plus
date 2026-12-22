@@ -11,6 +11,12 @@ enum Choice {
     Command(u16),
     Recent(usize),
     Clear,
+    /// The File menu's right pane: recent documents or version history.
+    Versions(bool),
+    /// A version, by its index in the document's history (newest first).
+    Version(usize),
+    /// A page of the version history.
+    Page(usize),
     Color(u32),
     Custom,
 }
@@ -31,24 +37,16 @@ struct Menu<'a> {
     headings: Vec<(Box2, &'static str)>,
     lines: Vec<Box2>,
     hot: Cell<Option<usize>>,
+    /// The open document's versions, newest first, when the File menu
+    /// shows version history.
+    versions: Vec<crate::history::Version>,
+    page: usize,
+    /// Shown when the right pane has nothing to list.
+    empty: Option<&'static str>,
 }
-const THEME: [u32; 60] = [
-    0xffffff, 0x000000, 0xeeece1, 0x1f497d, 0x4f81bd, 0xc0504d, 0x9bbb59, 0x8064a2, 0x4bacc6,
-    0xf79646, 0xf2f2f2, 0x808080, 0xddd9c3, 0xc6d9f1, 0xdbe5f1, 0xf2dcdb, 0xebf1de, 0xe4dfec,
-    0xdbeef3, 0xfde9d9, 0xd9d9d9, 0x595959, 0xc4bd97, 0x8db3e2, 0xb8cce4, 0xe6b8b7, 0xd7e4bd,
-    0xccc1da, 0xb7dee8, 0xfbd5b5, 0xbfbfbf, 0x404040, 0x948a54, 0x548dd4, 0x95b3d7, 0xd99694,
-    0xc3d69b, 0xb2a2c7, 0x92cddc, 0xfac090, 0xa6a6a6, 0x262626, 0x494429, 0x17365d, 0x366092,
-    0x953735, 0x76923c, 0x5f497a, 0x31859b, 0xe36c0a, 0x808080, 0x0d0d0d, 0x1d1b10, 0x0f243e,
-    0x244062, 0x632523, 0x4f6128, 0x403152, 0x205867, 0x974806,
-];
-const STANDARD: [u32; 10] = [
-    0xc00000, 0xff0000, 0xffc000, 0xffff00, 0x92d050, 0x00b050, 0x00b0f0, 0x0070c0, 0x002060,
-    0x7030a0,
-];
-const MARKERS: [u32; 15] = [
-    0x000000, 0x00ff00, 0x00ffff, 0xff00ff, 0x0000ff, 0xff0000, 0x000080, 0x008080, 0x008000,
-    0x800080, 0x800000, 0x808000, 0x808080, 0xc0c0c0, 0xffff00,
-];
+use crate::shared::{MARKERS, STANDARD, THEME};
+/// Versions listed per page of the File menu.
+const VERSION_ROWS: usize = 7;
 
 impl<'a> Menu<'a> {
     unsafe fn new(app: &'a App, id: u16) -> Self {
@@ -56,6 +54,7 @@ impl<'a> Menu<'a> {
         let (width, height) = match id {
             COLOR => (264, 313),
             MARK => (204, 220),
+            DRAW => (204, 186),
             // A notebook adds View, Sidebar.
             VIEW => {
                 let step = if h < 495 { 30 } else { 36 };
@@ -69,7 +68,7 @@ impl<'a> Menu<'a> {
             .find(|v| v.0 == id)
             .map(|a| a.1)
             .unwrap_or(Box2(6, 5, 46, 32));
-        let x = if matches!(id, COLOR | MARK) {
+        let x = if matches!(id, COLOR | MARK | DRAW) {
             anchor.0 - 26
         } else {
             anchor.0
@@ -93,13 +92,16 @@ impl<'a> Menu<'a> {
             headings: vec![],
             lines: vec![],
             hot: Cell::new(None),
+            versions: vec![],
+            page: 0,
+            empty: None,
         };
         match id {
             FILE => m.file(),
             VIEW => m.view(),
             _ => m.palette(),
         }
-        if matches!(id, MARK | COLOR) {
+        if matches!(id, MARK | COLOR | DRAW) {
             m.items.sort_by_key(|p| (p.rect.1, p.rect.0));
         }
         m
@@ -208,9 +210,15 @@ impl<'a> Menu<'a> {
             );
             return;
         }
-        self.headings
-            .push((Box2(222, 5, 214, 34), "Recent documents"));
+        // A toggle between recent documents and the version history.
+        let versions = crate::prefs::get().versions;
+        self.row(Box2(218, 7, 108, 28), Choice::Versions(false), "", "Recent", "", !versions);
+        self.row(Box2(330, 7, 108, 28), Choice::Versions(true), "", "Versions", "", versions);
         self.lines.push(Box2(222, 39, 214, 1));
+        if versions {
+            return self.version_rows();
+        }
+        self.empty = None;
         let r = self.app.recent.borrow();
         for (i, path) in r.paths.iter().enumerate() {
             let title = path.file_name().unwrap_or_default().to_string_lossy();
@@ -236,6 +244,45 @@ impl<'a> Menu<'a> {
                 "",
                 false,
             );
+        }
+    }
+    /// The open document's versions, a page at a time.
+    fn version_rows(&mut self) {
+        let path = self.app.path.borrow().clone();
+        self.versions = match &path {
+            Some(p) if !self.app.in_notebook() && crate::history::applies(p) => crate::history::list(p),
+            _ => vec![],
+        };
+        self.empty = if self.app.in_notebook() || self.app.vault.borrow().is_some() {
+            Some("Notebooks and vaults have no version history.")
+        } else if path.is_none() {
+            Some("Save the document to start its version history.")
+        } else if self.versions.is_empty() {
+            Some("No versions yet. Each save and auto save adds one.")
+        } else {
+            None
+        };
+        let pages = self.versions.len().div_ceil(VERSION_ROWS).max(1);
+        self.page = self.page.min(pages - 1);
+        let first = self.page * VERSION_ROWS;
+        let rows: Vec<(usize, String, String)> = self
+            .versions
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(VERSION_ROWS)
+            .map(|(i, v)| (i, crate::history::when(v), crate::history::detail(v)))
+            .collect();
+        for (n, (i, when, detail)) in rows.into_iter().enumerate() {
+            self.row(Box2(213, 44 + n as i32 * 42, 228, 42), Choice::Version(i), "", &when, &detail, false);
+        }
+        if pages > 1 {
+            let (choice, label) = if self.page + 1 < pages {
+                (Choice::Page(self.page + 1), "Older versions")
+            } else {
+                (Choice::Page(0), "Newest versions")
+            };
+            self.row(Box2(213, 341, 228, 32), choice, if self.page + 1 < pages { "\u{e70d}" } else { "\u{e70e}" }, label, "", false);
         }
     }
     fn set_pane(&mut self, pane: u16) {
@@ -367,14 +414,20 @@ impl<'a> Menu<'a> {
         }
     }
     fn palette(&mut self) {
-        let mark = self.id == MARK;
-        let current = if mark {
+        // The pen colors for drawing are the highlighter's.
+        let pen = self.id == DRAW;
+        let mark = self.id == MARK || pen;
+        let current = if pen {
+            Some(self.app.pen.get())
+        } else if mark {
             self.app.marker.get()
         } else {
             self.app.ink.get()
         };
         let Box2(_, _, w, h) = self.bounds;
-        if mark {
+        if pen {
+            self.headings.push((Box2(13, 3, 178, 29), "Pen color"));
+        } else if mark {
             self.headings
                 .push((Box2(13, 3, 178, 29), "Text highlight color"));
             self.row(
@@ -542,16 +595,31 @@ impl<'a> Menu<'a> {
         for (b, label) in &self.headings {
             c.text(*b, label, 14, accent, 600, "Segoe UI", DT_LEFT);
         }
-        if self.id == FILE && self.pane == 0 && self.app.recent.borrow().paths.is_empty() {
-            c.text(
-                Box2(222, 50, 214, 34),
-                "No recent documents",
-                14,
-                dim,
-                400,
-                "Segoe UI",
-                DT_LEFT,
-            );
+        if self.id == FILE && self.pane == 0 {
+            let versions = crate::prefs::get().versions;
+            let empty = if versions {
+                self.empty
+            } else {
+                self.app.recent.borrow().paths.is_empty().then_some("No recent documents")
+            };
+            if let Some(text) = empty {
+                // Wrap at about 30 characters a line (the pane is 214 px wide).
+                let mut lines = vec![String::new()];
+                for word in text.split(' ') {
+                    let line = lines.last_mut().unwrap();
+                    if !line.is_empty() && line.chars().count() + word.chars().count() >= 30 {
+                        lines.push(word.to_owned());
+                    } else {
+                        if !line.is_empty() {
+                            line.push(' ');
+                        }
+                        line.push_str(word);
+                    }
+                }
+                for (n, line) in lines.iter().enumerate() {
+                    c.text(Box2(222, 50 + n as i32 * 22, 214, 22), line, 14, dim, 400, "Segoe UI", DT_LEFT);
+                }
+            }
         }
         for (i, item) in self.items.iter().enumerate() {
             let Box2(x, y, w, h) = item.rect;
@@ -589,7 +657,16 @@ impl<'a> Menu<'a> {
             if self.id == VIEW && matches!(item.choice, Choice::Expand(_)) {
                 c.glyph(Box2(x + w - 30, y, 25, h), "\u{e76c}", 11, accent);
             }
-            if let Choice::Recent(_) = item.choice {
+            if let Choice::Versions(_) = item.choice {
+                // The selected half of the Recent | Versions toggle.
+                if item.checked {
+                    c.round(item.rect, hover, 4);
+                    c.fill(Box2(x + 30, y + h - 3, w - 60, 2), accent);
+                }
+                c.text(item.rect, &item.title, 14, if item.checked { accent } else { ink }, if item.checked { 600 } else { 400 }, "Segoe UI", DT_CENTER);
+                continue;
+            }
+            if let Choice::Recent(_) | Choice::Version(_) = item.choice {
                 c.text(
                     Box2(x + 10, y + 1, w - 20, 21),
                     &item.title,
@@ -703,6 +780,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     }
     DefWindowProcW(h, msg, w, l)
 }
+/// The colors a palette flyout offers, and whether each is the current one.
+#[cfg(test)]
+pub(crate) unsafe fn palette_colors(app: &App, id: u16) -> Vec<(u32, bool)> {
+    Menu::new(app, id)
+        .items
+        .iter()
+        .filter_map(|i| match i.choice {
+            Choice::Color(c) => Some((c, i.checked)),
+            _ => None,
+        })
+        .collect()
+}
+
 unsafe fn choose(menu: &Menu) -> Option<Choice> {
     let app = menu.app;
     let restore = app.typing_editor().0;
@@ -821,6 +911,11 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                 PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
                 break;
             }
+            // The pen is already out: typing puts both away.
+            if menu.id == DRAW && (matches!(key, 48..=90 | 96..=111 | 186..=226) || key == VK_BACK) {
+                PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
+                break;
+            }
             match key {
                 VK_LEFT if menu.id == VIEW && menu.pane != 0 => {
                     result = Some(Choice::Expand(0));
@@ -863,7 +958,13 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                 }
                 49..=55 if menu.id == FILE && menu.pane == 0 => {
                     let n = (key - 49) as usize;
-                    if n < app.recent.borrow().paths.len() {
+                    if crate::prefs::get().versions {
+                        let i = menu.page * VERSION_ROWS + n;
+                        if i < menu.versions.len() {
+                            result = Some(Choice::Version(i));
+                            break;
+                        }
+                    } else if n < app.recent.borrow().paths.len() {
                         result = Some(Choice::Recent(n));
                         break;
                     }
@@ -921,6 +1022,18 @@ impl App {
                         );
                     }
                 }
+                // The toggle and the pages change the pane in place.
+                Some(Choice::Versions(on)) if IsWindow(self.hwnd) != 0 => {
+                    crate::prefs::update(|p| p.versions = on);
+                    menu.page = 0;
+                    menu.set_pane(0);
+                    menu.hot.set(menu.items.iter().position(|i| i.choice == Choice::Versions(on)));
+                }
+                Some(Choice::Page(page)) if IsWindow(self.hwnd) != 0 => {
+                    menu.page = page;
+                    menu.set_pane(0);
+                    menu.hot.set(menu.items.iter().position(|i| matches!(i.choice, Choice::Page(_))));
+                }
                 other => break other,
             }
         };
@@ -940,7 +1053,20 @@ impl App {
                 }
             }
             Some(Choice::Clear) => self.recent.borrow_mut().clear(),
+            Some(Choice::Version(i)) => {
+                let path = self.path.borrow().clone();
+                if let (Some(doc), Some(v)) = (path, menu.versions.get(i).cloned()) {
+                    self.request(Action::OpenVersion(doc, v));
+                }
+            }
+            Some(Choice::Versions(_) | Choice::Page(_)) => {}
+            Some(Choice::Color(value)) if id == DRAW => self.draw_with(value),
             Some(Choice::Color(value)) => self.set_color(id == MARK, Some(value)),
+            Some(Choice::Custom) if id == DRAW => {
+                if let Some(value) = self.edit.get().choose_color(self.hwnd, self.pen.get()) {
+                    self.draw_with(value);
+                }
+            }
             Some(Choice::Custom) => {
                 let initial = if id == MARK {
                     self.marker.get().unwrap_or(0)
@@ -954,6 +1080,16 @@ impl App {
             None => {}
         }
     }
+}
+/// The File menu's version rows (when, detail), for tests.
+#[cfg(test)]
+pub(crate) unsafe fn file_rows(app: &App) -> Vec<(String, String)> {
+    Menu::new(app, FILE)
+        .items
+        .into_iter()
+        .filter(|i| matches!(i.choice, Choice::Version(_)))
+        .map(|i| (i.title, i.detail))
+        .collect()
 }
 #[cfg(test)]
 pub(super) unsafe fn preview(app: &App, id: u16, dc: HDC) {

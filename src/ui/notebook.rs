@@ -102,6 +102,8 @@ impl App {
         notes: Option<Vec<Vec<crate::obsidian::Note>>>,
         focus: (usize, usize),
     ) {
+        self.version.take();
+        self.drawing.take();
         let mut notes = notes.map(|n| n.into_iter().map(|s| s.into_iter()).collect::<Vec<_>>());
         let mut list: Vec<NoteSection> = sections
             .into_iter()
@@ -943,9 +945,13 @@ impl App {
         let pick = |a, b| if dark { a } else { b };
         let ink = pick(0xf5f5f5, 0xe9f0fc);
         let paper = pick(0x1f1f1f, 0xffffff);
+        // The Table of Contents tab and the sidebar's rows.
+        let row_fill = pick(crate::shared::DARK_ROW, 0x26334b);
         let paper_ink = pick(0xfafafa, 0x1b2430);
         let line = pick(0x2a2a2a, 0x26334b);
-        let hover = pick(0x2c2c2c, 0x26334b);
+        let hover = pick(crate::shared::DARK_ROW, 0x26334b);
+        // Rows in the sidebar have squarer corners in dark mode.
+        let corner = pick(3, 5) as i32;
         let accent = pick(0x76caff, 0x71a7ff);
         let hot = self.hover.get();
         let sections = self.notebook.borrow();
@@ -965,7 +971,7 @@ impl App {
         // The Table of Contents tab shows only while pointed at or open.
         let toc_open = self.toc_open.get();
         if let Some(b) = self.toc_box(page).filter(|_| toc_open || hot == TOC_TAB) {
-            tab(b, toc_open, if toc_open && dark { paper } else { hover });
+            tab(b, toc_open, row_fill);
             c.text(b, TOC_LABEL, 12, if toc_open && dark { paper_ink } else { ink }, 400, "Segoe UI", DT_CENTER);
         }
         for (id, b) in if tabs { self.section_boxes(w, page) } else { vec![] } {
@@ -995,7 +1001,7 @@ impl App {
             return;
         }
         // Light notebook navigation stays sapphire, including the current row.
-        let (paper, paper_ink) = if dark { (paper, paper_ink) } else { (hover, ink) };
+        let (paper, paper_ink) = if dark { (row_fill, paper_ink) } else { (hover, ink) };
         c.fill(Box2(SIDEBAR - 1, page.1, 1, page.3), line);
         let Some(section) = sections.get(shown) else { return };
         // Keep the page tabs inside their strip when scrolled.
@@ -1019,7 +1025,7 @@ impl App {
                 match &row.kind {
                     RowKind::Folder { open, .. } => {
                         if hot == id {
-                            c.round(b, hover, 5);
+                            c.round(b, hover, corner);
                         }
                         let chevron = if *open { "\u{e70d}" } else { "\u{e76c}" };
                         c.glyph(Box2(b.0 + 6 + indent, b.1, 16, b.3), chevron, 9, ink);
@@ -1029,11 +1035,11 @@ impl App {
                         let active = (*si, *pi) == (shown, section.current);
                         if active {
                             // Keep a narrow accent on the selected row.
-                            c.round(b, accent, 5);
-                            c.round(Box2(b.0 + 3, b.1, b.2 - 3, b.3), paper, 5);
+                            c.round(b, accent, corner);
+                            c.round(Box2(b.0 + 3, b.1, b.2 - 3, b.3), paper, corner);
                             c.fill(Box2(b.0 + 3, b.1, 5, b.3), paper);
                         } else if hot == id {
-                            c.round(b, hover, 5);
+                            c.round(b, hover, corner);
                         }
                         let color = if active { paper_ink } else { ink };
                         let level = sections.get(*si).and_then(|s| s.pages.get(*pi)).map_or(1, |p| p.level);
@@ -1053,18 +1059,17 @@ impl App {
             let i = (id - PAGE_FIRST) as usize;
             let Some(p) = section.pages.get(i) else { continue };
             let active = i == section.current;
-            if active {
-                // Rounded left, square right, no right edge: the page shown
-                // has a tab that joins the page.
-                c.round(b, accent, 6);
-                c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), accent);
-                c.round(Box2(b.0 + 1, b.1 + 1, b.2 - 1, b.3 - 2), paper, 5);
-                c.fill(Box2(b.0 + b.2 - 6, b.1 + 1, 6, b.3 - 2), paper);
+            // Rows are as wide as the Table of Contents' rows, rounded on
+            // every corner and clear of the page. The page shown keeps its
+            // own color (with a blue outline in dark mode); the one under
+            // the pointer lights up like a Table of Contents row.
+            let row = Box2(b.0, b.1, b.2 - 8, b.3);
+            if active && dark {
+                c.outlined(row, accent, paper, corner);
+            } else if active {
+                c.round(row, paper, 5);
             } else if hot == id {
-                // The others blend into the sidebar, like the Table of
-                // Contents, and light up under the pointer.
-                c.round(b, hover, 6);
-                c.fill(Box2(b.0 + b.2 - 6, b.1, 6, b.3), hover);
+                c.round(row, hover, corner);
             }
             let indent = 14 * (p.level - 1).clamp(0, 2);
             let text = Box2(b.0 + 12 + indent, b.1, b.2 - 20 - indent, b.3);
@@ -1086,8 +1091,7 @@ impl App {
         let Some(f) = self.rename_frame() else { return };
         // The same color the box itself is given.
         let inside = menu_colors(self.dark.get()).side;
-        c.round(f, accent, 6);
-        c.round(Box2(f.0 + 1, f.1 + 1, f.2 - 2, f.3 - 2), inside, 5);
+        c.outlined(f, accent, inside, 6);
     }
 
     /// Every page as one document, each page starting on a new page.

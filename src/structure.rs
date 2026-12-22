@@ -227,22 +227,7 @@ pub fn sample() -> odt::Text {
 fn edit_native_table_and_rule() {
     let _lock = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let parent = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            800,
-            600,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
+        let parent = crate::scroll::test_host(800, 600);
         let e = Editor::create(parent, Content::Document(sample())).unwrap();
         assert!(e.find("Cedar ridge", None));
         e.find("Cedar ridge", Some("Blue ridge"));

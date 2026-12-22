@@ -1,30 +1,17 @@
-// Linux crate root, included from main.rs. The document modules are shared
-// with Windows. Platform code lives in src/linux.
-mod charts;
-mod docx;
-mod files;
+// Linux and macOS crate root, included from main.rs. The document modules
+// are declared in main.rs and shared with Windows. Platform code lives in
+// src/linux.
 // The Rich Edit projection helpers in layout.rs and structure.rs are Windows-only.
 #[allow(dead_code)]
 mod layout;
-mod margins;
-mod odt;
-mod onenote;
-mod onenote_write;
-mod obsidian;
-mod tabs;
-mod pages;
-mod pdf;
-mod preserve;
-mod prefs;
-mod recent;
-mod shapes;
 #[allow(dead_code)]
 mod structure;
 
 #[path = "linux/edit.rs"]
 mod edit;
-#[path = "linux/links.rs"]
-mod links;
+mod links {
+    pub use crate::shared::{instruction, valid};
+}
 mod linux;
 #[path = "linux/raster.rs"]
 mod raster;
@@ -64,7 +51,14 @@ fn rgb(hex: u32) -> u32 {
 }
 
 /// Settings and drafts follow the XDG base directory specification:
-/// $XDG_DATA_HOME/Wordpad++ or ~/.local/share/Wordpad++.
+/// $XDG_DATA_HOME/Wordpad++ or ~/.local/share/Wordpad++. On macOS they go in
+/// ~/Library/Application Support/Wordpad++.
+#[cfg(target_os = "macos")]
+fn size_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
+    Some(home.join("Library/Application Support/Wordpad++/window-size.txt"))
+}
+#[cfg(not(target_os = "macos"))]
 fn size_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)

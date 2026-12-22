@@ -21,7 +21,7 @@ use crate::files::Result;
 use crate::layout::{self, Extra};
 use crate::edit::{BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE};
 use crate::odt::{Attachment, Block, Font, Layout, Paragraph, Table};
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 use crate::linux::package;
 #[cfg(windows)]
 use crate::package;
@@ -962,7 +962,7 @@ fn attachment(f: &EmbeddedFile) -> Paragraph {
 }
 
 /// Local time: year, month, day, weekday (0 = Sunday), hour, minute.
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn local(unix: i64) -> Option<(i32, u32, u32, u32, u32, u32)> {
     let d = gtk::glib::DateTime::from_unix_utc(unix).ok()?.to_local().ok()?;
     Some((

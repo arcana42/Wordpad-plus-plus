@@ -13,11 +13,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Wordpad++ Setup - Document and OneNote notebook editor")]
-[assembly: AssemblyDescription("Install Wordpad++ 0.6 for documents, Markdown and OneNote notebooks on Windows x64")]
+[assembly: AssemblyDescription("Install Wordpad++ 0.7 for documents, Markdown and OneNote notebooks on Windows x64")]
 [assembly: AssemblyProduct("Wordpad++")]
 [assembly: AssemblyCompany("Wordpad++")]
-[assembly: AssemblyVersion("0.6.0.0")]
-[assembly: AssemblyFileVersion("0.6.0.0")]
+[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyFileVersion("0.7.0.0")]
 
 sealed class Setup : Form {
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
@@ -46,7 +46,7 @@ sealed class Setup : Form {
     }
 
     public Setup() {
-        Text = "Wordpad++ 0.6 Setup";
+        Text = "Wordpad++ 0.7 Setup";
         Icon = Icon.ExtractAssociatedIcon(typeof(Setup).Assembly.Location);
         Font = new Font("Segoe UI",9.5f);
         ForeColor = ink;
@@ -115,7 +115,7 @@ sealed class Setup : Form {
             g.DrawImage(blue,S(27),S(81),S(128),S(128));
             using(Font f=new Font("Segoe UI",14,FontStyle.Bold))
                 TextRenderer.DrawText(g,"Wordpad++",f,new Rectangle(0,S(213),S(183),S(33)),Color.White,TextFormatFlags.HorizontalCenter);
-            TextRenderer.DrawText(g,"0.6   /   x64",Font,new Rectangle(0,S(249),S(183),S(28)),Color.White,TextFormatFlags.HorizontalCenter);
+            TextRenderer.DrawText(g,"0.7   /   x64",Font,new Rectangle(0,S(249),S(183),S(28)),Color.White,TextFormatFlags.HorizontalCenter);
         };
     }
     void Choice(CheckBox c,string text,int y,Bitmap image) {
@@ -144,14 +144,14 @@ sealed class Setup : Form {
         if (p==0) {
             Artwork();
             if (installed) {
-                Say("Change Wordpad++ 0.6",210,37,360,61,16,true);
+                Say("Change Wordpad++ 0.7",210,37,360,61,16,true);
                 Say("Wordpad++ is already installed for this account. Close the editor before continuing.",212,106,349,72);
                 Put(page,repair,214,195,347,27).Text="Repair the current installation";
                 Put(page,remove,214,230,347,27).Text="Uninstall Wordpad++";
                 next.Text="&Continue";
             } else {
                 Say("Welcome to the Wordpad++\r\nSetup Wizard",210,35,367,86,16,true);
-                Say("Install Wordpad++ 0.6 to edit documents, Markdown files and OneNote notebooks.",212,135,341,64,10);
+                Say("Install Wordpad++ 0.7 to edit documents, Markdown files and OneNote notebooks.",212,135,341,64,10);
                 Say("You can choose where to install the editor, create shortcuts and select the file types to open with Wordpad++.",212,206,343,85,10);
                 Say("Click Next to continue.",212,305,345,28);
             }
@@ -182,7 +182,7 @@ sealed class Setup : Form {
         } else if (p==3) {
             Banner("Choose Components","Choose shortcuts and file associations for Wordpad++.");
             var core=Put(page,new CheckBox(),32,93,450,26);
-            core.Text="Wordpad++ 0.6  (required)"; core.Checked=true; core.Enabled=false;
+            core.Text="Wordpad++ 0.7  (required)"; core.Checked=true; core.Enabled=false;
             Choice(start,"Create a Start menu shortcut",123,null);
             Choice(desktop,"Create a desktop shortcut",153,null);
             Put(page,new Panel(),28,192,536,1).BackColor=Color.Gainsboro;

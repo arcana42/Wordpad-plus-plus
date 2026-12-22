@@ -1,12 +1,35 @@
 //! Wordpad++ entry point. Windows builds use Rich Edit, GDI and GDI+.
-//! Linux builds use GTK 4, Cairo and Pango. Both share the native DOCX,
-//! ODT, page layout and PDF code.
+//! Linux and macOS builds use GTK 4, Cairo and Pango (the `linux` module).
+//! All share the native DOCX, ODT, page layout and PDF code.
 #![windows_subsystem = "windows"]
 
 mod dark_chrome;
 
+// Shared by every platform: documents, formats, layout and PDF, settings,
+// recovery drafts and version history.
+mod charts;
+mod docx;
+mod files;
+mod margins;
+mod odt;
+mod onenote;
+mod onenote_write;
+mod obsidian;
+mod tabs;
+mod pages;
+mod pdf;
+mod preserve;
+mod prefs;
+mod jxl;
+mod history;
+mod ink;
+mod drafts;
+mod shared;
+mod recent;
+mod shapes;
+
 #[cfg(windows)]
 include!("windows_main.rs");
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 include!("linux_main.rs");

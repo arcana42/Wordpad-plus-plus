@@ -23,6 +23,12 @@ pub fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// Files kept as plain UTF-8 text: .txt, .md, and anything Wordpad++ has
+/// no format of its own for, such as .log, .ini, .csv or no extension.
+pub fn is_text(ext: &str) -> bool {
+    !matches!(ext, "docx" | "odt" | "rtf" | "pdf" | "one" | "onetoc2" | "onepkg")
+}
+
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     fs::File::open(path)
@@ -193,17 +199,21 @@ pub(crate) fn decode(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8
             Ok((Content::Document(doc), Some(data)))
         }
         "rtf" if data.starts_with(br"{\rtf") => Ok((Content::Rich(data), None)),
-        "txt" | "md" => {
-            let text = String::from_utf8(data).map_err(|_| "Text files must use UTF-8.")?;
+        // Any other file opens as text when it is UTF-8 text.
+        _ if is_text(ext) => {
+            let not_text = || {
+                "This file isn't UTF-8 text, so Wordpad++ can't open it. Wordpad++ opens Word, OpenDocument, rich text and OneNote documents, and any UTF-8 text file, such as .txt, .md or .log.".to_owned()
+            };
+            let text = String::from_utf8(data).map_err(|_| not_text())?;
             if text.contains('\0') {
-                return Err("Binary data in text file.".into());
+                return Err(not_text());
             }
             Ok((
                 Content::Plain(text.trim_start_matches('\u{feff}').to_owned()),
                 None,
             ))
         }
-        _ => Err("Open a valid .docx, .odt, .rtf, UTF-8 .md or .txt file.".into()),
+        _ => Err("Open a valid .docx, .odt, .rtf, OneNote or UTF-8 text file.".into()),
     }
 }
 
@@ -222,7 +232,7 @@ pub fn save(path: &Path, content: Content) -> Result<()> {
         }
         ("pdf", Content::Document(doc)) => crate::pdf::encode(&doc)?,
         ("rtf", Content::Rich(data)) => data,
-        ("txt" | "md", Content::Plain(text)) => text.into_bytes(),
+        (e, Content::Plain(text)) if is_text(e) => text.into_bytes(),
         _ => return Err("Unsupported file extension.".into()),
     };
     write_bytes(path, &bytes)
@@ -270,6 +280,28 @@ mod tests {
         save(&path, Content::Plain(text)).unwrap();
         assert_eq!(read(&path).unwrap(), source.as_bytes());
         assert!(decode(vec![0, 1], "md").is_err());
+    }
+    #[test]
+    fn any_utf8_file_opens_as_text() {
+        let dir = TempDir::new().unwrap();
+        for name in ["server.log", "settings.INI", "data.csv", "README", "notes.weird-ext"] {
+            let path = dir.path().join(name);
+            let source = "\u{feff}2026-12-21 09:41 Started ✓\r\nLine two\n";
+            fs::write(&path, source).unwrap();
+            let Content::Plain(text) = load(&path).unwrap() else { panic!("{name}") };
+            assert_eq!(text, &source[3..]);
+            save(&path, Content::Plain(text + "Added\n")).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}Added\n", &source[3..]));
+        }
+        // Files that are not UTF-8 text explain why they cannot open.
+        for data in [vec![0x89, b'P', b'N', b'G', 0, 0], b"caf\xe9".to_vec(), b"a\0b".to_vec()] {
+            let e = decode(data, "log").unwrap_err();
+            assert!(e.contains("isn't UTF-8 text"), "{e}");
+        }
+        // Formats of their own still need their own content.
+        assert!(decode(b"plain".to_vec(), "rtf").is_err());
+        assert!(save(&dir.path().join("x.docx"), Content::Plain("x".into())).is_err());
+        assert!(is_text("log") && is_text("") && is_text("md") && !is_text("odt") && !is_text("onepkg"));
     }
     #[test]
     fn failed_save_preserves_original() {

@@ -1,8 +1,8 @@
 # Wordpad++
 
-[Release notes for 0.6](Wordpad-0.6-Release-Notes.md) · [Windows setup wizard](setup/README.md)
+[Release notes for 0.7](Wordpad-0.7-Release-Notes.md) · [Windows setup wizard](setup/README.md)
 
-Wordpad++ is a document and OneNote notebook editor for Windows 10/11 x64 and Linux, written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
+Wordpad++ is a document and OneNote notebook editor for Windows 10/11 x64, Linux and macOS (Apple silicon), written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
 
 ## Application icons
 
@@ -24,17 +24,19 @@ and install the application and its Blue Quill icons. The prebuilt Linux archive
 
 ## Run
 
-Run Wordpad-plus-plus-0.6-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.6.exe directly. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
+Run Wordpad-plus-plus-0.7-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.7.exe directly. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
+
+Any file of UTF-8 text opens as plain text: logs, `.ini`, `.csv`, `.json`, source code or files without an extension. Saving writes it back as UTF-8 text under its own name. A file that isn't UTF-8 text gets a message saying so. The Windows installer, the Linux desktop entry and the macOS app list Wordpad++ under **Open with** for every file type.
 
 ## Auto save
 
-**File → Auto save** is on by default. It keeps a local recovery copy of unsaved changes, including untitled documents. While you edit, Wordpad++ schedules a checkpoint about every three seconds. Closing a modified window asks whether to save it. **Don't save** removes its recovery copy, so the next launch starts fresh. If Wordpad++ stops unexpectedly or Windows signs out with unsaved changes, the recovery copy is kept.
+**File → Auto save** is on by default. It keeps a local recovery copy of unsaved changes, including untitled documents. While you edit, Wordpad++ schedules a checkpoint about every three seconds. With Auto save on, **New**, **Open** and closing the window never ask whether to save: a document with a file is saved to it (its previous contents stay in [version history](#version-history)), and anything that can't be saved without a question (an untitled document, a read-only OneNote file, an earlier version you opened, or a save that would simplify the document or drop RTF layout) keeps its recovery copy, which opens again the next time you start Wordpad++. With Auto save off, Wordpad++ asks as before, and **Don't save** removes the recovery copy. If Wordpad++ stops unexpectedly or Windows signs out with unsaved changes, the recovery copy is kept.
 
 - **Ctrl+S** still writes the document to disk. The asterisk marks changes that have not been saved to the document. Saving successfully removes the window’s recovery copy.
 - After a crash or sign-out, launch Wordpad++ to restore the newest available draft and its text selection. Opening a named file looks for its matching draft. Each window uses its own copy. If several drafts are waiting, open additional Wordpad++ windows to restore them.
 - A file changed or moved outside Wordpad++, or one that needed a layout rebuild, can reopen as **Recovered copy of …**. Save it under a new name. A layout rebuild has the same limitations as a regular simplified save.
 - A OneNote notebook or Obsidian vault is kept whole: it comes back with its section and page tabs and its placed pictures, as **Recovered copy of …**. Saving it asks where, with OneNote section as the suggested format.
-- To discard a draft, choose **File → New** and answer **No** to the Save prompt. Opening a different document also prompts before replacing the current work. Turning off Auto save removes the active recovery copy and keeps the editor contents. The setting is remembered on this PC.
+- To discard a draft, turn off Auto save, choose **File → New** and answer **No** to the Save prompt. Opening a different document also prompts before replacing the current work. Turning off Auto save removes the active recovery copy and keeps the editor contents. The setting is remembered on this PC.
 - Drafts are stored locally under `%LOCALAPPDATA%\Wordpad++\Drafts`. They contain document data and are not encrypted by Wordpad++. The 64 MiB document limit applies to recovery, too. If the title shows **Auto save failed**, save manually before closing.
 
 ## File and View
@@ -43,7 +45,24 @@ Run Wordpad-plus-plus-0.6-installer.exe for the setup wizard or launch Wordpad-p
 
 The seven most recently opened or saved document paths are stored locally in `%LOCALAPPDATA%\Wordpad++\recent.txt`. Use **Clear recent list** to remove those entries. This leaves the documents in place. Press **1–7** with the File menu open to choose a recent item.
 
-**Alt+F** and **Alt+V** open File and View. Right-click the document for clipboard and editing commands. In File and View use the arrow keys or Tab to move, Enter to choose and Esc to go back or close the menu. **View** opens over the page and leaves the formatting tools in place.
+### Version history
+
+The right side of the File menu switches between **Recent** and **Versions**. **Versions** lists earlier copies of the open document, newest first, with the time and whether a save or Auto save kept it. Choosing one opens it in place of the document as unsaved changes, with the date in the title. Save to put that version back, or close without saving to keep the current file. The switch is remembered.
+
+- Every successful save keeps a version, and Auto save keeps one at most every five minutes while there are unsaved changes. A copy identical to the newest version is not kept twice.
+- Each document keeps up to 100 versions and 256 MiB. When it runs over, the oldest Auto save versions go first.
+- Versions are kept for single documents (DOCX, ODT, RTF, Markdown and text files). OneNote notebooks, Obsidian vaults and PDF exports have none.
+- They are stored locally in `History` beside `settings.txt`, one folder per document, and are not encrypted. Delete a document's folder, or the whole `History` folder while Wordpad++ is closed, to remove them.
+
+### Emoji
+
+Right-click the document (or a notebook text box) to open the emoji picker. It has every emoji the system can show, in categories, with search and your recently used emoji first. Click one or press Enter to insert it in place of the selection; **Ctrl+Z** undoes it. Type to search, use the arrow keys to move, Tab to go to the next category and Esc to clear the search or close. **Shift+F10** or the Menu key opens it at the cursor. On Windows emoji are drawn in color with Direct2D, in the picker and in the document; recent emoji are kept in `emoji-recent.txt`. Linux and macOS use the GTK emoji chooser. Inside a Windows table, right-click still opens the table menu. **Horizontal line** is now under **Insert → Object**.
+
+### Screen Clipping
+
+**Screen Clipping**, at the bottom right of the emoji picker (the name of the emoji you point at is on the left), puts part of the screen into the document as a picture: at the cursor in a document, or on the page in a notebook. On Windows, Wordpad++ steps aside and shows the screen frozen and dimmed; drag across the area you want, or press Esc to cancel. On Linux the desktop's own screenshot tool lets you choose the area (through the Screenshot portal, which GNOME, KDE and most desktops provide). On macOS the system's screenshot tool does: drag across an area, or press Space and click a window. The clipping starts at three quarters of the available width (the text's width in a document, the page in a notebook), keeping its shape; drag its corner to resize it. The clipping is a PNG and isn't saved anywhere else.
+
+**Alt+F** and **Alt+V** open File and View. In File and View use the arrow keys or Tab to move, Enter to choose and Esc to go back or close the menu. **View** opens over the page and leaves the formatting tools in place.
 
 ## Using the ribbon
 
@@ -57,13 +76,15 @@ The [WordPad ribbon reference](https://www.uc.edu/content/dam/refresh/cont-ed-62
 | Insert | Image, Draw, Table, Date (**Ctrl+Shift+D**), Link (**Ctrl+K**) and Object. Object lists embedded files and shows picture controls when the cursor is in a paragraph with an image. |
 | Editing | Find, Replace (**Ctrl+H**), Replace All and Select all. |
 
-Click **A** for the text color palette. Click anywhere on the highlighter to open its palette. The bar underneath shows the selected highlight color. Both tools start with black selected. Yellow is in the bottom-right corner of the highlight palette. A swatch applies to the selected text or what you type next. **Automatic** resets text color. **No color** clears highlighting. **More colors** opens the Windows color dialog.
+Click **A** for the text color palette. Click anywhere on the highlighter to open its palette. The bar underneath shows the selected highlight color. Both tools start with black selected. Yellow is in the bottom-right corner of the highlight palette, and neon orange is in the bottom row. A swatch applies to the selected text or what you type next. **Automatic** resets text color. **No color** clears highlighting. **More colors** opens the Windows color dialog.
 
 Keyboard shortcuts remain active without labels in the menus. Recent documents appear by filename and folder. The status bar starts hidden the first time. Select **View → Status bar** to show it. Wordpad++ remembers that choice.
 
 **View** includes zoom, ruler, status bar, ribbon visibility, paragraph settings and appearance. Word wrap, measurement units and columns each open a submenu. Choose no wrap, wrap to window or wrap to page. Page wrapping limits the editing width to the approximate printable width at the current zoom. The ruler can show inches, centimeters, points or picas.
 
-**Draw** opens a built-in canvas. Choose a pen, sketch with the mouse, then press Insert to anchor a PNG at the current paragraph. Use ODT or DOCX to keep pictures and drawings.
+**Draw** opens a built-in canvas. Choose a pen, sketch with the mouse, then press Insert to anchor a PNG at the current paragraph. Use ODT or DOCX to keep pictures and drawings. In a notebook, **Draw** draws right on the page instead: click it and drag to draw. It also opens **Pen color**, with the highlighter's swatches and **More colors…**, to change the pen. Start typing, click **Draw** again or press Esc to stop; drawing starts again when you click **Draw**. The strokes become one transparent picture placed on the page, which you can move, resize or delete like any placed picture; **Ctrl+Z** takes the last stroke away.
+
+**Resizing and copying pictures.** Drag the bottom right corner of any picture to resize it, keeping its shape: in documents, in a notebook page's text, or placed on a notebook page (a chosen placed picture shows a small square there). Click a placed picture and press **Ctrl+C** (or **Ctrl+X**) to copy it; a picture copied on its own pastes into other programs as a picture.
 
 **File → Print → Page setup** changes paper, orientation and margins for the current print session. The native print dialog uses these settings. Composed pages with pictures or multiple columns are scaled to fit the print area. Native preview and PDF export use the imported page size and margins. New documents use US Letter.
 
@@ -97,7 +118,7 @@ OneNote sections (`.one`), notebooks (the `.onetoc2` table of contents, with the
 
 **Typing anywhere.** Click a blank spot on a notebook page and type. Each text area has its own cursor and undo history. Click existing text to edit it. On Windows, press Esc to return to the main text. The OneNote formats keep the areas in place when you reopen the notebook. Linear exports such as plain text put this text after the main paragraphs.
 
-**Inserting pictures in 0.6.** Click a blank spot on a notebook page and choose **Image**. Pick a PNG or JPEG to place it there. If the cursor is in a separate text area that already contains text, the picture goes below that area. Drag to reposition it. The Windows **Object** menu can resize or remove a selected picture. Use **Ctrl+Z** to undo a picture change. Print preview uses a flowing print layout.
+**Inserting pictures.** Click a blank spot on a notebook page and choose **Image**. Pick a PNG, JPEG or JPEG XL picture to place it there. If the cursor is in a separate text area that already contains text, the picture goes below that area. Drag to reposition it. The Windows **Object** menu can resize or remove a selected picture. Use **Ctrl+Z** to undo a picture change. Print preview uses a flowing print layout.
 
 **Placing pictures anywhere.** On a notebook page, press a picture in the text and drag it: it leaves the text and stays wherever you drop it on the page, over the text, as pictures do in OneNote. Click a placed picture to select it (it is outlined), drag it to move it, press Delete to remove it, and Ctrl+Z to undo. Placed pictures scroll and zoom with the page, and the OneNote formats save them at their place on the page. Pictures that OneNote itself placed on a page open where OneNote put them. Other formats keep a placed picture with the page's first paragraph; an Obsidian vault keeps it at the top of its note.
 
@@ -140,12 +161,12 @@ Saved ODT page boundaries are hints. Wordpad++ can adjust line spacing slightly 
 
 ODT pictures can be stored in `media/`, `Pictures/` or another folder in the document. Wordpad++ reads local references from both the body and page styles. Simple column, pie, line and area charts can appear as static images using local ODT tables or DOCX chart caches. The importer also handles cropped and rotated raster images, selected drawing groups and SmartArt picture caches, DOCX text boxes in reading order, content controls within tables, ODT footnote text and cell background colors. Chart styles and colors may differ. You cannot edit chart data here. A full rebuild or conversion saves the previews as pictures.
 
-Embedded PNG and JPEG pictures appear directly in the editor, anchored at the beginning of their paragraph. Check **Page preview** for positioning and text wrapping. Large pictures can use the full column width. The continuous editor displays nested tables containing pictures as paragraphs in reading order. The editor reconstructs the cell layout for preview and export while the paragraph sequence remains intact. Structural edits can flatten those tables. Use Save As for important originals.
+Embedded PNG, JPEG and JPEG XL pictures appear directly in the editor, anchored at the beginning of their paragraph. Check **Page preview** for positioning and text wrapping. Large pictures can use the full column width. The continuous editor displays nested tables containing pictures as paragraphs in reading order. The editor reconstructs the cell layout for preview and export while the paragraph sequence remains intact. Structural edits can flatten those tables. Use Save As for important originals.
 
 Open **Cedar Ridge.docx** or **Cedar Ridge.odt**, then select **File → Print → Page preview** or press **Ctrl+Shift+P**. The example combines a full-width title, two text columns, a floating image and a nested table. The matching **Cedar Ridge.pdf** is included.
 
 - **View → Columns → One column**, **Two columns** or **Three columns** applies a layout to the whole document and opens a preview. Imported documents can contain multiple sections and up to eight columns. Columns are equal width. The editor keeps a continuous text view.
-- **Image** embeds a PNG or JPEG at the current paragraph. Text wraps around the picture in the preview. Keep the cursor in that paragraph and use **Object** to switch sides, resize or remove the last anchored picture. Insert new pictures outside tables. External image links are never fetched.
+- **Image** embeds a PNG, JPEG or JPEG XL (.jxl) picture at the current paragraph. ODT documents and Obsidian vaults keep a JPEG XL picture as the original .jxl file; DOCX, RTF and OneNote, which have no JPEG XL support, store a PNG copy. Pictures larger than 64 megapixels are refused. Text wraps around the picture in the preview. Keep the cursor in that paragraph and use **Object** to switch sides, resize or remove the last anchored picture. Insert new pictures outside tables. External image links are never fetched.
 - Click inside a table and choose **Table → Nested table** to pick a grid. The editor represents a nested grid as text with a **[Grid n]** label. Replace the middle dots with cell contents. Keep the label, tabs between cells and line breaks between rows intact. The preview shows the actual grid. **[Frame n]** identifies a cell carrying layout information. These labels belong to the editing view. Use DOCX or ODT to save the layout.
 - In preview, use the arrow keys, mouse wheel, or left and right halves of the window to change pages. Press **Esc** to return to the editor.
 - **File → Save as → Export PDF** saves the current document, including unsaved edits, without changing the open file or its save status. The built-in PDF 1.7 writer uses 216 dpi page images with a positioned text layer for search and selection. It supports up to 500 pages within the file size limit. Check the preview before exporting. PDF text selection and copying can vary by reader.
@@ -186,7 +207,7 @@ Open **Field notes.docx** or **Field notes.odt** to try the editing tools.
 
 - Select the **Table** icon in the ribbon. Hover over the grid to preview the dimensions and click to create a table. You can also use the arrow keys and Enter. For an exact size, type the number of columns and rows and choose **Create**. The maximum is 63 columns and 500 rows for a new table.
 - Inside a table, the grid button opens commands to insert or delete rows and columns, select the current cell, row or table, and fit columns to the window. Use **Ctrl+Z** to undo an edit. The fit setting applies to the current view.
-- Right-click in the document and choose **Horizontal line** to insert a divider outside a table.
+- Choose **Insert → Object → Horizontal line** to insert a divider outside a table.
 
 Wordpad++ supports ordinary DOCX and ODT tables with empty cells and multiple paragraphs per cell. It also handles repeated ODT rows and columns. Rectangular tables use the original column proportions scaled to the editing width when the source defines a complete grid. The first row sets column widths on export. Mixed grids, merged cells, formulas and cell shading may appear differently and can be lost on rebuild. Tables support up to eight levels and 63 columns per row. Editing text inside nested grids can simplify mixed formatting in the changed cell. New horizontal lines default to black in the document, preview and PDF. Dark mode displays them in light gray for visibility. Rebuilding a document normalizes horizontal rules to black. The native print control may omit rules. DOCX and ODT store real paragraph borders.
 
@@ -203,7 +224,7 @@ Wordpad++ supports ordinary DOCX and ODT tables with empty cells and multiple pa
 
 ## Linux
 
-The [prebuilt package](linux/README-binary.md) includes a Linux x86-64 executable and an optional installer. Extract wordpad-plus-plus-0.6-linux-x86_64.tar.xz and run ./wordpad-plus-plus. To create that archive from a Linux release build, run `python3 linux/package.py` from the source root. The toolchain requirements below apply to source builds.
+The [prebuilt package](linux/README-binary.md) includes a Linux x86-64 executable and an optional installer. Extract wordpad-plus-plus-0.7-linux-x86_64.tar.xz and run ./wordpad-plus-plus. To create that archive from a Linux release build, run `python3 linux/package.py` from the source root. The toolchain requirements below apply to source builds.
 
 The Linux version is a native GTK 4 application with the same look and layout as the Windows version. It opens and saves the same DOCX, ODT, RTF and TXT files, exports the same PDF and uses the same page preview layout as the Windows version. Each window edits one document, and each start of the program opens one window.
 
@@ -231,7 +252,7 @@ Start it from the application menu, open a file with it from your file manager, 
 
 ### What is the same
 
-The Linux window follows the Windows design: the sapphire title bar with **File** and **View**, the five-group ribbon with the same proportions and labeled tools, the two-column File and View flyouts, the Office-style text color and highlight palettes, the find bar, the ruler, the slim scroll bar and the status bar with the line number, counts, tool help, **Page preview** and zoom. **View → Dark mode** switches the chrome and page to charcoal. Keyboard shortcuts, **Alt+F**, **Alt+V**, **1–7** in the File menu, the right-click menu, Auto save, recent documents, links, tables, pictures, embedded files, headings, lists, line spacing, paragraph and tab settings, page preview, printing, page setup, columns and the "Saved with original layout" behaviour work as described above. **Shift+F10** or the Menu key opens the right-click menu from the keyboard.
+The Linux window follows the Windows design: the sapphire title bar with **File** and **View**, the five-group ribbon with the same proportions and labeled tools, the two-column File and View flyouts, the Office-style text color and highlight palettes, the find bar, the ruler, the slim scroll bar and the status bar with the line number, counts, tool help, **Page preview** and zoom. **View → Dark mode** switches the chrome and page to charcoal. Keyboard shortcuts, **Alt+F**, **Alt+V**, **1–7** in the File menu, the emoji picker, Auto save, recent documents, version history, links, tables, pictures, embedded files, headings, lists, line spacing, paragraph and tab settings, page preview, printing, page setup, columns and the "Saved with original layout" behaviour work as described above. **Shift+F10** or the Menu key opens the emoji picker from the keyboard.
 
 Settings and drafts follow the XDG base directories instead of `%LOCALAPPDATA%`:
 
@@ -243,7 +264,7 @@ Settings and drafts follow the XDG base directories instead of `%LOCALAPPDATA%`:
 ### Differences on Linux
 
 - Tables are grids of cells in the editor rather than Rich Edit tables. Click a cell to edit it. **Tab** and **Shift+Tab** move between cells. Nested tables are edited in place, without **[Grid n]** labels. **Select table** selects the table as one object; there is no row selection.
-- RTF is read and written by Wordpad++ itself. It covers fonts, sizes, emphasis, colors, highlighting, paragraph layout, lists, tabs, links, PNG and JPEG pictures, embedded files and tables. Nested tables are saved to RTF as tab-separated text. Use DOCX or ODT to keep them.
+- RTF is read and written by Wordpad++ itself. It covers fonts, sizes, emphasis, colors, highlighting, paragraph layout, lists, tabs, links, PNG and JPEG pictures (JPEG XL as a PNG copy), embedded files and tables. Nested tables are saved to RTF as tab-separated text. Use DOCX or ODT to keep them.
 - **Object → Browse for file…** stores the file as an OLE Package, as on Windows. Choosing an embedded file in the **Object** list selects it. Wordpad++ never opens embedded files.
 - Copy and paste keep formatting, pictures and tables within a window. Other applications receive RTF and plain text. Pasting RTF from other editors keeps most formatting.
 - **Find** searches the text outside tables. **Replace all** also changes text inside tables.
@@ -261,6 +282,10 @@ xvfb-run -a cargo test --release --locked -- --include-ignored   # also the Libr
 ```
 
 The optional LibreOffice checks look for `soffice` in `/usr/bin`, `/usr/local/bin` or `/opt/libreoffice/program`, or use `WORDPADPP_SOFFICE`.
+
+## macOS
+
+Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 or later, using the same GTK 4 interface as the Linux version. The macOS app isn't published on GitHub; once you have `Wordpad-plus-plus-0.7-macos-arm64.zip`, open it and move **Wordpad++** to Applications. The app is not notarized by Apple: after the first attempt to open it, choose **Open Anyway** in **System Settings → Privacy & Security**. Shortcuts use Command instead of Ctrl, and settings, recent documents and drafts are kept in `~/Library/Application Support/Wordpad++`. See [macos/README.md](macos/README.md) for printing, fonts and how the app is built.
 
 ## Running the Windows version in Wine
 
@@ -308,7 +333,7 @@ Each download has a detached signature beside it (`.sig`), and `SHA256SUMS` list
 
 ```sh
 gpg --import RELEASE-KEY.asc
-gpg --verify Wordpad-plus-plus-0.6-installer.exe.sig Wordpad-plus-plus-0.6-installer.exe
+gpg --verify Wordpad-plus-plus-0.7-installer.exe.sig Wordpad-plus-plus-0.7-installer.exe
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```

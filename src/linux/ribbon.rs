@@ -13,7 +13,7 @@ pub type Hover = Rc<dyn Fn(&'static str)>;
 
 /// Help shown in the status bar when the pointer rests on a tool.
 pub fn help(id: &str) -> &'static str {
-    match id {
+    super::keys(match id {
         "paste" => "Paste   Ctrl+V",
         "paste-menu" => "Paste options",
         "cut" => "Cut   Ctrl+X",
@@ -54,100 +54,31 @@ pub fn help(id: &str) -> &'static str {
         "zoom-out" => "Zoom out",
         "zoom-reset" => "Reset zoom",
         _ => "",
-    }
+    })
 }
 
-/// Group positions for a window width, as (x, width).
-fn groups(w: i32) -> Vec<(i32, i32)> {
-    let specs = [120, 244, 138, 206, 108];
-    let width = w.min(1080);
-    let mut x = (w - width) / 2;
-    specs
-        .into_iter()
-        .map(|size| {
-            let a = x;
-            x += size * width / 816;
-            (a, x - a)
-        })
-        .collect()
-}
+use crate::shared::ribbon_groups as groups;
 
 /// Tool rectangles for a window width, in ribbon coordinates.
 fn boxes(w: i32) -> HashMap<&'static str, (i32, i32, i32, i32)> {
     let mut out = HashMap::new();
-    for (i, (x, span)) in groups(w).into_iter().enumerate() {
-        let left = x + 6;
-        let width = span - 12;
-        let mut put = |id: &'static str, x: i32, y: i32, width: i32, h: i32| {
-            out.insert(id, (left + x, y - TOP, (width - 1).max(1), h));
-        };
-        match i {
-            0 => {
-                let paste = (width * 45 / 100).min(width - 55);
-                put("paste", 0, 48, paste, 52);
-                put("paste-menu", 0, 100, paste, 18);
-                put("cut", paste, 51, width - paste, 30);
-                put("copy", paste, 83, width - paste, 30);
-            }
-            1 => {
-                let step = width / 8;
-                let name = width - 2 * step - 53;
-                put("font", 0, 50, name, 29);
-                put("size", name + 2, 50, 50, 29);
-                put("heading", width - step * 2, 49, step * 2, 30);
-                for (j, id) in [
-                    "bold",
-                    "italic",
-                    "underline",
-                    "strike",
-                    "sub",
-                    "super",
-                    "color",
-                    "mark",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let x = j as i32 * width / 8;
-                    put(id, x, 84, (j as i32 + 1) * width / 8 - x, 31);
-                }
-            }
-            2 => {
-                for (row, items) in [
-                    ["outdent", "indent", "list", "spacing"],
-                    ["align", "undo", "redo", "clear"],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    for (j, id) in items.into_iter().enumerate() {
-                        let x = j as i32 * width / 4;
-                        put(
-                            id,
-                            x,
-                            49 + row as i32 * 35,
-                            (j as i32 + 1) * width / 4 - x,
-                            31,
-                        );
-                    }
-                }
-            }
-            3 => {
-                let cell = width / 5;
-                for (j, id) in ["picture", "draw", "table"].into_iter().enumerate() {
-                    put(id, j as i32 * cell, 48, cell, 69);
-                }
-                for (j, id) in ["date", "link", "object"].into_iter().enumerate() {
-                    put(id, cell * 3, 46 + j as i32 * 24, width - cell * 3, 24);
-                }
-            }
-            _ => {
-                for (j, id) in ["find", "replace", "all"].into_iter().enumerate() {
-                    put(id, 0, 46 + j as i32 * 24, width, 24);
-                }
-            }
-        }
-    }
+    let tools = crate::shared::RibbonTools {
+        paste: "paste",
+        paste_menu: "paste-menu",
+        cut: "cut",
+        copy: "copy",
+        font: "font",
+        size: "size",
+        heading: "heading",
+        format: ["bold", "italic", "underline", "strike", "sub", "super", "color", "mark"],
+        paragraph: [["outdent", "indent", "list", "spacing"], ["align", "undo", "redo", "clear"]],
+        insert: ["picture", "draw", "table"],
+        insert_small: ["date", "link", "object"],
+        editing: ["find", "replace", "all"],
+    };
+    crate::shared::ribbon_boxes(w, &tools, |id, x, y, width, h| {
+        out.insert(id, (x, y - TOP, (width - 1).max(1), h));
+    });
     for (n, (x, _)) in groups(w).into_iter().skip(1).enumerate() {
         out.insert(["sep1", "sep2", "sep3", "sep4"][n], (x, 51 - TOP, 1, 62));
     }
@@ -349,7 +280,6 @@ fn content(id: &'static str) -> (gtk::Widget, Option<gtk::Label>, Option<gtk::Bo
             value.set_margin_start(8);
             b.append(&value);
             let chevron = icon("pan-down-symbolic", 16);
-            chevron.add_css_class("field-chevron");
             chevron.set_margin_end(6);
             b.append(&chevron);
             (b.upcast(), Some(value), None)

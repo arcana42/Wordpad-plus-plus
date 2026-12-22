@@ -1747,7 +1747,7 @@ fn image_extension(data: &[u8]) -> Option<&'static str> {
 
 /// The OLE 1 native data in a package attachment.
 fn package_native(data: &[u8]) -> Option<Vec<u8>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     use crate::linux::package;
     #[cfg(windows)]
     use crate::package;
@@ -1791,7 +1791,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reads_package_attachments() {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         use crate::linux::package;
         #[cfg(windows)]
         use crate::package;
@@ -1822,7 +1822,7 @@ pub(crate) mod tests {
         numbered.runs.push((Font::default(), "Nested number".into()));
         let mut picture = Paragraph::default();
         picture.extra.images.push(crate::pages::picture(png(), false).unwrap());
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         use crate::linux::package;
         #[cfg(windows)]
         use crate::package;

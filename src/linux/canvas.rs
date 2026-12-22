@@ -20,13 +20,16 @@ fn px(t: i32) -> i32 {
 /// (Carlito for Calibri, Caladea for Cambria, Liberation for Arial and friends).
 pub fn family(face: &str) -> String {
     match face {
-        "Segoe UI" | "Tahoma" | "Verdana" => format!("{face}, Noto Sans, DejaVu Sans, Sans"),
-        "Calibri" => "Calibri, Carlito, Noto Sans, Sans".into(),
-        "Cambria" => "Cambria, Caladea, Noto Serif, Serif".into(),
-        "Arial" => "Arial, Liberation Sans, Arimo, Sans".into(),
-        "Times New Roman" => "Times New Roman, Liberation Serif, Tinos, Serif".into(),
-        "Courier New" => "Courier New, Liberation Mono, Cousine, Monospace".into(),
-        "Consolas" | "Cascadia Mono" => format!("{face}, DejaVu Sans Mono, Monospace"),
+        // Helvetica Neue, Times and Menlo are the macOS equivalents.
+        "Segoe UI" | "Tahoma" | "Verdana" => {
+            format!("{face}, Noto Sans, DejaVu Sans, Helvetica Neue, Sans")
+        }
+        "Calibri" => "Calibri, Carlito, Noto Sans, Helvetica Neue, Sans".into(),
+        "Cambria" => "Cambria, Caladea, Noto Serif, Times, Serif".into(),
+        "Arial" => "Arial, Liberation Sans, Arimo, Helvetica, Sans".into(),
+        "Times New Roman" => "Times New Roman, Liberation Serif, Tinos, Times, Serif".into(),
+        "Courier New" => "Courier New, Liberation Mono, Cousine, Courier, Monospace".into(),
+        "Consolas" | "Cascadia Mono" => format!("{face}, DejaVu Sans Mono, Menlo, Monospace"),
         _ => format!("{face}, Sans"),
     }
 }
@@ -92,20 +95,10 @@ fn png(surface: &cairo::ImageSurface) -> Result<Vec<u8>> {
 /// compositor see the same pixels. The untouched data is kept for saving.
 pub fn raster_image(data: &[u8], crop: [f32; 4], degrees: f32) -> Result<Vec<u8>> {
     let img = decode(data)?;
-    let [left, top, right, bottom] = crop;
-    if !crop.iter().all(|v| v.is_finite() && v.abs() < 10.)
-        || left + right >= 1.
-        || top + bottom >= 1.
-    {
-        return Err("Invalid crop".into());
-    }
     let (w, h) = (img.width() as f32, img.height() as f32);
-    let (sw, sh) = (w * (1. - left - right), h * (1. - top - bottom));
-    let scale = (2048. / sw.max(sh)).min(1.);
-    let (dw, dh) = (sw * scale, sh * scale);
-    let (s, c) = degrees.to_radians().sin_cos();
-    let width = (dw * c.abs() + dh * s.abs()).ceil().max(1.) as i32;
-    let height = (dh * c.abs() + dw * s.abs()).ceil().max(1.) as i32;
+    let [left, top, ..] = crop;
+    let layout::Turn { source: (sw, _), drawn: (dw, dh), size: (width, height) } =
+        layout::turn(w, h, crop, degrees)?;
     let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height)
         .map_err(|_| "Insufficient memory for this picture.")?;
     {
@@ -148,23 +141,7 @@ pub unsafe fn draw_embedded(
 }
 
 pub fn picture(data: Vec<u8>, right: bool) -> Result<Picture> {
-    if !layout::supported(&data) {
-        return Err("Select a PNG or JPEG picture.".into());
-    }
-    let img = decode(&data)?;
-    let (w, h) = (img.width() as i64, img.height() as i64);
-    let width = 2700
-        .min((w * 15) as i32)
-        .min((4500. * w as f64 / h as f64) as i32)
-        .max(60);
-    Ok(Picture {
-        data: data.into(),
-        right,
-        width,
-        height: ((width as f64 * h as f64 / w as f64) as i32).clamp(60, 31000),
-        y: 0,
-        at: None,
-    })
+    layout::new_picture(data, right, |d| decode(d).map(|i| (i.width() as u32, i.height() as u32)))
 }
 
 pub struct Canvas {

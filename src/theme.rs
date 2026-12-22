@@ -83,6 +83,21 @@ unsafe extern "system" fn render(
     if !main && msg == WM_MOUSEWHEEL {
         return app.edit.get().msg(msg, w, l);
     }
+    // Right-click opens the emoji picker. Rich Edit with an OLE callback
+    // doesn't pass right-clicks on as WM_CONTEXTMENU, so ask the window
+    // directly, after the click is done.
+    if msg == WM_RBUTTONUP && (main || app.area(h).is_some()) {
+        if GetCapture() == h {
+            ReleaseCapture();
+        }
+        let mut at = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+        ClientToScreen(h, &mut at);
+        PostMessageW(app.hwnd, WM_CONTEXTMENU, h as usize, (at.x as u16 as isize) | ((at.y as u16 as isize) << 16));
+        return 0;
+    }
+    if msg == WM_CONTEXTMENU && (main || app.area(h).is_some()) {
+        return SendMessageW(app.hwnd, WM_CONTEXTMENU, h as usize, l);
+    }
     if msg == WM_LBUTTONDOWN && w & 8 != 0 && (main || app.area(h).is_some()) {
         let point = POINT {
             x: l as i16 as i32,
@@ -124,13 +139,21 @@ unsafe extern "system" fn render(
         return 0;
     }
     let dark = app.dark.get();
-    if (!dark && (!main || app.rules.borrow().is_empty()))
-        || !matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND)
-    {
+    if !matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND) {
+        return DefSubclassProc(h, msg, w, l);
+    }
+    let custom = dark || (main && !app.rules.borrow().is_empty());
+    // Emoji in view are drawn again in color after Rich Edit paints.
+    let emoji = if msg == WM_ERASEBKGND || !(main || app.area(h).is_some()) {
+        vec![]
+    } else {
+        crate::ui::color_emoji::visible(h)
+    };
+    if !custom && emoji.is_empty() {
         return DefSubclassProc(h, msg, w, l);
     }
     if msg == WM_ERASEBKGND {
-        return 1;
+        return if custom { 1 } else { DefSubclassProc(h, msg, w, l) };
     }
     let mut rect = zeroed();
     GetClientRect(h, &mut rect);
@@ -162,6 +185,7 @@ unsafe extern "system" fn render(
     FillRect(mem, &rect, GetStockObject(WHITE_BRUSH));
     DefSubclassProc(h, WM_PRINTCLIENT, mem as _, PRF_CLIENT as _);
     if main { app.paint_rules(mem, width); }
+    let spots = crate::ui::color_emoji::locate(app, h, emoji);
     GdiFlush();
     let area = if msg == WM_PAINT { ps.rcPaint } else { rect };
     let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, width as usize * height as usize);
@@ -203,6 +227,10 @@ unsafe extern "system" fn render(
                     *p = shade(*p)
                 }
             }
+        }
+        if !spots.is_empty() {
+            crate::ui::color_emoji::draw(mem, width, height, pixels, &spots);
+            GdiFlush();
         }
         BitBlt(
             dst,

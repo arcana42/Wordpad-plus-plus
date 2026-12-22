@@ -7,7 +7,7 @@ class CheckWizard {
     [STAThread] static void Main() {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        var asm=Assembly.LoadFrom("Wordpad-plus-plus-0.6-installer.exe");
+        var asm=Assembly.LoadFrom("Wordpad-plus-plus-0.7-installer.exe");
         var t=asm.GetType("Setup");
         var flags=BindingFlags.Instance|BindingFlags.NonPublic;
         var form=(Form)Activator.CreateInstance(t);
