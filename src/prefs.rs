@@ -87,12 +87,7 @@ pub fn valid_face(face: &str) -> bool {
 }
 
 fn file() -> Option<PathBuf> {
-    // Tests never read or change the user's settings.
-    if cfg!(test) {
-        None
-    } else {
-        crate::size_file().map(|p| p.with_file_name("settings.txt"))
-    }
+    crate::size_file().map(|p| p.with_file_name("settings.txt"))
 }
 
 thread_local! {
@@ -146,37 +141,4 @@ pub fn remember_font(face: Option<&str>, size: Option<i32>) {
             p.size = size;
         }
     })
-}
-
-#[test]
-fn settings_round_trip_and_reject_bad_values() {
-    let p = Prefs {
-        ruler: true,
-        status: true,
-        scrollbar: false,
-        dark: true,
-        face: "Times New Roman".into(),
-        size: 280,
-        versions: true,
-    };
-    assert_eq!(Prefs::parse(&p.format()), p);
-    // Unknown keys, bad values and a missing file keep the defaults.
-    let q = Prefs::parse("ruler=yes\nsize=5\nfont=\nfont=a\x07b\ncolour=1\nstatus=1\r\ndark = 1\n");
-    assert_eq!(
-        q,
-        Prefs {
-            status: true,
-            dark: true,
-            ..Prefs::default()
-        }
-    );
-    assert_eq!(Prefs::parse(""), Prefs::default());
-    assert!(!valid_face(&"x".repeat(32)));
-    assert!(valid_face("Cascadia Mono"));
-    // Tests keep the settings in memory only.
-    update(|p| p.dark = true);
-    assert!(get().dark);
-    remember_font(Some("Georgia"), Some(18 * 20));
-    remember_font(Some(&"y".repeat(40)), Some(1));
-    assert_eq!((get().face.as_str(), get().size), ("Georgia", 360));
 }

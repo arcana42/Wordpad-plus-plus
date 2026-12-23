@@ -4,7 +4,7 @@ Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 Big Sur or 
 
 ## Install
 
-1. Download `Wordpad-plus-plus-0.7-macos-arm64.zip` and open it to get **Wordpad++**.
+1. Download `Wordpad-plus-plus-0.8-macos-arm64.zip` and open it to get **Wordpad++**.
 2. Move **Wordpad++** to your Applications folder.
 3. The app is not notarized by Apple, so macOS blocks the first start. Open it once, then go to **System Settings → Privacy & Security** and choose **Open Anyway** beside the message about Wordpad++. On macOS 14 and earlier you can instead Control-click the app and choose **Open**.
 

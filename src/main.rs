@@ -7,6 +7,7 @@ mod dark_chrome;
 
 // Shared by every platform: documents, formats, layout and PDF, settings,
 // recovery drafts and version history.
+mod crypt;
 mod charts;
 mod docx;
 mod files;
@@ -14,6 +15,8 @@ mod margins;
 mod odt;
 mod onenote;
 mod onenote_write;
+mod note_tags;
+mod book;
 mod obsidian;
 mod tabs;
 mod pages;

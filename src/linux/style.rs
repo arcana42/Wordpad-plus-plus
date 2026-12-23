@@ -165,6 +165,7 @@ const SHARED: &str = r#"
 {p} .wordpad-dialog button:hover, {p}.wordpad-dialog button:hover { background: @active; }
 {p} .wordpad-dialog button.suggested-action, {p}.wordpad-dialog button.suggested-action { background: #1254b8; color: white; }
 {p} .wordpad-dialog headerbar, {p}.wordpad-dialog headerbar { background: @panel; color: @ink; box-shadow: inset 0 -1px @line; }
+{p} .wordpad-dialog .problem, {p}.wordpad-dialog .problem { color: @ink; font-weight: 600; }
 {p} .wordpad-dialog .dim-label, {p}.wordpad-dialog .dim-label { color: @dim; }
 
 .wordpad-toast { background: rgba(23,35,53,0.92); color: white; padding: 6px 14px; border-radius: 14px; }

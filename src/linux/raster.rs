@@ -22,17 +22,3 @@ pub unsafe fn png(width: i32, height: i32, paint: impl FnOnce(gdi::HDC)) -> file
     surface.write_to_png(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
-
-/// A small colored picture for tests.
-#[cfg(test)]
-pub fn png_for_tests() -> Vec<u8> {
-    unsafe {
-        png(240, 160, |dc| {
-            let b = gdi::CreateSolidBrush(0x00b8541a);
-            gdi::SelectObject(dc, b);
-            gdi::Ellipse(dc, 20, 20, 220, 140);
-            gdi::DeleteObject(b);
-        })
-        .unwrap()
-    }
-}

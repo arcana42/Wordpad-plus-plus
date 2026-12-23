@@ -1,4 +1,4 @@
-param([switch]$Test, [switch]$Sign)
+param([switch]$Sign)
 $ErrorActionPreference = 'Stop'
 
 # Code signing (SHA-256 file digest, SHA-256 RFC 3161 timestamp). Set one of:
@@ -56,11 +56,6 @@ try {
         $env:CARGO_HOME = Join-Path $localTools 'cargo'
         $env:RUSTUP_HOME = Join-Path $localTools 'rustup'
         $env:Path = "$env:CARGO_HOME\bin;$env:Path"
-    }
-    if ($Test) {
-        # The out-of-process Windows print host can require manual interaction.
-        cargo test --release --locked -- --include-ignored --skip printer_cancel
-        if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
     }
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed" }

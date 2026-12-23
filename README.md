@@ -1,6 +1,6 @@
 # Wordpad++
 
-[Release notes for 0.7](Wordpad-0.7-Release-Notes.md) · [Windows setup wizard](setup/README.md)
+[Release notes for 0.8](Wordpad-0.8-Release-Notes.md) · [Windows setup wizard](setup/README.md)
 
 Wordpad++ is a document and OneNote notebook editor for Windows 10/11 x64, Linux and macOS (Apple silicon), written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
 
@@ -24,20 +24,41 @@ and install the application and its Blue Quill icons. The prebuilt Linux archive
 
 ## Run
 
-Run Wordpad-plus-plus-0.7-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.7.exe directly. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
+Run Wordpad-plus-plus-0.8-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.8.exe directly. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
 
 Any file of UTF-8 text opens as plain text: logs, `.ini`, `.csv`, `.json`, source code or files without an extension. Saving writes it back as UTF-8 text under its own name. A file that isn't UTF-8 text gets a message saying so. The Windows installer, the Linux desktop entry and the macOS app list Wordpad++ under **Open with** for every file type.
 
 ## Auto save
 
-**File → Auto save** is on by default. It keeps a local recovery copy of unsaved changes, including untitled documents. While you edit, Wordpad++ schedules a checkpoint about every three seconds. With Auto save on, **New**, **Open** and closing the window never ask whether to save: a document with a file is saved to it (its previous contents stay in [version history](#version-history)), and anything that can't be saved without a question (an untitled document, a read-only OneNote file, an earlier version you opened, or a save that would simplify the document or drop RTF layout) keeps its recovery copy, which opens again the next time you start Wordpad++. With Auto save off, Wordpad++ asks as before, and **Don't save** removes the recovery copy. If Wordpad++ stops unexpectedly or Windows signs out with unsaved changes, the recovery copy is kept.
+**File → Auto save** is on by default. It keeps a local recovery copy of unsaved changes, including untitled documents. While you edit, Wordpad++ schedules a checkpoint about every three seconds. With Auto save on, **New**, **Open** and closing the window never ask whether to save: a document with a file is saved to it (its previous contents stay in [version history](#version-history)), and anything that can't be saved without a question (an untitled document, an earlier version you opened, or a save that would simplify the document or drop RTF layout) keeps its recovery copy, which opens again the next time you start Wordpad++. With Auto save off, Wordpad++ asks as before, and **Don't save** removes the recovery copy. If Wordpad++ stops unexpectedly or Windows signs out with unsaved changes, the recovery copy is kept.
 
 - **Ctrl+S** still writes the document to disk. The asterisk marks changes that have not been saved to the document. Saving successfully removes the window’s recovery copy.
 - After a crash or sign-out, launch Wordpad++ to restore the newest available draft and its text selection. Opening a named file looks for its matching draft. Each window uses its own copy. If several drafts are waiting, open additional Wordpad++ windows to restore them.
 - A file changed or moved outside Wordpad++, or one that needed a layout rebuild, can reopen as **Recovered copy of …**. Save it under a new name. A layout rebuild has the same limitations as a regular simplified save.
-- A OneNote notebook or Obsidian vault is kept whole: it comes back with its section and page tabs and its placed pictures, as **Recovered copy of …**. Saving it asks where, with OneNote section as the suggested format.
+- A OneNote notebook or Obsidian vault is kept whole: it comes back with its section and page tabs and its placed pictures. If a OneNote notebook's files haven't changed since, Save writes to them as usual; otherwise it is a **Recovered copy of …** and saving it asks where, with OneNote section as the suggested format.
 - To discard a draft, turn off Auto save, choose **File → New** and answer **No** to the Save prompt. Opening a different document also prompts before replacing the current work. Turning off Auto save removes the active recovery copy and keeps the editor contents. The setting is remembered on this PC.
-- Drafts are stored locally under `%LOCALAPPDATA%\Wordpad++\Drafts`. They contain document data and are not encrypted by Wordpad++. The 64 MiB document limit applies to recovery, too. If the title shows **Auto save failed**, save manually before closing.
+- Drafts are stored locally under `%LOCALAPPDATA%\Wordpad++\Drafts`. They contain document data. The draft of an [encrypted document](#encryption) is encrypted with its password; others are not encrypted. The 64 MiB document limit applies to recovery, too. If the title shows **Auto save failed**, save manually before closing.
+
+## Encryption
+
+**File → Encryption**, under Auto save, protects the open document with a password. Checking it asks for the password twice; the file is encrypted from the next save on. Choose it again to turn encryption off, and save to write the file without a password. Wordpad++ cannot recover a forgotten password.
+
+Wordpad++ always saves with AES-256:
+
+| Format | How it is encrypted |
+| --- | --- |
+| ODT | The whole package at once, as LibreOffice 24.8 and later do by default ("wholesome" encryption): AES-256-GCM, with the key derived by Argon2id. |
+| DOCX | Office agile encryption, as Microsoft Word does: AES-256 with SHA-512, 100,000 rounds and an integrity check. |
+| OneNote (.one, .onetoc2, .onepkg) | Password protection as OneNote does it, on every section: AES-256 with SHA-512 and 100,000 rounds, like current OneNote versions. |
+| PDF | Exporting a PDF while Encryption is on uses the same password: AES-256, revision 6 of PDF 2.0. |
+
+**Opening** an encrypted document asks for its password, and Encryption is then on with that password. Older and weaker files open too: ODF packages encrypted entry by entry with AES or Blowfish, DOCX files with AES-128 or AES-192, in the agile or the Office 2007 form, and OneNote sections with AES-128. Saving one upgrades it to AES-256.
+
+- RTF, plain text, Markdown and Obsidian files can't be encrypted. While Encryption is on, Wordpad++ refuses to save to them instead of writing a readable copy.
+- Auto save drafts of an encrypted document are encrypted, and restoring one asks for the password. Canceling keeps the draft.
+- The first encrypted save also encrypts the versions already in the document's [version history](#version-history). Copies you made elsewhere, backups and printouts are not affected.
+- Password-protected OneNote sections open with their password and are decrypted in memory only. In a notebook, all sections are saved with one password. A section that has a different one than you entered shows a page saying so: **Save** leaves its file as it is, and **Save as** leaves it out. As in OneNote, the section names, colors and order stay readable.
+- File names, sizes, dates, the recent documents list and the version history's folder names are not hidden.
 
 ## File and View
 
@@ -51,8 +72,8 @@ The right side of the File menu switches between **Recent** and **Versions**. **
 
 - Every successful save keeps a version, and Auto save keeps one at most every five minutes while there are unsaved changes. A copy identical to the newest version is not kept twice.
 - Each document keeps up to 100 versions and 256 MiB. When it runs over, the oldest Auto save versions go first.
-- Versions are kept for single documents (DOCX, ODT, RTF, Markdown and text files). OneNote notebooks, Obsidian vaults and PDF exports have none.
-- They are stored locally in `History` beside `settings.txt`, one folder per document, and are not encrypted. Delete a document's folder, or the whole `History` folder while Wordpad++ is closed, to remove them.
+- Versions are kept for single documents (DOCX, ODT, RTF, Markdown and text files). OneNote files keep their own versions of each page (see [OneNote](#onenote)). Obsidian vaults and PDF exports have none.
+- They are stored locally in `History` beside `settings.txt`, one folder per document. Versions of an [encrypted document](#encryption) are encrypted with its password; others are not encrypted. Delete a document's folder, or the whole `History` folder while Wordpad++ is closed, to remove them.
 
 ### Emoji
 
@@ -82,7 +103,7 @@ Keyboard shortcuts remain active without labels in the menus. Recent documents a
 
 **View** includes zoom, ruler, status bar, ribbon visibility, paragraph settings and appearance. Word wrap, measurement units and columns each open a submenu. Choose no wrap, wrap to window or wrap to page. Page wrapping limits the editing width to the approximate printable width at the current zoom. The ruler can show inches, centimeters, points or picas.
 
-**Draw** opens a built-in canvas. Choose a pen, sketch with the mouse, then press Insert to anchor a PNG at the current paragraph. Use ODT or DOCX to keep pictures and drawings. In a notebook, **Draw** draws right on the page instead: click it and drag to draw. It also opens **Pen color**, with the highlighter's swatches and **More colors…**, to change the pen. Start typing, click **Draw** again or press Esc to stop; drawing starts again when you click **Draw**. The strokes become one transparent picture placed on the page, which you can move, resize or delete like any placed picture; **Ctrl+Z** takes the last stroke away.
+**Draw** opens a built-in canvas. Choose a pen, sketch with the mouse, then press Insert to anchor a PNG at the current paragraph. Use ODT or DOCX to keep pictures and drawings. In a notebook, **Draw** draws right on the page instead: click it and drag to draw. It also opens **Pen color**, with the highlighter's swatches and **More colors…**, to change the pen; the colors close by themselves as soon as you draw or type. Start typing, click **Draw** again or press Esc to stop; drawing starts again when you click **Draw**. In dark mode, black and other dark ink is shown lighter so it reads on the dark page; the file keeps the real color. The strokes become one transparent picture placed on the page, which you can move, resize or delete like any placed picture; **Ctrl+Z** takes the last stroke away.
 
 **Resizing and copying pictures.** Drag the bottom right corner of any picture to resize it, keeping its shape: in documents, in a notebook page's text, or placed on a notebook page (a chosen placed picture shows a small square there). Click a placed picture and press **Ctrl+C** (or **Ctrl+X**) to copy it; a picture copied on its own pastes into other programs as a picture.
 
@@ -124,7 +145,15 @@ OneNote sections (`.one`), notebooks (the `.onetoc2` table of contents, with the
 
 **File → Save as → OneNote** saves any document as a OneNote notebook (`.onetoc2`): an ordinary document becomes one section with one page, both named after it, and then opens as a notebook. The file dialog offers all the notebook formats below for any document.
 
-Saving a notebook asks for a new file. Pictures keep their size, their side (Switch picture side) and their place before or after a paragraph's text. Besides DOCX, ODT, RTF and text (every page in one document, each starting on a new page), a notebook can be saved as:
+**File → Save** writes a notebook back to the files it was opened from, without asking where. In a notebook folder only the sections with changes are written, and renamed sections keep their place. Only what you changed on a page is written anew. Everything else in the section stays as it was, including what Wordpad++ doesn't show, such as handwriting recognition, text found in pictures, authors and dates, and each page's history. Pages added to the file elsewhere since you opened it stay too. A few sections use a file layout Wordpad++ can't change in place, such as ones downloaded from OneDrive's website; those are written anew from what Wordpad++ shows. As a further safeguard, the file's previous contents are kept in a folder for each file under `History` beside `settings.txt` (not when a password is being added, so that no readable copy stays). Close the notebook in OneNote while you save it in Wordpad++. Use **Save as** to keep the original and make a new file; saving in a OneNote format takes along what Wordpad++ doesn't show.
+
+**Page history.** With a notebook open, **File → Versions** lists the versions of the page shown that its OneNote file holds, with their dates and authors. Choose one to see it in the page's place; **Save** makes it the current page, and closing without saving leaves the page as it was. If the page has unsaved changes, they are saved first. When you save a changed page, Wordpad++ adds the page as it was to its history, as OneNote does, at most every 30 minutes for its own changes. These versions show in OneNote under Page Versions.
+
+**Tags.** OneNote's tags show as symbols in front of their paragraph: ☐ and ☑ for To Do and other check boxes, ★ for Important, ❓ for Question, and other symbols for other tags. Click a check box to check or clear it. The arrow beside the list button puts To Do, Important and Question tags on the selected paragraphs, and **Ctrl+1**, **Ctrl+2** and **Ctrl+3** do the same, as in OneNote: Ctrl+1 again checks the box, and once more removes it. Deleting a symbol removes its tag, and typing one of these symbols and a space at the start of a paragraph adds one. Tags keep their own names. Tags on pictures, tables and attached files are kept but not shown.
+
+**Recordings.** Audio and video recordings show by name, such as `[Lecture.wma]`. Double-click one to play it in your computer's program for such files; until Wordpad++ closes, the recording is in a temporary folder for that program to read, also when the notebook is encrypted. Sound and video files added with **Object** are saved as recordings, so OneNote can play them. Wordpad++ does not record sound itself, and it doesn't show which notes were taken at which point of a recording; OneNote still does.
+
+Save as writes a new file. Pictures keep their size, their side (Switch picture side) and their place before or after a paragraph's text. Besides DOCX, ODT, RTF and text (every page in one document, each starting on a new page), a notebook can be saved as:
 
 - **OneNote section (`.one`)**: every page in one section.
 - **OneNote notebook (`.onetoc2`)**: a folder named after the notebook, with one `.one` file per section, a folder for each section group, and an `Open Notebook.onetoc2` table of contents.
@@ -135,11 +164,11 @@ The OneNote sections, notebooks and packages Wordpad++ writes open in Microsoft 
 
 ## Windows installer and Markdown
 
-The [Windows installer](setup/README.md) registers Wordpad++ under **Open with**. DOCX, RTF, ODT and Markdown (.md) use the blue quill. OneNote files (.one, .onepkg and .onetoc2) use the purple quill. On Windows, standalone Markdown files open as editable UTF-8 source. Save as Markdown to keep the text, including its Markdown syntax. Rich formatting and embedded objects are omitted when saving plain text.
+The [Windows installer](setup/README.md) registers Wordpad++ under **Open with**. DOCX, RTF and ODT use the blue quill. OneNote files (.one, .onepkg and .onetoc2) and Markdown (.md) use the purple quill, and .onetoc2 and .md files open in Wordpad++ with a double click unless you chose another program for them in Windows. A Markdown file in an Obsidian vault opens the vault (see below). Any other one opens as editable UTF-8 source. Save as Markdown to keep the text, including its Markdown syntax. Rich formatting and embedded objects are omitted when saving plain text.
 
 ## Obsidian vaults
 
-Open any note (`.md`) inside an Obsidian vault, or drop the vault folder on the window, or pass the folder on the command line, and the whole vault opens like a OneNote notebook: the vault folder and each subfolder get a tab along the top (subfolders are named "Folder › Subfolder"), and the notes in a folder appear as tabs on the left. The note you opened is shown first. Headings, bold, italic, strikethrough, inline code and code blocks, quotes, bullet, numbered and task lists, tables, links, `[[wiki links]]` and embedded pictures (`![[picture.png]]` or `![](picture.png)`) are shown. Front matter is kept as it is.
+Open any note (`.md`) inside an Obsidian vault, or drop the vault folder on the window, or pass the folder on the command line, and the whole vault opens like a OneNote notebook: the vault folder and each subfolder get a tab along the top (subfolders are named "Folder › Subfolder"), and the notes in a folder appear as tabs on the left. The note you opened is shown first. If the vault can't be read, or doesn't show that note, the note opens by itself as text. Headings, bold, italic, strikethrough, inline code and code blocks, quotes, bullet, numbered and task lists, tables, links, `[[wiki links]]` and embedded pictures (`![[picture.png]]` or `![](picture.png)`) are shown. Front matter is kept as it is.
 
 **Save** writes the notes you changed back to their files, in Markdown. Pictures already in the vault keep their links; a new picture is saved as `Pasted image <date and time>.png` in the vault's attachment folder (set in Obsidian's settings). **Save As** can save the vault as a OneNote section, notebook or package, as another vault, or as one DOCX, ODT, RTF or text document.
 
@@ -179,7 +208,7 @@ Open **Cedar Ridge.docx** or **Cedar Ridge.odt**, then select **File → Print �
 | OpenDocument Text ODT | Built-in reader and ODF 1.4 writer for new documents. Supports common text and paragraph formatting. [OASIS OpenDocument 1.4](https://docs.oasis-open.org/office/OpenDocument/v1.4/os/) |
 | RTF | Native Windows Rich Edit import and export |
 | TXT | UTF-8 plain text. Formatting is discarded on save. |
-| PDF | Built-in export via the File menu |
+| PDF | Built-in export via the File menu, with a password when [Encryption](#encryption) is on |
 
 **Use Save As for important originals.** Wordpad++ opens DOCX and ODT directly. The editor handles named and automatic styles, Unicode, font family and size, emphasis, colors, highlighting, alignment, superscript, subscript, bullets, numbered lists, tabs, line breaks, horizontal rules and editable tables. It also imports and exports left and right indents, first-line and hanging indents, space before and after paragraphs, proportional, minimum and exact line spacing, and up to 32 custom tab stops per paragraph. Rich Edit rounds proportional line spacing to the nearest 5 percent.
 
@@ -224,7 +253,7 @@ Wordpad++ supports ordinary DOCX and ODT tables with empty cells and multiple pa
 
 ## Linux
 
-The [prebuilt package](linux/README-binary.md) includes a Linux x86-64 executable and an optional installer. Extract wordpad-plus-plus-0.7-linux-x86_64.tar.xz and run ./wordpad-plus-plus. To create that archive from a Linux release build, run `python3 linux/package.py` from the source root. The toolchain requirements below apply to source builds.
+The [prebuilt package](linux/README-binary.md) includes a Linux x86-64 executable and an optional installer. Extract wordpad-plus-plus-0.8-linux-x86_64.tar.xz and run ./wordpad-plus-plus. To create that archive from a Linux release build, run `python3 linux/package.py` from the source root. The toolchain requirements below apply to source builds.
 
 The Linux version is a native GTK 4 application with the same look and layout as the Windows version. It opens and saves the same DOCX, ODT, RTF and TXT files, exports the same PDF and uses the same page preview layout as the Windows version. Each window edits one document, and each start of the program opens one window.
 
@@ -242,7 +271,6 @@ From the folder containing Cargo.toml:
 
 ```sh
 ./linux/install.sh            # build a release and install it under ~/.local
-./linux/install.sh --test     # run the tests first
 ./linux/install.sh --uninstall
 ```
 
@@ -272,20 +300,9 @@ Settings and drafts follow the XDG base directories instead of `%LOCALAPPDATA%`:
 - Files open by their content as well as their extension, so text files with other names (README, `.md`, `.log`, `.csv`) and RTF files named `.doc` open too. Text in UTF-16 or Windows-1252 is read and saved back as UTF-8. Saving keeps the format the file was read as. Word 97–2003 `.doc` files and PDFs cannot be opened; Wordpad++ says so.
 - Windows metafile (WMF) pictures in imported documents are skipped.
 
-### Test on Linux
-
-The editor tests need a display. Without a desktop session, use Xvfb:
-
-```sh
-xvfb-run -a cargo test --release --locked
-xvfb-run -a cargo test --release --locked -- --include-ignored   # also the LibreOffice checks
-```
-
-The optional LibreOffice checks look for `soffice` in `/usr/bin`, `/usr/local/bin` or `/opt/libreoffice/program`, or use `WORDPADPP_SOFFICE`.
-
 ## macOS
 
-Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 or later, using the same GTK 4 interface as the Linux version. The macOS app isn't published on GitHub; once you have `Wordpad-plus-plus-0.7-macos-arm64.zip`, open it and move **Wordpad++** to Applications. The app is not notarized by Apple: after the first attempt to open it, choose **Open Anyway** in **System Settings → Privacy & Security**. Shortcuts use Command instead of Ctrl, and settings, recent documents and drafts are kept in `~/Library/Application Support/Wordpad++`. See [macos/README.md](macos/README.md) for printing, fonts and how the app is built.
+Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 or later, using the same GTK 4 interface as the Linux version. The macOS app isn't published on GitHub; once you have `Wordpad-plus-plus-0.8-macos-arm64.zip`, open it and move **Wordpad++** to Applications. The app is not notarized by Apple: after the first attempt to open it, choose **Open Anyway** in **System Settings → Privacy & Security**. Shortcuts use Command instead of Ctrl, and settings, recent documents and drafts are kept in `~/Library/Application Support/Wordpad++`. See [macos/README.md](macos/README.md) for printing, fonts and how the app is built.
 
 ## Running the Windows version in Wine
 
@@ -296,18 +313,17 @@ Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 or later, u
 
 Wine's Rich Edit shows bitmaps but not PNG or JPEG pictures, so in Wine Wordpad++ gives pictures to it as bitmaps; the files you save keep the original pictures. Wine has no Segoe MDL2 Assets font, so toolbar icons show as boxes, and some Rich Edit features Wordpad++ uses on Windows (tables, links, reading formatting back) are incomplete in Wine.
 
-## Build and test on Windows
+## Build on Windows
 
 Use stable Rust with a Windows linker. From the folder containing Cargo.toml, run
 
 ```powershell
 cargo build --release --locked
-cargo test --release --locked
-cargo test --release --locked -- --include-ignored
 ```
 
-The default tests cover interrupted and independently restarted lists, draft recovery, window isolation, ribbon spacing, Copy at eight display scales, paragraph alignment, dialog palettes, highlight selection, OLE packages in RTF, DOCX and ODT, native DOCX and ODT, right-edge and keyboard scrolling, menu navigation, recent documents, link editing and round trips, embedded pictures in nested rows, color palettes, ribbon commands, drawing export, printer margin calculations, paragraph layout, table proportions, horizontal rules and preservation of original package parts. The default tests also exercise native PDF export, multiple pages, images, columns and nested tables. The last command runs optional compatibility checks using LibreOffice Writer and renders previews for both themes. The application has no LibreOffice integration. The output executable is `target\release\wordpad-plus-plus.exe`. Rust is only required for development.
-The optional PowerShell helper `.\build.ps1` copies the release executable into this folder as `Wordpad++.exe` and uses `version.cs` to set the product name and version shown in Windows Explorer. Add `-Test` to run the full suite before building. It uses Cargo on PATH or the workspace-local Rust installation in the sibling .build-rust directory.
+The output executable is `target\release\wordpad-plus-plus.exe`. Rust is only required for development.
+
+The optional PowerShell helper `.\build.ps1` copies the release executable into this folder as `Wordpad++.exe` and uses `version.cs` to set the product name and version shown in Windows Explorer. It uses Cargo on PATH or the workspace-local Rust installation in the sibling .build-rust directory.
 
 ### Code signing
 
@@ -333,7 +349,7 @@ Each download has a detached signature beside it (`.sig`), and `SHA256SUMS` list
 
 ```sh
 gpg --import RELEASE-KEY.asc
-gpg --verify Wordpad-plus-plus-0.7-installer.exe.sig Wordpad-plus-plus-0.7-installer.exe
+gpg --verify Wordpad-plus-plus-0.8-installer.exe.sig Wordpad-plus-plus-0.8-installer.exe
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```

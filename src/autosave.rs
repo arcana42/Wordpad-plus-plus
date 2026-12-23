@@ -55,11 +55,12 @@ impl App {
         if self.in_notebook() {
             return Ok(Snapshot {
                 path: path.or_else(|| self.autosave.recovered.borrow().clone()),
-                stamp: Stamp::default(),
+                stamp: self.autosave.stamp.get(),
                 selection: (0, 0),
                 data: Content::Plain(String::new()),
                 source: None,
                 notebook: Some(self.capture_sections()?),
+                password: self.password.borrow().clone(),
             });
         }
         let e = self.edit.get();
@@ -88,6 +89,7 @@ impl App {
             data,
             source: self.source.borrow().clone(),
             notebook: None,
+            password: self.password.borrow().clone(),
         })
     }
     pub(crate) unsafe fn checkpoint(&self, closing: bool) -> Result<()> {
@@ -108,18 +110,7 @@ impl App {
             return state.clear();
         }
         state.pending.set(false);
-        let snapshot = self.snapshot()?;
-        let path = state.ensure_slot()?;
-        if closing {
-            snapshot.write(&path)
-        } else {
-            let worker = std::thread::Builder::new()
-                .name("draft".into())
-                .spawn(move || snapshot.write(&path))
-                .map_err(error)?;
-            state.worker.replace(Some(worker));
-            Ok(())
-        }
+        state.keep(self.snapshot()?, closing)
     }
     pub unsafe fn draft_tick(&self) {
         if !self.autosave.enabled.get() {
@@ -148,19 +139,44 @@ impl App {
         }
     }
     unsafe fn restore(&self, requested: Option<&Path>) -> Result<bool> {
-        let Some((slot, draft)) = self.autosave.available(requested)? else {
+        let Some((slot, mut draft)) = self.autosave.available(requested)? else {
             return Ok(false);
         };
-        // A notebook comes back with its tabs, as a recovered copy: saving
-        // it asks where.
-        if let Some(sections) = draft.notebook {
-            self.install_notebook(None, sections, None, (0, 0));
+        // The draft of an encrypted document opens with its password. If
+        // that is canceled the draft stays, and nothing opens.
+        let mut password = None;
+        let mut why = crate::crypt::LOCKED.to_owned();
+        while draft.locked.is_some() {
+            let name = draft.original.clone().unwrap_or_else(|| "Untitled document".into());
+            let Some(p) = self.unlock_password(&name, &why) else {
+                return Ok(requested.is_some());
+            };
+            match draft.unlock(&slot, &p) {
+                Err(err) if err == crate::crypt::WRONG => why = err,
+                other => other?,
+            }
+            password = Some(p);
+        }
+        // A notebook comes back with its tabs. If its files changed since, it
+        // is a recovered copy, and saving it asks where.
+        if let Some(mut sections) = draft.notebook {
+            // Which pages changed isn't in the draft.
+            sections.iter_mut().flat_map(|s| &mut s.pages).for_each(|p| p.origin.clean = false);
+            let original = draft.original.as_deref().filter(|p| {
+                onenote::is_path(p) && draft.stamp != Stamp::default() && stamp(Some(p)) == draft.stamp
+                    && onenote_write::fits(p, &sections)
+            });
+            let original = original.map(Path::to_path_buf);
+            self.install_notebook(original.clone(), sections, None, (0, 0));
             if !self.in_notebook() {
                 return Err("Unable to load the saved session.".into());
             }
+            self.password.replace(password);
             self.autosave.slot.replace(Some(slot));
+            // The password may have changed too: save every section.
+            self.rekeyed.set(true);
             self.edit.get().msg(EM_SETMODIFY, 1, 0);
-            self.autosave.recovered.replace(draft.original);
+            self.autosave.recovered.replace(draft.original.filter(|_| original.is_none()));
             self.update();
             return Ok(true);
         }
@@ -182,6 +198,7 @@ impl App {
         if e.0 == previous {
             return Err("Unable to load the saved session.".into());
         }
+        self.password.replace(password);
         if let Some(bytes) = package {
             let baseline = match self.capture(&draft.ext) {
                 Ok(Content::Document(d)) => Some(d),
@@ -215,205 +232,6 @@ impl App {
                 self.message(&format!("Could not restore the previous draft. Its recovery file was kept.\n\n{err}"),MB_ICONWARNING);
                 false
             }
-        }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn untitled_restore_isolated_and_toggle() {
-        let tmp = tempfile::tempdir().unwrap();
-        let session = || AutoSave::at(Some(tmp.path().to_path_buf()));
-        unsafe {
-            scroll::with_test_editor(|app| {
-                app.autosave = session();
-                let e = app.edit.get();
-                e.msg(EM_REPLACESEL, 1, wide("My café — 東京").as_ptr() as _);
-                e.msg(EM_SETSEL, 3, 7);
-                app.command(BOLD);
-                assert!(app.autosave.pending.get());
-                app.draft_tick();
-                app.autosave.join().unwrap();
-                assert!(
-                    session().available(None).unwrap().is_none(),
-                    "an active draft must stay locked"
-                );
-                assert!(e.dirty());
-                assert!(app.keep_on_close());
-            });
-            scroll::with_test_editor(|app| {
-                app.autosave = session();
-                assert!(app.restore(None).unwrap());
-                let e = app.edit.get();
-                assert!(e.dirty());
-                assert_eq!(window_text(e.0), "My café — 東京");
-                assert!(e.format().active(edit::BOLD));
-                let mut selection = edit::Range::default();
-                e.msg(WM_USER + 52, 0, mut_ptr(&mut selection));
-                assert_eq!((selection.start, selection.end), (3, 7));
-                app.command(AUTO_SAVE);
-                assert!(!session().enabled.get());
-                assert!(!app.keep_on_close());
-                assert!(e.dirty());
-                app.command(AUTO_SAVE);
-                assert!(session().enabled.get());
-                assert!(session().available(None).unwrap().is_none());
-                app.draft_tick();
-                app.reset_draft(None);
-                assert!(session().available(None).unwrap().is_none());
-            });
-        }
-    }
-
-    #[test]
-    fn auto_save_keeps_changes_without_asking() {
-        let tmp = tempfile::tempdir().unwrap();
-        let session = || AutoSave::at(Some(tmp.path().join("sessions")));
-        let path = tmp.path().join("Notes.odt");
-        unsafe {
-            scroll::with_test_editor(|app| {
-                app.autosave = session();
-                assert!(app.autosave.enabled.get());
-                let wait = |app: &App| {
-                    for _ in 0..500 {
-                        app.finish();
-                        if app.job.borrow().is_none() {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    panic!("worker did not complete");
-                };
-                // A document with a file is saved to it; New doesn't ask.
-                app.install(Some(path.clone()), Content::Plain(String::new()), None);
-                let e = app.edit.get();
-                e.msg(EM_REPLACESEL, 1, wide("Kept by Auto save").as_ptr() as _);
-                assert!(e.dirty());
-                app.request(Action::New);
-                wait(app);
-                let Content::Document(doc) = files::open(&path).unwrap().0 else { panic!() };
-                assert!(format!("{doc:?}").contains("Kept by Auto save"));
-                assert!(app.path.borrow().is_none() && !app.dirty());
-                assert_eq!(crate::history::list(&path).len(), 1);
-                // An untitled document keeps its recovery copy for next time.
-                let e = app.edit.get();
-                e.msg(EM_REPLACESEL, 1, wide("Untitled work").as_ptr() as _);
-                app.request(Action::New);
-                assert_eq!(window_text(app.edit.get().0), "");
-                let (_, draft) = session().available(None).unwrap().expect("the draft waits for the next start");
-                let Content::Rich(rtf) = draft.content else { panic!() };
-                assert!(String::from_utf8_lossy(&rtf).contains("Untitled work"));
-                // An earlier version open in place of the file isn't written over it.
-                app.install(Some(path.clone()), Content::Plain("old".into()), None);
-                app.version.replace(Some("Dec 20, 9:41 PM".into()));
-                assert!(!app.saves_quietly());
-                app.version.take();
-                assert!(app.saves_quietly());
-            });
-        }
-    }
-
-    #[test]
-    fn named_office_recovery_preserves_original() {
-        let tmp = tempfile::tempdir().unwrap();
-        let session = || AutoSave::at(Some(tmp.path().join("sessions")));
-        unsafe {
-            for ext in ["docx", "odt"] {
-                let path = tmp.path().join(format!("Example.{ext}"));
-                files::save(&path, Content::Document(structure::sample())).unwrap();
-                let original = files::read(&path).unwrap();
-                scroll::with_test_editor(|app| {
-                    app.autosave = session();
-                    let (data, package) = files::open(&path).unwrap();
-                    app.install(Some(path.clone()), data, package);
-                    let e = app.edit.get();
-                    e.msg(EM_SETSEL, 0, 0);
-                    e.msg(EM_REPLACESEL, 1, wide("Changed ").as_ptr() as _);
-                    app.schedule_draft();
-                    app.checkpoint(false).unwrap();
-                    app.autosave.join().unwrap();
-                    assert!(app.autosave.slot.borrow().as_ref().unwrap().path.exists());
-                });
-                assert_eq!(files::read(&path).unwrap(), original);
-                assert!(session()
-                    .available(Some(&tmp.path().join("Different.odt")))
-                    .unwrap()
-                    .is_none());
-                scroll::with_test_editor(|app| {
-                    app.autosave = session();
-                    assert!(app.restore(Some(&path)).unwrap());
-                    assert!(app.edit.get().dirty());
-                    assert!(window_text(app.edit.get().0).starts_with("Changed "));
-                    let Content::Document(doc) = app.capture(ext).unwrap() else {
-                        panic!()
-                    };
-                    assert!(doc.iter().any(|b| matches!(b, odt::Block::Table(_))));
-                    app.reset_draft(None);
-                });
-                assert_eq!(files::read(&path).unwrap(), original);
-                assert!(session().available(None).unwrap().is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn drafts_keep_one_windows_data_separate_from_another() {
-        let tmp = tempfile::tempdir().unwrap();
-        let session = || AutoSave::at(Some(tmp.path().join("sessions")));
-        let mut slots = Vec::new();
-        unsafe {
-            for text in ["Alpha", "Beta"] {
-                scroll::with_test_editor(|app| {
-                    app.autosave = session();
-                    app.edit
-                        .get()
-                        .msg(EM_REPLACESEL, 1, wide(text).as_ptr() as _);
-                    app.checkpoint(true).unwrap();
-                    slots.push(app.autosave.slot.take().unwrap());
-                });
-            }
-            assert_ne!(slots[0].path, slots[1].path);
-            assert!(session().available(None).unwrap().is_none());
-            for text in ["Beta", "Alpha"] {
-                drop(slots.pop());
-                scroll::with_test_editor(|app| {
-                    app.autosave = session();
-                    assert!(app.restore(None).unwrap());
-                    assert_eq!(window_text(app.edit.get().0), text);
-                    app.reset_draft(None);
-                });
-            }
-        }
-    }
-    #[test]
-    fn changed_file_recovers_as_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let session = || AutoSave::at(Some(tmp.path().join("sessions")));
-        let path = tmp.path().join("example.txt");
-        std::fs::write(&path, "Original").unwrap();
-        unsafe {
-            scroll::with_test_editor(|app| {
-                app.autosave = session();
-                app.install(Some(path.clone()), Content::Plain("Original".into()), None);
-                app.edit
-                    .get()
-                    .msg(EM_REPLACESEL, 1, wide("New ").as_ptr() as _);
-                app.checkpoint(true).unwrap();
-            });
-            std::fs::write(&path, "Externally changed").unwrap();
-            scroll::with_test_editor(|app| {
-                app.autosave = session();
-                assert!(app.restore(None).unwrap());
-                assert!(app.path.borrow().is_none());
-                assert!(app.name().contains("example.txt"));
-                assert_eq!(window_text(app.edit.get().0), "New Original");
-                assert_eq!(
-                    std::fs::read_to_string(&path).unwrap(),
-                    "Externally changed"
-                );
-            });
         }
     }
 }

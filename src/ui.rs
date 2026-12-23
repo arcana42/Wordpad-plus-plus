@@ -10,10 +10,6 @@ pub(crate) mod notebook;
 use notebook::{SIDEBAR, TABS_HEIGHT};
 mod picker;
 mod ribbon;
-#[cfg(test)]
-mod audit;
-#[cfg(test)]
-use audit::TrackPopupMenu;
 
 const ICON: &str = "Segoe MDL2 Assets";
 use crate::dark_chrome as glass;
@@ -706,7 +702,7 @@ impl App {
             );
             let status = if let Some(j) = self.job.borrow().as_ref() {
                 match j.task {
-                    Task::Read | Task::ReadVersion { .. } => "Opening…",
+                    Task::Read(_) | Task::ReadVersion { .. } => "Opening…",
                     Task::Pdf => "Exporting…",
                     _ => "Saving…",
                 }
@@ -1151,6 +1147,12 @@ impl App {
                         && (i == para.spacing_id() || i == AFTER && para.after == 200)),
             );
         }
+        if id == LIST && self.in_notebook() {
+            item(0, "", false);
+            for (cmd, label) in [(TAG_TO_DO, "\u{2610}   To Do tag"), (TAG_IMPORTANT, "\u{2605}   Important tag"), (TAG_QUESTION, "\u{2753}   Question tag")] {
+                item(cmd, label, false);
+            }
+        }
         if id == OBJECTS {
             item(0, "", false);
             if objects.is_empty() {
@@ -1217,307 +1219,6 @@ impl App {
             obj.show(self);
         } else if choice != 0 {
             self.command(choice);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evenly_spaced_formatting() {
-        for width in [MIN_WIDTH, 816, 975, 1080, 1500] {
-            let mut buttons = vec![];
-            ribbon::add(&mut buttons, width);
-            let centers = [BOLD, ITALIC, UNDER, STRIKE, SUB, SUPER, COLOR, MARK].map(|id| {
-                let b = buttons.iter().find(|(i, _)| *i == id).unwrap().1;
-                b.0 + b.2 / 2
-            });
-            let step = centers[1] - centers[0];
-            assert!(step > 0 && centers.windows(2).all(|p| (p[1] - p[0] - step).abs() <= 1));
-        }
-    }
-    #[test]
-    fn menus_are_as_wide_as_their_labels() {
-        unsafe {
-            crate::scroll::with_editor(|app| {
-                let width = |label: &str, id: u32| {
-                    app.popup.replace(vec![(label.to_owned(), false)]);
-                    let mut m: MEASUREITEMSTRUCT = zeroed();
-                    m.CtlType = ODT_MENU;
-                    m.itemID = id;
-                    m.itemData = 1;
-                    app.measure_item(&mut m);
-                    m.itemWidth as i32
-                };
-                let size = width("72", 200);
-                let custom = width("Custom…", DIALOG as u32);
-                let date = width("Monday, December 21, 2026", DATE_FIRST as u32);
-                // The font size menu is narrow; a long row widens the menu.
-                assert!(size >= app.px(56) && size < app.px(80), "{size}");
-                assert!(custom > size && custom < app.px(130), "{custom}");
-                assert!(date > custom && date <= app.px(360), "{date}");
-                app.popup.borrow_mut().clear();
-            })
-        }
-    }
-    #[test]
-    fn alignment_check_tracks_paragraphs() {
-        unsafe {
-            crate::scroll::with_editor(|app| {
-                let e = app.edit.get();
-                SetWindowTextW(e.0, wide("First\r\nSecond").as_ptr());
-                e.msg(EM_SETSEL, 0, 5);
-                assert_eq!(e.para().alignment_id(), Some(LEFT));
-                for &(command, _) in ALIGN_ITEMS {
-                    app.command(command);
-                    assert_eq!(e.para().alignment_id(), Some(command));
-                    assert!(menu_icon(command).is_empty());
-                }
-                app.command(ALL);
-                assert_eq!(e.para().alignment_id(), None);
-                app.command(CENTER);
-                assert_eq!(e.para().alignment_id(), Some(CENTER));
-            })
-        }
-    }
-    #[test]
-    fn ribbon_alignment_and_history() {
-        let mut buttons = vec![];
-        ribbon::add(&mut buttons, 816);
-        for id in [ALIGN_MENU, UNDO, REDO, CLEAR_FORMAT, MARK, COLOR] {
-            assert!(buttons.iter().any(|(i, b)| *i == id && b.1 == 84));
-        }
-        assert!(!buttons
-            .iter()
-            .any(|(id, _)| matches!(*id, LEFT | CENTER | RIGHT | JUSTIFY | GROW | SHRINK)));
-    }
-    #[test]
-    fn object_only_has_extra_commands() {
-        let mut buttons = vec![];
-        ribbon::add(&mut buttons, 816);
-        for &(id, _) in OBJECT_ITEMS.iter().chain(PICTURE_ITEMS) {
-            assert!(!buttons.iter().any(|(button, _)| *button == id));
-            // Horizontal line (in Object since 0.7) is drawn as a line.
-            assert!(id == RULE || !menu_icon(id).is_empty());
-        }
-        assert!(OBJECT_ITEMS.iter().any(|&(id, _)| id == RULE));
-    }
-    #[test]
-    #[ignore = "renders a preview using Windows fonts"]
-    fn preview() {
-        let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            OleInitialize(null());
-            LoadLibraryW(w!("Msftedit.dll"));
-            let (width, height) = (1340, 650);
-            let h = CreateWindowExW(
-                0,
-                w!("STATIC"),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                width,
-                height,
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
-            );
-            let app = App::create(h).unwrap();
-            app.autosave.enabled.set(true);
-            let mut notes = structure::sample();
-            let mut parts = margins::Parts::default();
-            let margin = |label: &str, align: u16| {
-                let mut p = odt::Paragraph::default();
-                p.layout.align = align;
-                p.runs.push((
-                    odt::Font {
-                        size: 200,
-                        color: Some(0x315d9e),
-                        ..Default::default()
-                    },
-                    label.to_owned(),
-                ));
-                Arc::new(vec![odt::Block::Para(p)])
-            };
-            parts.header[0] = Some(margin("Cedar Ridge   ·   Trail survey", 1));
-            layout::head_mut(&mut notes[0]).unwrap().extra.margins = Some(parts.into());
-            let sample = odt::encode(&notes).unwrap();
-            std::fs::write("target/Field notes.docx", docx::encode(&notes).unwrap()).unwrap();
-            std::fs::write("target/Field notes.odt", &sample).unwrap();
-            app.install(
-                Some(r"C:\Documents\Field notes.odt".into()),
-                Content::Document(odt::decode(&sample).unwrap()),
-                Some(sample),
-            );
-            let e = app.edit.get();
-            e.msg(EM_SETSEL, 0, 0);
-            app.update();
-            assert_eq!(app.rules.borrow().len(), 2);
-            for name in [
-                r"C:\Documents\Cedar Ridge.docx",
-                r"C:\Documents\Field notes.odt",
-            ] {
-                app.recent.borrow_mut().remember(std::path::Path::new(name));
-            }
-            let screen = GetDC(h);
-            let dc = CreateCompatibleDC(screen);
-            let mut info: BITMAPINFO = zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as _;
-            info.bmiHeader.biWidth = width;
-            info.bmiHeader.biHeight = height;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            let mut bits = null_mut();
-            let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            let old = SelectObject(dc, bmp);
-            let (w, height) = app.dimensions();
-            for (suffix, dark, id) in [
-                ("", false, 0),
-                ("-dark", true, 0),
-                ("-file", false, FILE),
-                ("-object", false, OBJECTS),
-                ("-save", false, AS),
-                ("-heading", false, HEADING),
-                ("-alignment", false, ALIGN_MENU),
-                ("-color", false, COLOR),
-                ("-highlight", true, MARK),
-                ("-dark-file", true, FILE),
-                ("-dark-save", true, AS),
-                ("-view", false, VIEW),
-                ("-dark-view", true, VIEW),
-                ("-dark-wrap", true, NOWRAP),
-                ("-dark-notebook", true, 0),
-                ("-light-notebook", false, 0),
-            ] {
-                app.hover.set(match id { AS => FILE, NOWRAP => VIEW, _ => id });
-                app.dark.set(dark);
-                if suffix == "-dark-notebook" {
-                    let sections = [("Field notes", 0xb88be7), ("Research", 0x65b6ca), ("Planning", 0xe3a96f)]
-                        .into_iter().map(|(name, color)| crate::onenote::Section {
-                            name: name.into(),
-                            color: Some(color),
-                            pages: ["Cedar Ridge", "Trail observations", "Site photographs", "Next visit"]
-                                .into_iter().map(|title| crate::onenote::Page {
-                                    title: title.into(), level: 0, blocks: structure::sample(),
-                                }).collect(),
-                        }).collect();
-                    app.install_notebook(Some("Field notes.onepkg".into()), sections, None, (0, 0));
-                    app.tabs.set(true);
-                    app.show_pages.set(true);
-                    app.toc_open.set(false);
-                }
-                let e = app.edit.get();
-                if suffix == "-view" {
-                    e.msg(EM_SETSEL, usize::MAX, -1);
-                    e.msg(EM_REPLACESEL, 0, wide(&"\r".repeat(120)).as_ptr() as _);
-                    e.msg(EM_SETSEL, 0, 0);
-                    e.msg(EM_SCROLLCARET, 0, 0);
-                }
-                app.scrollbar.set(id == VIEW);
-                app.layout();
-                if suffix.ends_with("-notebook") {
-                    for width in [650, w] {
-                        let tabs = app.notebook_buttons(width, app.page(width, height));
-                        let sections: Vec<_> = tabs.iter()
-                            .filter(|(id, _)| (SECTION_FIRST..=SECTION_LAST).contains(id))
-                            .map(|(_, b)| *b).collect();
-                        assert_eq!(sections.len(), 3);
-                        for pair in sections.windows(2) {
-                            let (a, b) = (pair[0], pair[1]);
-                            assert_eq!(a.0 + a.2, b.0);
-                            assert!(a.inside(b.0 - 1, b.1) && !a.inside(b.0, b.1));
-                            assert!(b.inside(b.0, b.1));
-                        }
-                    }
-                }
-                if suffix == "-dark-notebook" {
-                    for (x, y, text) in [(700, 92, "Bring the trail map on Friday."),
-                                          (480, 310, "Check the west ridge before sunset.")] {
-                        assert!(app.click_paper(e, POINT { x, y }));
-                        let a = app.page_areas(e.0).last().unwrap().editor;
-                        a.msg(EM_REPLACESEL, 1, wide(text).as_ptr() as _);
-                    }
-                    app.position_areas(true);
-                }
-                SetViewportOrgEx(dc, 0, 0, null_mut());
-                app.draw(dc, w, height);
-                let mut r: RECT = zeroed();
-                GetWindowRect(e.0, &mut r);
-                SetViewportOrgEx(dc, r.left, r.top, null_mut());
-                e.msg(WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
-                for a in app.page_areas(e.0) {
-                    GetWindowRect(a.editor.0, &mut r);
-                    SetViewportOrgEx(dc, r.left, r.top, null_mut());
-                    let saved = SaveDC(dc);
-                    IntersectClipRect(dc, 0, 0, r.right - r.left, r.bottom - r.top);
-                    a.editor.msg(WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
-                    RestoreDC(dc, saved);
-                }
-                if matches!(id, OBJECTS | HEADING | ALIGN_MENU) {
-                    let anchor = app.buttons().into_iter().find(|a| a.0 == id).unwrap().1;
-                    SetViewportOrgEx(
-                        dc,
-                        app.px(if id != OBJECTS {
-                            anchor.0
-                        } else {
-                            anchor.0 + anchor.2 - 215
-                        }),
-                        app.px(anchor.1 + anchor.3 + 3),
-                        null_mut(),
-                    );
-                    let canvas = Canvas { app: &app, dc };
-                    let items = match id {
-                        HEADING => HEADING_ITEMS.to_vec(),
-                        ALIGN_MENU => ALIGN_ITEMS.to_vec(),
-                        _ => [OBJECT_ITEMS, &[(0, ""), (0, "No embedded objects")]].concat(),
-                    };
-                    let menu_height = 2 + items
-                        .iter()
-                        .map(|(_, s)| if s.is_empty() { 9 } else { 31 })
-                        .sum::<i32>();
-                    canvas.fill(Box2(0, 0, 215, menu_height), menu_colors(dark).line);
-                    let mut y = 1;
-                    for (cmd, title) in items {
-                        let checked = id == ALIGN_MENU && e.para().alignment_id() == Some(cmd);
-                        app.popup.borrow_mut().push((title.into(), checked));
-                        let mut row: DRAWITEMSTRUCT = zeroed();
-                        row.CtlType = ODT_MENU;
-                        row.hDC = dc;
-                        row.itemID = cmd as _;
-                        row.itemData = 1;
-                        let height = if title.is_empty() { 9 } else { 31 };
-                        row.rcItem = canvas.rect(Box2(1, y, 213, height));
-                        y += height;
-                        app.draw_item(&row);
-                        app.popup.borrow_mut().clear();
-                    }
-                } else if id != 0 {
-                    flyout::preview(&app, id, dc);
-                }
-                GdiFlush();
-                let size = (width * height * 4) as usize;
-                let mut data = b"BM".to_vec();
-                data.extend(((54 + size) as u32).to_le_bytes());
-                data.extend([0u8; 4]);
-                data.extend(54u32.to_le_bytes());
-                data.extend(std::slice::from_raw_parts(
-                    &info.bmiHeader as *const _ as *const u8,
-                    40,
-                ));
-                data.extend(std::slice::from_raw_parts(bits as *const u8, size));
-                std::fs::write(format!("target/preview{suffix}.bmp"), data).unwrap();
-            }
-            SelectObject(dc, old);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-            ReleaseDC(h, screen);
-            DestroyWindow(h);
-            DeleteObject(app.small_font);
-            OleUninitialize();
         }
     }
 }

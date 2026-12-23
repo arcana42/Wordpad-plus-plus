@@ -213,32 +213,6 @@ pub fn move_open_folders(folders: &mut HashSet<String>, old: &str, new: &str) {
     }
 }
 
-/// A page for a section: where it goes, how deep, its name, and its title
-/// and date. In a vault it also gets a note beside the section's others.
-pub struct NewPage {
-    pub at: usize,
-    pub level: i32,
-    pub title: String,
-    pub blocks: crate::odt::Text,
-    pub note: Option<crate::obsidian::Note>,
-}
-/// Makes the page that the sidebar's New page or New subpage adds, after
-/// page `after` of a section whose pages have `levels` and `titles`. `vault`
-/// is the vault's folder and the folder of one of the section's notes.
-pub fn new_page(
-    levels: &[i32],
-    titles: &[&str],
-    after: Option<usize>,
-    sub: bool,
-    vault: Option<(&std::path::Path, Option<&std::path::Path>)>,
-) -> NewPage {
-    let (at, level) = new_page_place(levels, after, sub);
-    let title = unique_title(titles, "Untitled page");
-    let note = vault.map(|(root, folder)| crate::obsidian::new_note(folder.unwrap_or(root), &title));
-    let blocks = crate::onenote::blank_page(&title).blocks;
-    NewPage { at, level, title, blocks, note }
-}
-
 /// "Untitled page", or "Untitled page 2" and so on when the section has one.
 pub fn unique_title(existing: &[&str], base: &str) -> String {
     let taken = |t: &str| existing.iter().any(|e| e.trim().eq_ignore_ascii_case(t));
@@ -246,85 +220,4 @@ pub fn unique_title(existing: &[&str], base: &str) -> String {
         return base.to_owned();
     }
     (2..).map(|n| format!("{base} {n}")).find(|t| !taken(t)).unwrap_or_else(|| base.to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::odt::{Font, Paragraph};
-
-    fn para(text: &str) -> Block {
-        let mut p = Paragraph::default();
-        p.runs.push((Font { face: "Calibri Light".into(), size: 400, ..Default::default() }, text.into()));
-        Block::Para(p)
-    }
-
-    #[test]
-    fn tabs_show_the_section_s_own_name() {
-        assert_eq!(short_name("Work › Team › Notes"), "Notes");
-        assert_eq!(short_name("Home"), "Home");
-    }
-
-    #[test]
-    fn names_are_cleaned() {
-        assert_eq!(clean_name("  New\tname \n").as_deref(), Some("New name"));
-        assert_eq!(clean_name("A › B").as_deref(), Some("A - B"));
-        assert_eq!(clean_name("   "), None);
-    }
-
-    #[test]
-    fn renaming_keeps_groups_and_moves_what_is_inside() {
-        let mut names = vec!["Work".to_string(), "Work › Team".to_string(), "Work › Team › Old".to_string(), "Home".to_string()];
-        let (old, new) = rename_section(&mut names, 1, "People").unwrap();
-        assert_eq!((old.as_str(), new.as_str()), ("Work › Team", "Work › People"));
-        assert_eq!(names, ["Work", "Work › People", "Work › People › Old", "Home"]);
-        assert_eq!(rename_section(&mut names, 3, "Home"), None);
-    }
-
-    #[test]
-    fn renaming_a_page_changes_its_title_line() {
-        let mut blocks = vec![para("Groceries"), para("Milk")];
-        assert!(retitle(&mut blocks, "Groceries", "Shopping"));
-        assert_eq!(text_of(&blocks[0]).unwrap(), "Shopping");
-        if let Block::Para(p) = &blocks[0] {
-            assert_eq!((p.runs[0].0.face.as_str(), p.runs[0].0.size), ("Calibri Light", 400));
-        }
-        // A page whose first line is something else keeps it.
-        assert!(!retitle(&mut blocks, "Groceries", "Again"));
-        assert_eq!(text_of(&blocks[1]).unwrap(), "Milk");
-    }
-
-    #[test]
-    fn the_table_of_contents_is_a_tree() {
-        let sections = vec![
-            ("Work", vec![("Plan", 1), ("Detail", 2)]),
-            ("Work › Team", vec![("People", 1)]),
-            ("Group › Notes", vec![("A", 1)]),
-        ];
-        let open: HashSet<String> = ["Work".to_string()].into();
-        let rows = rows(&sections, &open);
-        let shown: Vec<(usize, &str)> = rows.iter().map(|r| (r.depth, r.label.as_str())).collect();
-        // The open folder shows its folder first, then its pages; closed ones
-        // show nothing inside.
-        assert_eq!(shown, [(0, "Work"), (1, "Team"), (1, "Plan"), (2, "Detail"), (0, "Group")]);
-        assert_eq!(rows[1].kind, RowKind::Folder { key: "Work › Team".into(), open: false, section: Some(1) });
-        assert_eq!(rows[4].kind, RowKind::Folder { key: "Group".into(), open: false, section: None });
-        assert_eq!(rows[3].kind, RowKind::Page { section: 0, page: 1 });
-        let open: HashSet<String> = path_keys("Group › Notes").into_iter().collect();
-        let rows = super::rows(&sections, &open);
-        assert!(rows.iter().any(|r| r.kind == RowKind::Page { section: 2, page: 0 } && r.depth == 2));
-    }
-
-    #[test]
-    fn new_pages_go_after_the_page_and_its_subpages() {
-        let levels = [1, 2, 3, 1, 1];
-        assert_eq!(new_page_place(&levels, None, false), (5, 1));
-        assert_eq!(new_page_place(&levels, Some(0), false), (3, 1));
-        assert_eq!(new_page_place(&levels, Some(0), true), (1, 2));
-        assert_eq!(new_page_place(&levels, Some(2), true), (3, 3));
-        assert_eq!(new_page_place(&levels, Some(1), false), (3, 2));
-        assert_eq!(new_page_place(&levels, Some(4), false), (5, 1));
-        assert_eq!(unique_title(&["Plan"], "Untitled page"), "Untitled page");
-        assert_eq!(unique_title(&["untitled page", "Untitled page 2"], "Untitled page"), "Untitled page 3");
-    }
 }

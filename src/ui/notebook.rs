@@ -6,42 +6,35 @@ use super::*;
 use crate::onenote;
 use crate::tabs::{self, RowKind};
 
-/// What a rename is for: a section's tab, or a page's (section, page).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Renaming {
-    Section(usize),
-    Page(usize, usize),
-}
+pub use crate::book::Renaming;
+use crate::book::{self, PageEditor, Renamed};
+pub type NoteSection = book::NoteSection<Editor, PageView>;
+pub type NotePage = book::NotePage<Editor, PageView>;
 
-/// A section: a tab along the top.
-pub struct NoteSection {
-    pub name: String,
-    pub color: Option<u32>,
-    pub pages: Vec<NotePage>,
-    /// The page last shown in this section.
-    pub current: usize,
-}
 pub(super) type PictureState = (Vec<layout::Picture>, Option<(usize, layout::Extra)>);
-/// A page: a tab on the left.
-pub struct NotePage {
-    pub title: String,
-    pub level: i32,
-    /// The page as read, until its editor is made.
-    pub blocks: odt::Text,
-    pub editor: Option<Editor>,
+/// What a page keeps beside its editor.
+#[derive(Default)]
+pub struct PageView {
     /// Layout kept outside the editor, while the page is not shown.
     pub objects: layout::Objects,
-    /// The note file, for a page of an Obsidian vault.
-    pub note: Option<crate::obsidian::Note>,
     /// Pictures placed freely on the page, once its editor is made, and
     /// earlier states of them to undo, each with the paragraph to restore
     /// when a picture was taken out of the text: where it is and its layout.
     pub floats: Vec<layout::Picture>,
     pub float_undo: Vec<PictureState>,
     pub float_redo: Vec<PictureState>,
-    /// The title line changed while the page was not open, so a vault saves
-    /// the note from its blocks.
-    pub retitled: bool,
+    /// What the editor gave back when it was made, to tell edits from it.
+    pub shown: Option<odt::Text>,
+}
+impl PageEditor for Editor {
+    fn changed(&self) -> bool {
+        // SAFETY: a page's editor lives as long as the page.
+        unsafe { self.dirty() }
+    }
+    fn set_unchanged(&self) {
+        // SAFETY: as above.
+        unsafe { self.msg(EM_SETMODIFY, 0, 0) };
+    }
 }
 
 /// Height of the section tabs and width of the page tabs, in 96 dpi pixels.
@@ -67,17 +60,16 @@ impl App {
                 .borrow()
                 .iter()
                 .flat_map(|s| &s.pages)
-                .any(|p| p.editor.is_some_and(|e| e.dirty()))
+                .any(NotePage::changed)
     }
     pub unsafe fn set_clean(&self) {
         self.renamed.set(false);
+        self.rekeyed.set(false);
+        for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
+            p.set_unchanged();
+        }
         for a in self.areas.borrow().iter() { a.editor.msg(EM_SETMODIFY, 0, 0); }
         self.edit.get().msg(EM_SETMODIFY, 0, 0);
-        for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
-            if let Some(e) = p.editor {
-                e.msg(EM_SETMODIFY, 0, 0);
-            }
-        }
     }
     pub fn in_notebook(&self) -> bool {
         !self.notebook.borrow().is_empty()
@@ -103,41 +95,11 @@ impl App {
         focus: (usize, usize),
     ) {
         self.version.take();
+        self.password.take();
         self.drawing.take();
-        let mut notes = notes.map(|n| n.into_iter().map(|s| s.into_iter()).collect::<Vec<_>>());
-        let mut list: Vec<NoteSection> = sections
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| NoteSection {
-                name: s.name,
-                color: s.color,
-                current: 0,
-                pages: s
-                    .pages
-                    .into_iter()
-                    .map(|p| NotePage {
-                        title: p.title,
-                        level: p.level,
-                        blocks: p.blocks,
-                        editor: None,
-                        objects: layout::Objects::default(),
-                        note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
-                        floats: vec![],
-                        float_undo: vec![],
-                        float_redo: vec![],
-                        retitled: false,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let focus = if list.get(focus.0).is_some_and(|s| focus.1 < s.pages.len()) { focus } else { (0, 0) };
-        if let Some(s) = list.get_mut(focus.0) {
-            s.current = focus.1;
-        }
-        let first_name = list.get(focus.0).map(|s| s.name.clone()).unwrap_or_default();
-        let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else {
-            return;
-        };
+        let Some((mut list, focus)) = book::open::<Editor, PageView>(sections, notes, focus) else { return };
+        let first_name = list[focus.0].name.clone();
+        let first = &mut list[focus.0].pages[focus.1];
         let (e, objects, floats, areas) = match Self::make_editor(self.hwnd, &first.blocks) {
             Ok(v) => v,
             Err(err) => {
@@ -146,7 +108,7 @@ impl App {
             }
         };
         first.editor = Some(e);
-        first.floats = floats;
+        first.view.floats = floats;
         self.reset_floats();
         let count = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
         self.ribbon_snapshot.set(None);
@@ -178,6 +140,7 @@ impl App {
         self.reveal_current();
         SetFocus(e.0);
         self.update();
+        self.remember_shown();
     }
     /// Closes the notebook's pages, except the one shown, which the caller
     /// replaces.
@@ -220,6 +183,158 @@ impl App {
             Err(err) => { DestroyWindow(e.0); Err(err) }
         }
     }
+    /// The versions of the page shown that its OneNote file holds.
+    pub unsafe fn page_history(&self) -> Option<onenote_write::History> {
+        let path = self.path.borrow().clone().filter(|_| self.vault.borrow().is_none());
+        book::history(&self.notebook.borrow(), self.section.get(), path.as_deref(), self.password.borrow().as_ref())
+    }
+    /// Puts an older version of the page in its place, not yet saved. Changes
+    /// to the page are saved first, so they become a version too.
+    pub unsafe fn show_page_version(&self, history: &onenote_write::History, version: &onenote_write::merge::PageVersion) {
+        let shown = self.edit.get();
+        if shown.dirty() {
+            if let Err(err) = self.save_notebook_here() {
+                self.message(&err, MB_ICONERROR);
+                return;
+            }
+            self.set_clean();
+        }
+        let made = history.page(version).and_then(|p| Self::make_editor(self.hwnd, &p.blocks).map(|e| (p, e)));
+        let (page, (e, objects, floats, areas)) = match made {
+            Ok(v) => v,
+            Err(err) => {
+                self.message(&err, MB_ICONERROR);
+                return;
+            }
+        };
+        self.reset_floats();
+        self.drawing.take();
+        self.areas.borrow_mut().retain(|a| {
+            let old = a.page == shown.0;
+            if old {
+                DestroyWindow(a.editor.0);
+            }
+            !old
+        });
+        self.areas.borrow_mut().extend(areas);
+        self.objects.replace(objects);
+        if let Some(s) = self.notebook.borrow_mut().get_mut(self.section.get()) {
+            let i = s.current;
+            let p = &mut s.pages[i];
+            p.replace(page);
+            p.editor = Some(e);
+            p.view.floats = floats;
+        }
+        DestroyWindow(self.edit.replace(e).0);
+        self.ribbon_snapshot.set(None);
+        e.msg(EM_SETMODIFY, 1, 0);
+        self.note.replace(format!("Page from {}. Save to keep it.", crate::history::page_row(version).0));
+        SetTimer(self.hwnd, 3, 6000, None);
+        self.layout();
+        SetFocus(e.0);
+        self.update();
+        self.remember_shown();
+    }
+    /// Puts a tag on the paragraphs selected, or takes it off.
+    pub unsafe fn press_tag(&self, symbol: char) {
+        let e = self.typing_editor();
+        let Ok(text) = e.raw_text() else { return };
+        let range = e.selection();
+        let (from, to) = (range.start.max(0) as usize, range.end.max(0) as usize);
+        let end = |c: &u16| matches!(c, 13 | 7);
+        let first = text[..from.min(text.len())].iter().rposition(end).map_or(0, |i| i + 1);
+        let mut lines = vec![first];
+        lines.extend((from..to.min(text.len()).saturating_sub(1)).filter(|i| end(&text[*i])).map(|i| i + 1));
+        let mut moved = (0, 0);
+        for at in lines.into_iter().rev() {
+            let line: Vec<u16> = text[at..].iter().copied().take_while(|c| !end(c)).collect();
+            let (skip, drop, new) = crate::note_tags::press(&String::from_utf16_lossy(&line), symbol);
+            // Tags are single units, or pairs for emoji: count in units.
+            let units = |n: usize| String::from_utf16_lossy(&line).chars().take(n).map(char::len_utf16).sum::<usize>();
+            let (a, b) = (at + units(skip), at + units(skip + drop));
+            e.msg(EM_SETSEL, a, b as _);
+            e.msg(EM_REPLACESEL, 1, wide(&new).as_ptr() as _);
+            let by = new.encode_utf16().count() as isize - (b - a) as isize;
+            moved.1 += by;
+            if at == first {
+                moved.0 = by;
+            }
+        }
+        let at = |v: usize, by: isize| (v as isize + by).max(first as isize);
+        e.msg(EM_SETSEL, at(from, moved.0) as usize, at(to, if from == to { moved.0 } else { moved.1 }));
+        self.update();
+    }
+    /// A click on a tag's check box checks it, or unchecks it.
+    pub unsafe fn click_box(&self, e: Editor, p: POINT) -> bool {
+        let Some((at, line, start)) = self.character_under(e, p) else { return false };
+        let before = String::from_utf16_lossy(&line[..at - start]).chars().count();
+        let text = String::from_utf16_lossy(&line);
+        if !crate::note_tags::box_at(&text, before) {
+            return false;
+        }
+        let Some(new) = text.chars().nth(before).and_then(crate::note_tags::toggled) else { return false };
+        let was = e.selection();
+        e.msg(EM_SETSEL, at, (at + 1) as _);
+        e.msg(EM_REPLACESEL, 1, wide(&new.to_string()).as_ptr() as _);
+        e.msg(EM_SETSEL, was.start as _, was.end as _);
+        self.update();
+        true
+    }
+    /// The character under a point: where it is, its paragraph, and where
+    /// that starts. None beside the text.
+    unsafe fn character_under(&self, e: Editor, p: POINT) -> Option<(usize, Vec<u16>, usize)> {
+        const EM_POSFROMCHAR: u32 = 0xD6;
+        const EM_CHARFROMPOS: u32 = 0xD7;
+        let pl = POINTL { x: p.x, y: p.y };
+        let near = e.msg(EM_CHARFROMPOS, 0, &pl as *const POINTL as isize).max(0) as usize;
+        let text = e.raw_text().ok()?;
+        let end = |c: &u16| matches!(c, 13 | 7);
+        let position = |i: usize| {
+            let mut at = POINTL { x: 0, y: 0 };
+            e.msg(EM_POSFROMCHAR, &mut at as *mut POINTL as usize, i as isize);
+            at
+        };
+        // The nearest place between characters is before or after it.
+        let at = [near, near.saturating_sub(1)].into_iter().find(|i| {
+            let (a, b) = (position(*i), position(i + 1));
+            *i < text.len() && a.y == b.y && a.x <= p.x && p.x < b.x && p.y >= a.y
+        })?;
+        let start = text[..at].iter().rposition(end).map_or(0, |i| i + 1);
+        let line = text[start..].iter().copied().take_while(|c| !end(c)).collect();
+        Some((at, line, start))
+    }
+    /// A double click on a recording plays it in the program for its kind.
+    pub unsafe fn play_recording(&self, e: Editor, p: POINT) -> bool {
+        let Some((at, line, start)) = self.character_under(e, p) else { return false };
+        // An embedded file, or the name of one the page came with.
+        let file = if line.get(at - start) == Some(&0xfffc) {
+            tools::attachment_at(e, at as i32).map(Arc::new)
+        } else {
+            let sections = self.notebook.borrow();
+            let page = sections.get(self.section.get()).and_then(|s| s.pages.get(s.current));
+            page.and_then(|p| {
+                onenote::attached(&p.blocks).into_iter().find_map(|(name, file)| {
+                    let name: Vec<u16> = name.encode_utf16().collect();
+                    let over = line.windows(name.len().max(1)).enumerate().any(|(i, w)| w == name && (i..i + name.len()).contains(&(at - start)));
+                    over.then_some(file)
+                })
+            })
+        };
+        let Some((name, data)) = file.as_deref().and_then(onenote_write::recording) else { return false };
+        match onenote_write::play_file(&name, &data) {
+            Ok(file) => {
+                let file = wide(&file.to_string_lossy());
+                let result = windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd, w!("open"), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                if result as isize <= 32 {
+                    self.message("No program on this computer plays this recording.", MB_ICONWARNING);
+                }
+            }
+            Err(err) => {
+                self.message(&err, MB_ICONERROR);
+            }
+        }
+        true
+    }
     /// Shows page `page` of section `section`.
     pub unsafe fn show_page(&self, section: usize, page: usize) {
         let from = (
@@ -254,8 +369,8 @@ impl App {
                         e.msg(EM_SETMODIFY, 1, 0);
                     }
                     p.editor = Some(e);
-                    p.objects = objects;
-                    p.floats = floats;
+                    p.view.objects = objects;
+                    p.view.floats = floats;
                 }
                 Err(err) => {
                     drop(sections);
@@ -267,11 +382,11 @@ impl App {
         // Keep the shown page's layout with it, and take the new page's.
         let parked = std::mem::take(&mut *self.objects.borrow_mut());
         if let Some(p) = sections.get_mut(from.0).and_then(|s| s.pages.get_mut(from.1)) {
-            p.objects = parked;
+            p.view.objects = parked;
         }
         let target = &mut sections[section].pages[page];
         let e = target.editor.unwrap();
-        self.objects.replace(std::mem::take(&mut target.objects));
+        self.objects.replace(std::mem::take(&mut target.view.objects));
         sections[section].current = page;
         drop(sections);
         let old = self.edit.replace(e);
@@ -294,6 +409,7 @@ impl App {
         self.layout();
         SetFocus(e.0);
         self.update();
+        self.remember_shown();
     }
     pub unsafe fn show_section(&self, section: usize) {
         let Some(page) = self.notebook.borrow().get(section).map(|s| s.current) else {
@@ -478,35 +594,8 @@ impl App {
     /// and its name is asked for.
     pub unsafe fn add_page(&self, si: usize, after: Option<usize>, sub: bool) {
         let root = self.vault.borrow().clone();
-        let at = {
-            let mut sections = self.notebook.borrow_mut();
-            let Some(s) = sections.get_mut(si) else { return };
-            let levels: Vec<i32> = s.pages.iter().map(|p| p.level).collect();
-            let titles: Vec<&str> = s.pages.iter().map(|p| p.title.as_str()).collect();
-            // In a vault the page is a new note beside the section's others.
-            let folder = s.pages.iter().find_map(|p| p.note.as_ref()?.path.parent());
-            let new = tabs::new_page(&levels, &titles, after, sub, root.as_deref().map(|r| (r, folder)));
-            let at = new.at;
-            s.pages.insert(
-                at,
-                NotePage {
-                    title: new.title,
-                    level: new.level,
-                    blocks: new.blocks,
-                    editor: None,
-                    objects: layout::Objects::default(),
-                    note: new.note,
-                    floats: vec![],
-                    float_undo: vec![],
-                    float_redo: vec![],
-                    retitled: true,
-                },
-            );
-            if s.current >= at && s.pages.len() > 1 {
-                s.current += 1;
-            }
-            at
-        };
+        let added = book::add_page(&mut self.notebook.borrow_mut(), si, after, sub, root.as_deref());
+        let Some(at) = added else { return };
         self.renamed.set(true);
         self.show_page(si, at);
         // Ask for its name, over its tab or its row in the tree.
@@ -625,53 +714,18 @@ impl App {
     /// line with it. The names are saved with the notebook.
     pub unsafe fn apply_rename(&self, what: Renaming, typed: &str) {
         let Some(name) = tabs::clean_name(typed) else { return };
-        match what {
-            Renaming::Section(i) => {
-                // A vault's own folder is not renamed from inside it.
-                let root = self.vault.borrow().clone();
-                let is_root = root.is_some_and(|root| {
-                    self.notebook.borrow().get(i).is_some_and(|s| {
-                        s.pages.iter().filter_map(|p| p.note.as_ref()).any(|n| n.path.parent() == Some(root.as_path()))
-                    })
-                });
-                if is_root {
-                    self.message(
-                        "This section is the vault's own folder. Rename the vault's folder in File Explorer.",
-                        MB_ICONINFORMATION,
-                    );
-                    return;
-                }
-                let changed = {
-                    let mut sections = self.notebook.borrow_mut();
-                    let mut names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
-                    let changed = tabs::rename_section(&mut names, i, &name);
-                    if changed.is_some() {
-                        for (s, n) in sections.iter_mut().zip(names) {
-                            s.name = n;
-                        }
-                    }
-                    changed
-                };
-                let Some((old, new)) = changed else { return };
-                tabs::move_open_folders(&mut self.toc_folders.borrow_mut(), &old, &new);
+        let root = self.vault.borrow().clone();
+        let done = book::rename(&mut self.notebook.borrow_mut(), what, &name, root.as_deref(), &mut self.toc_folders.borrow_mut());
+        match done {
+            Renamed::Nothing => return,
+            Renamed::VaultFolder => {
+                self.message("This section is the vault's own folder. Rename the vault's folder in File Explorer.", MB_ICONINFORMATION);
+                return;
             }
-            Renaming::Page(si, pi) => {
-                let (old, editor) = {
-                    let mut sections = self.notebook.borrow_mut();
-                    let Some(p) = sections.get_mut(si).and_then(|s| s.pages.get_mut(pi)) else { return };
-                    if p.title == name {
-                        return;
-                    }
-                    let old = std::mem::replace(&mut p.title, name.clone());
-                    if p.editor.is_none() && tabs::retitle(&mut p.blocks, &old, &name) {
-                        p.retitled = true;
-                    }
-                    (old, p.editor)
-                };
-                if let Some(e) = editor {
-                    e.retitle(&old, &name);
-                }
+            Renamed::Page(old, Some(e)) => {
+                e.retitle(&old, &name);
             }
+            Renamed::Section | Renamed::Page(..) => {}
         }
         self.renamed.set(true);
         self.redraw();
@@ -1123,101 +1177,71 @@ impl App {
     /// document is one section with one page, both named after the document.
     pub unsafe fn capture_sections(&self) -> files::Result<Vec<onenote::Section>> {
         if !self.in_notebook() {
-            // A recovered copy is named after the file it came from.
-            let named = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone());
-            let name = named
-                .as_deref()
-                .and_then(onenote::save_name)
-                .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+            let name = book::save_name(self.path.borrow().as_deref(), self.autosave.recovered.borrow().as_deref());
             let doc = Self::capture_editor(self.edit.get(), &self.objects.borrow())?;
             return Ok(onenote::one_page(&name, &name, doc));
         }
-        let mut out = vec![];
-        for s in self.notebook.borrow().iter() {
-            let mut pages = vec![];
-            for p in &s.pages {
-                let blocks = self.page_blocks(p)?;
-                pages.push(onenote::Page { title: p.title.clone(), level: p.level, blocks });
-            }
-            out.push(onenote::Section { name: s.name.clone(), color: s.color, pages });
-        }
-        Ok(out)
+        book::capture(&self.notebook.borrow(), |p, e| {
+            let Some(shown) = &p.view.shown else { return self.page_blocks(p) };
+            let mut read = p.blocks.clone();
+            super::floats::take_placed(&mut read);
+            let mut blocks = onenote::unedited(self.page_text(p, *e)?, shown, &read);
+            super::floats::give_placed(&mut blocks, &p.view.floats);
+            Ok(blocks)
+        })
+    }
+    /// Saves a OneNote notebook to the files it was opened from.
+    pub unsafe fn save_notebook_here(&self) -> files::Result<()> {
+        let Some(path) = self.path.borrow().clone() else { return Err("Choose a file for the notebook.".into()) };
+        let now = self.capture_sections()?;
+        book::save_in_place(&mut self.notebook.borrow_mut(), now, &path, self.password.borrow().as_ref(), self.rekeyed.get())
     }
     /// Writes the vault's changed notes back to their files.
     pub unsafe fn save_vault_notes(&self) -> bool {
         let Some(root) = self.vault.borrow().clone() else { return false };
-        // Renamed tabs first move their folders and note files.
-        let moved = {
-            let mut sections = self.notebook.borrow_mut();
-            let mut list: Vec<(String, Vec<(String, &mut crate::obsidian::Note)>)> = sections
-                .iter_mut()
-                .map(|s| {
-                    let pages =
-                        s.pages.iter_mut().filter_map(|p| Some((p.title.clone(), p.note.as_mut()?))).collect();
-                    (s.name.clone(), pages)
-                })
-                .collect();
-            crate::obsidian::apply_renames(&root, &mut list)
-        };
-        let moved = match moved {
-            Ok(n) => n,
+        let done = book::save_notes(&mut self.notebook.borrow_mut(), &root, |p, _| self.page_blocks(p));
+        let said = match done {
+            Ok(said) => said,
             Err(err) => {
                 self.message(&err, MB_ICONERROR);
                 return false;
             }
         };
-        let mut saved = 0;
-        for s in self.notebook.borrow_mut().iter_mut() {
-            for p in s.pages.iter_mut() {
-                // A page renamed but never opened is written from its blocks.
-                if let (None, Some(note), true) = (p.editor, &p.note, p.retitled) {
-                    let written = crate::obsidian::write_note(&p.blocks, note, &root)
-                        .and_then(|text| files::write_bytes(&note.path, text.as_bytes()));
-                    if let Err(err) = written {
-                        self.message(&format!("{}: {err}", note.path.display()), MB_ICONERROR);
-                        return false;
-                    }
-                    p.retitled = false;
-                    saved += 1;
-                    continue;
-                }
-                let (Some(e), Some(note)) = (p.editor, &p.note) else { continue };
-                if !e.dirty() {
-                    continue;
-                }
-                let doc = self.page_blocks(p);
-                let written = doc
-                    .and_then(|doc| crate::obsidian::write_note(&doc, note, &root))
-                    .and_then(|text| files::write_bytes(&note.path, text.as_bytes()));
-                if let Err(err) = written {
-                    self.message(&format!("{}: {err}", note.path.display()), MB_ICONERROR);
-                    return false;
-                }
-                e.msg(EM_SETMODIFY, 0, 0);
-                saved += 1;
-            }
-        }
         self.renamed.set(false);
         self.reset_draft(Some(&root));
-        self.note.replace(match saved {
-            0 if moved > 0 => "Renamed in the vault".to_owned(),
-            0 => "No notes changed".to_owned(),
-            1 => "Saved 1 note".to_owned(),
-            n => format!("Saved {n} notes"),
-        });
+        self.note.replace(said);
         SetTimer(self.hwnd, 3, 3000, None);
         self.update();
         true
     }
+    /// Remembers what the page shown gives back before it is edited.
+    unsafe fn remember_shown(&self) {
+        let shown = {
+            let sections = self.notebook.borrow();
+            let Some(p) = sections.get(self.section.get()).and_then(|s| s.pages.get(s.current)) else { return };
+            if p.view.shown.is_some() || p.note.is_some() {
+                return;
+            }
+            p.editor.and_then(|e| self.page_text(p, e).ok())
+        };
+        if let Some(s) = self.notebook.borrow_mut().get_mut(self.section.get()) {
+            let i = s.current;
+            s.pages[i].view.shown = shown;
+        }
+    }
     /// A page as it is now, its placed pictures included.
     unsafe fn page_blocks(&self, p: &NotePage) -> files::Result<odt::Text> {
-        let mut doc = match p.editor {
-            Some(e) if e.0 == self.edit.get().0 => Self::capture_editor(e, &self.objects.borrow())?,
-            Some(e) => Self::capture_editor(e, &p.objects)?,
-            None => return Ok(p.blocks.clone()),
-        };
-        super::floats::give_placed(&mut doc, &p.floats);
-        if let Some(e) = p.editor { self.capture_areas(e, &mut doc)?; }
+        let Some(e) = p.editor else { return Ok(p.blocks.clone()) };
+        let mut doc = self.page_text(p, e)?;
+        super::floats::give_placed(&mut doc, &p.view.floats);
+        Ok(doc)
+    }
+    /// What a page's editor and its text areas hold now.
+    unsafe fn page_text(&self, p: &NotePage, e: Editor) -> files::Result<odt::Text> {
+        let shown = e.0 == self.edit.get().0;
+        let mut doc = if shown { Self::capture_editor(e, &self.objects.borrow())? } else { Self::capture_editor(e, &p.view.objects)? };
+        onenote::give_attached(&mut doc, &onenote::attached(&p.blocks));
+        self.capture_areas(e, &mut doc)?;
         Ok(doc)
     }
     unsafe fn capture_editor(e: Editor, objects: &layout::Objects) -> files::Result<odt::Text> {

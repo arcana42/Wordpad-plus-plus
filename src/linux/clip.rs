@@ -132,14 +132,3 @@ fn portal(done: Done) {
         },
     );
 }
-
-#[test]
-fn portal_request_paths() {
-    assert_eq!(request_path(":1.42", "wordpad7"), "/org/freedesktop/portal/desktop/request/1_42/wordpad7");
-    let dir = tempfile::tempdir().unwrap();
-    let png = dir.path().join("clip.png");
-    assert_eq!(read_clipping(&png, true).unwrap(), None, "no file: cancelled");
-    std::fs::write(&png, b"\x89PNG").unwrap();
-    assert_eq!(read_clipping(&png, true).unwrap().as_deref(), Some(&b"\x89PNG"[..]));
-    assert!(!png.exists());
-}

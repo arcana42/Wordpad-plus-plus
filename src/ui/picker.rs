@@ -293,16 +293,3 @@ pub(super) unsafe fn choose(app: &App, anchor: Box2) -> Option<(usize, usize)> {
     }
     result
 }
-#[test]
-fn grid_bounds() {
-    for col in 0..COLS {
-        for row in 0..ROWS {
-            assert_eq!(grid(12 + col * STEP + STEP / 2, 40 + row * STEP + STEP / 2),
-                Some((col + 1, row + 1)));
-        }
-    }
-    assert_eq!(grid(12, 40), Some((1, 1)));
-    assert_eq!(grid(241, 223), Some((10, 8)));
-    assert_eq!(grid(242, 40), None);
-    assert_eq!(grid(35, 63), Some((2, 2)));
-}

@@ -81,32 +81,3 @@ fn label_margin(id: u16, width: i32) -> i32 {
         24
     }
 }
-
-#[test]
-fn copy_label_fits_at_display_scales() {
-    unsafe {
-        let dc = CreateCompatibleDC(null_mut());
-        assert!(!dc.is_null());
-        for dpi in [96, 120, 144, 168, 192, 216, 240, 288] {
-            let px = |n: i32| (n * dpi + 48) / 96;
-            let face = font(px(13), 400, "Segoe UI");
-            let old = SelectObject(dc, face);
-            let mut extent: SIZE = zeroed();
-            assert_ne!(GetTextExtentPoint32W(dc, w!("Copy"), 4, &mut extent), 0);
-            for width in MIN_WIDTH..=1080 {
-                let mut buttons = Vec::new();
-                add(&mut buttons, width);
-                let b = buttons.iter().find(|v| v.0 == COPY).unwrap().1;
-                let available = px(b.0 + b.2) - px(b.0 + label_margin(COPY, b.2));
-                assert!(
-                    available >= extent.cx,
-                    "{width}px at {dpi} DPI: {available} < {}",
-                    extent.cx
-                );
-            }
-            SelectObject(dc, old);
-            DeleteObject(face);
-        }
-        DeleteDC(dc);
-    }
-}

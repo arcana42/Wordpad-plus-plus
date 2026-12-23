@@ -3,6 +3,7 @@
 //! document until the user explicitly saves. Each checkpoint replaces the
 //! preceding one atomically, after the new data has reached disk.
 use crate::{
+    crypt::Password,
     docx,
     files::{self, extension, Content, Result},
     odt, preserve,
@@ -30,6 +31,25 @@ pub struct Stamp {
 }
 /// When the document on disk was last written, and its size.
 pub fn stamp(path: Option<&Path>) -> Stamp {
+    // A notebook is its table of contents and all its sections.
+    fn sections(dir: &Path, depth: usize, all: &mut Stamp) {
+        for p in fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
+            if p.is_dir() && depth < 8 {
+                sections(&p, depth + 1, all);
+            } else if extension(&p) == "one" {
+                let one = file_stamp(Some(&p));
+                all.time = all.time.max(one.time);
+                all.size = all.size.wrapping_add(one.size);
+            }
+        }
+    }
+    let mut all = file_stamp(path);
+    if let Some(dir) = path.filter(|p| extension(p) == "onetoc2").and_then(Path::parent) {
+        sections(dir, 0, &mut all);
+    }
+    all
+}
+fn file_stamp(path: Option<&Path>) -> Stamp {
     let Some(meta) = path.and_then(|p| p.metadata().ok()) else {
         return Stamp::default();
     };
@@ -122,6 +142,8 @@ pub struct Snapshot {
     pub source: Option<Arc<preserve::Source>>,
     /// A OneNote notebook or Obsidian vault, kept whole with its tabs.
     pub notebook: Option<Vec<crate::onenote::Section>>,
+    /// Encrypts the draft, for a document that is encrypted itself.
+    pub password: Option<Password>,
 }
 pub struct Restored {
     pub original: Option<PathBuf>,
@@ -132,6 +154,8 @@ pub struct Restored {
     pub package: Option<Vec<u8>>,
     /// The notebook, for a draft of a notebook.
     pub notebook: Option<Vec<crate::onenote::Section>>,
+    /// An encrypted draft, until `unlock` opens it.
+    pub locked: Option<Vec<u8>>,
 }
 impl Snapshot {
     pub fn write(self, target: &Path) -> Result<()> {
@@ -139,7 +163,7 @@ impl Snapshot {
         let mut original = self.stamp;
         let (ext, bytes) = match self.data {
             _ if self.notebook.is_some() => {
-                ("onepkg", crate::onenote_write::draft_package_bytes(self.notebook.as_deref().unwrap_or_default())?)
+                ("onepkg", crate::onenote_write::draft_package_bytes(self.notebook.as_deref().unwrap_or_default(), self.password.as_ref())?)
             }
             Content::Rich(bytes) => ("rtf", bytes),
             Content::Document(doc) => {
@@ -174,6 +198,10 @@ impl Snapshot {
                 (ext, bytes)
             }
             Content::Plain(_) => return Err("A draft needs formatted content.".into()),
+        };
+        let bytes = match &self.password {
+            Some(password) => crate::crypt::lock_copy(&bytes, ext, password)?,
+            None => bytes,
         };
         if bytes.len() as u64 > MAX {
             return Err("The recovery copy exceeds 64 MiB.".into());
@@ -255,29 +283,41 @@ pub fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restore
     if bytes.len() as u64 > MAX {
         return Err("Recovery copy is too large.".into());
     }
-    if ext == "onepkg" {
-        let dir = slot.path.parent().ok_or("Invalid recovery folder.")?;
-        let notebook = crate::onenote::import_package_bytes(&bytes, dir)?;
-        return Ok(Some(Restored {
-            original,
-            stamp,
-            selection,
-            ext: ext.into(),
-            content: Content::Plain(String::new()),
-            package: None,
-            notebook: Some(notebook),
-        }));
-    }
-    let (content, package) = files::decode(bytes, ext)?;
-    Ok(Some(Restored {
+    let mut draft = Restored {
         original,
         stamp,
         selection,
         ext: ext.into(),
-        content,
-        package,
+        content: Content::Plain(String::new()),
+        package: None,
         notebook: None,
-    }))
+        locked: None,
+    };
+    if crate::crypt::is_locked(&bytes) {
+        draft.locked = Some(bytes);
+    } else {
+        draft.fill(bytes, slot, None)?;
+    }
+    Ok(Some(draft))
+}
+impl Restored {
+    /// Opens an encrypted draft with the document's password.
+    pub fn unlock(&mut self, slot: &Slot, password: &Password) -> Result<()> {
+        let Some(bytes) = &self.locked else { return Ok(()) };
+        let plain = crate::crypt::unlock(bytes.clone(), Some(password))?;
+        self.fill(plain, slot, Some(password))?;
+        self.locked = None;
+        Ok(())
+    }
+    fn fill(&mut self, bytes: Vec<u8>, slot: &Slot, password: Option<&Password>) -> Result<()> {
+        if self.ext == "onepkg" {
+            let dir = slot.path.parent().ok_or("Invalid recovery folder.")?;
+            self.notebook = Some(crate::onenote::import_package_bytes(&bytes, dir, password)?);
+        } else {
+            (self.content, self.package) = files::decode(bytes, &self.ext)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct AutoSave {
@@ -290,16 +330,8 @@ pub struct AutoSave {
     pub worker: RefCell<Option<JoinHandle<Result<()>>>>,
     pub failed: Cell<bool>,
 }
-#[cfg(test)]
-thread_local! {
-    /// Where windows made by a test keep drafts; none unless a test says.
-    pub static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-}
 impl AutoSave {
     pub fn new() -> Self {
-        #[cfg(test)]
-        return Self::at(TEST_DIR.with(|d| d.borrow().clone()));
-        #[cfg(not(test))]
         Self::at(crate::size_file().map(|p| p.with_file_name("Drafts")))
     }
     pub fn at(dir: Option<PathBuf>) -> Self {
@@ -366,6 +398,16 @@ impl AutoSave {
         self.enabled.set(on);
         Ok(())
     }
+    /// Writes a draft: at once when `closing`, else in the background.
+    pub fn keep(&self, snapshot: Snapshot, closing: bool) -> Result<()> {
+        let path = self.ensure_slot()?;
+        if closing {
+            return snapshot.write(&path);
+        }
+        let worker = std::thread::Builder::new().name("draft".into()).spawn(move || snapshot.write(&path)).map_err(|e| e.to_string())?;
+        self.worker.replace(Some(worker));
+        Ok(())
+    }
     pub fn ensure_slot(&self) -> Result<PathBuf> {
         if self.slot.borrow().is_none() {
             let dir = self.dir.as_ref().ok_or("Local storage is unavailable.")?;
@@ -417,4 +459,3 @@ impl Drop for AutoSave {
         let _ = self.join();
     }
 }
-

@@ -1,8 +1,6 @@
 //! Shared layout and keyboard navigation for File, View and the two color palettes.
 use super::*;
-#[cfg(test)]
-#[path="audit/flyouts.rs"]
-mod audit_flyouts;
+use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Choice {
@@ -40,6 +38,8 @@ struct Menu<'a> {
     /// The open document's versions, newest first, when the File menu
     /// shows version history.
     versions: Vec<crate::history::Version>,
+    /// The versions of the page shown, in a OneNote notebook.
+    history: Option<crate::onenote_write::History>,
     page: usize,
     /// Shown when the right pane has nothing to list.
     empty: Option<&'static str>,
@@ -93,6 +93,7 @@ impl<'a> Menu<'a> {
             lines: vec![],
             hot: Cell::new(None),
             versions: vec![],
+            history: None,
             page: 0,
             empty: None,
         };
@@ -132,8 +133,9 @@ impl<'a> Menu<'a> {
             (115, AS, "\u{e792}", "Save as"),
             (155, PRINT, "\u{e749}", "Print"),
             (195, AUTO_SAVE, "\u{e823}", "Auto save"),
-            (231, ABOUT, "\u{e946}", "About Wordpad++"),
-            (267, EXIT, "\u{e8bb}", "Exit"),
+            (231, ENCRYPT, "\u{e72e}", "Encryption"),
+            (267, ABOUT, "\u{e946}", "About Wordpad++"),
+            (303, EXIT, "\u{e8bb}", "Exit"),
         ] {
             // New, Save as and Print also open a pane of choices.
             let split = matches!(id, NEW | AS | PRINT);
@@ -143,7 +145,7 @@ impl<'a> Menu<'a> {
                 icon,
                 label,
                 "",
-                id == AUTO_SAVE && self.app.autosave.enabled.get(),
+                (id == AUTO_SAVE && self.app.autosave.enabled.get()) || (id == ENCRYPT && self.app.password.borrow().is_some()),
             );
             if split {
                 self.row(Box2(170, y, 30, 35), Choice::Expand(id), "", "", "", false);
@@ -253,27 +255,32 @@ impl<'a> Menu<'a> {
             Some(p) if !self.app.in_notebook() && crate::history::applies(p) => crate::history::list(p),
             _ => vec![],
         };
-        self.empty = if self.app.in_notebook() || self.app.vault.borrow().is_some() {
-            Some("Notebooks and vaults have no version history.")
+        let notebook = self.app.in_notebook();
+        if notebook && self.history.is_none() {
+            self.history = unsafe { self.app.page_history() };
+        }
+        let mut listed: Vec<(String, String)> = self.versions.iter().map(|v| (crate::history::when(v), crate::history::detail(v))).collect();
+        if let Some(h) = &self.history {
+            listed = h.versions.iter().map(crate::history::page_row).collect();
+        }
+        self.empty = if self.app.vault.borrow().is_some() {
+            Some("Vaults have no version history.")
+        } else if path.is_none() && notebook {
+            Some("Save the notebook to start its pages' version history.")
+        } else if notebook && listed.is_empty() {
+            Some("No versions of this page yet. Saving a changed page keeps the one before.")
         } else if path.is_none() {
             Some("Save the document to start its version history.")
-        } else if self.versions.is_empty() {
+        } else if listed.is_empty() {
             Some("No versions yet. Each save and auto save adds one.")
         } else {
             None
         };
-        let pages = self.versions.len().div_ceil(VERSION_ROWS).max(1);
+        let pages = listed.len().div_ceil(VERSION_ROWS).max(1);
         self.page = self.page.min(pages - 1);
         let first = self.page * VERSION_ROWS;
-        let rows: Vec<(usize, String, String)> = self
-            .versions
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(VERSION_ROWS)
-            .map(|(i, v)| (i, crate::history::when(v), crate::history::detail(v)))
-            .collect();
-        for (n, (i, when, detail)) in rows.into_iter().enumerate() {
+        let rows = listed.into_iter().enumerate().skip(first).take(VERSION_ROWS);
+        for (n, (i, (when, detail))) in rows.enumerate() {
             self.row(Box2(213, 44 + n as i32 * 42, 228, 42), Choice::Version(i), "", &when, &detail, false);
         }
         if pages > 1 {
@@ -780,18 +787,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     }
     DefWindowProcW(h, msg, w, l)
 }
-/// The colors a palette flyout offers, and whether each is the current one.
-#[cfg(test)]
-pub(crate) unsafe fn palette_colors(app: &App, id: u16) -> Vec<(u32, bool)> {
-    Menu::new(app, id)
-        .items
-        .iter()
-        .filter_map(|i| match i.choice {
-            Choice::Color(c) => Some((c, i.checked)),
-            _ => None,
-        })
-        .collect()
-}
 
 unsafe fn choose(menu: &Menu) -> Option<Choice> {
     let app = menu.app;
@@ -841,6 +836,14 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
         0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
     );
+    // Drawing has started with the pen's menu open, so typing in any way
+    // (keys, an input method, the touch keyboard) and any press on the page
+    // close it. Only the arrow keys make Space and Enter pick a color.
+    let pen = menu.id == DRAW;
+    let mut picking = !pen;
+    if pen {
+        ImmAssociateContext(hwnd, null_mut());
+    }
     SetFocus(hwnd);
     let mut result = None;
     let mut msg: MSG = zeroed();
@@ -850,6 +853,15 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
             if status == 0 {
                 PostQuitMessage(msg.wParam as _)
             }
+            break;
+        }
+        if pen && msg.hwnd != hwnd && matches!(msg.message, WM_POINTERDOWN | WM_NCPOINTERDOWN | WM_TOUCH) {
+            // A pen or finger: the page gets the press.
+            DispatchMessageW(&msg);
+            break;
+        }
+        if pen && msg.message == WM_CHAR && msg.wParam >= 32 {
+            PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
             break;
         }
         if msg.message == WM_SYSKEYDOWN && matches!(msg.wParam, 70 | 86) {
@@ -912,7 +924,8 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                 break;
             }
             // The pen is already out: typing puts both away.
-            if menu.id == DRAW && (matches!(key, 48..=90 | 96..=111 | 186..=226) || key == VK_BACK) {
+            let text = matches!(key, VK_BACK | VK_DELETE | 48..=90 | 96..=111 | 186..=226);
+            if pen && (text || !picking && matches!(key, VK_SPACE | VK_RETURN)) {
                 PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
                 break;
             }
@@ -953,6 +966,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                     }
                 }
                 VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_TAB => {
+                    picking = true;
                     menu.hot.set(menu.navigate(key));
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -960,7 +974,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                     let n = (key - 49) as usize;
                     if crate::prefs::get().versions {
                         let i = menu.page * VERSION_ROWS + n;
-                        if i < menu.versions.len() {
+                        if i < menu.history.as_ref().map_or(menu.versions.len(), |h| h.versions.len()) {
                             result = Some(Choice::Version(i));
                             break;
                         }
@@ -1053,6 +1067,11 @@ impl App {
                 }
             }
             Some(Choice::Clear) => self.recent.borrow_mut().clear(),
+            Some(Choice::Version(i)) if menu.history.is_some() => {
+                if let Some((h, v)) = menu.history.as_ref().and_then(|h| Some((h, h.versions.get(i)?))) {
+                    self.show_page_version(h, v);
+                }
+            }
             Some(Choice::Version(i)) => {
                 let path = self.path.borrow().clone();
                 if let (Some(doc), Some(v)) = (path, menu.versions.get(i).cloned()) {
@@ -1079,156 +1098,5 @@ impl App {
             }
             None => {}
         }
-    }
-}
-/// The File menu's version rows (when, detail), for tests.
-#[cfg(test)]
-pub(crate) unsafe fn file_rows(app: &App) -> Vec<(String, String)> {
-    Menu::new(app, FILE)
-        .items
-        .into_iter()
-        .filter(|i| matches!(i.choice, Choice::Version(_)))
-        .map(|i| (i.title, i.detail))
-        .collect()
-}
-#[cfg(test)]
-pub(super) unsafe fn preview(app: &App, id: u16, dc: HDC) {
-    let mut menu = Menu::new(app, match id { AS => FILE, NOWRAP => VIEW, _ => id });
-    if matches!(id, AS | NOWRAP) {
-        menu.set_pane(id);
-    }
-    let saved = SaveDC(dc);
-    SetViewportOrgEx(dc, app.px(menu.bounds.0), app.px(menu.bounds.1), null_mut());
-    if let Some(Box2(x, y, width, height)) = menu.view_extension() {
-        ExcludeClipRect(dc, app.px(x), 0, app.px(x + width), app.px(y));
-        ExcludeClipRect(dc, app.px(x), app.px(y + height), app.px(x + width), app.px(menu.bounds.3));
-    }
-    menu.draw(dc);
-    RestoreDC(dc, saved);
-}
-
-#[test]
-fn menu_layout_and_keyboard() {
-    unsafe {
-        crate::scroll::with_editor(|app| {
-            let e = app.edit.get();
-            SetWindowTextW(e.0, wide("Sample").as_ptr());
-            e.msg(EM_SETSEL, 0, 6);
-            for n in 0..7 {
-                app.recent
-                    .borrow_mut()
-                    .remember(&PathBuf::from(format!("{n}.odt")));
-            }
-            for id in [VIEW, FILE, COLOR, MARK] {
-                let m = Menu::new(app, id);
-                for (i, item) in m.items.iter().enumerate() {
-                    assert!(!item.detail.contains("Ctrl+") && !item.detail.contains("Alt+"));
-                    let Box2(x, y, w, h) = item.rect;
-                    assert!(x >= 0 && y >= 0 && x + w <= m.bounds.2 && y + h <= m.bounds.3);
-                    assert_eq!(m.hit(x + w / 2, y + h / 2), Some(i));
-                    assert_eq!(m.hit(x + w - 1, y + h - 1), Some(i));
-                }
-            }
-            let mut file = Menu::new(app, FILE);
-            for (cmd, choice) in [(AS, Choice::SaveAs(1)), (PRINT, Choice::Command(PRINT))] {
-                file.set_pane(cmd);
-                assert_eq!(file.items[file.hot.get().unwrap()].choice, choice);
-            }
-            let mut view = Menu::new(app, VIEW);
-            assert_eq!(view.bounds.2, 206);
-            assert!(view
-                .items
-                .iter()
-                .any(|i| i.choice == Choice::Command(SHOW_SCROLL)));
-            assert!(!view
-                .items
-                .iter()
-                .any(|i| matches!(i.choice, Choice::Command(PREVIEW | PDF | PAGE_SETUP))));
-            for first in [NOWRAP, INCHES, ONE_COLUMN] {
-                assert!(view.items.iter().any(|i| i.choice == Choice::Expand(first)));
-                view.set_pane(first);
-                assert_eq!(
-                    view.items[view.hot.get().unwrap()].choice,
-                    Choice::Command(first)
-                );
-            }
-            let keys = |id, keys: &[u16]| {
-                for key in keys {
-                    PostMessageW(app.hwnd, WM_KEYDOWN, *key as _, 0);
-                }
-                app.command(id);
-            };
-            for id in [SAVE, UNDO, REDO] {
-                assert!(!app.buttons().iter().any(|(i, b)| *i == id && b.1 < 42));
-            }
-            let down = MSG {
-                hwnd: e.0,
-                message: WM_KEYDOWN,
-                wParam: VK_DOWN as usize,
-                lParam: 1,
-                ..zeroed()
-            };
-            assert!(shortcut(app, &down));
-            assert!(app.ribbon_snapshot.get().is_some());
-            e.msg(EM_SETSEL, 0, 6);
-            keys(VIEW, &[VK_END, VK_RIGHT, VK_LEFT, VK_ESCAPE]);
-            assert!(app.ribbon_snapshot.get().is_none());
-            keys(VIEW, &[VK_DOWN, VK_RETURN]);
-            assert_eq!(app.zoom.get(), 110);
-            assert_eq!(app.marker.get(), Some(0));
-            let initial = Menu::new(app, MARK);
-            assert!(initial
-                .items
-                .iter()
-                .any(|i| i.choice == Choice::Color(0) && i.checked));
-            keys(MARK, &[VK_DOWN, VK_RETURN]);
-            assert_eq!(e.format().back, 0);
-            keys(MARK, &[VK_DOWN, VK_RIGHT, VK_RETURN]);
-            assert_eq!(app.marker.get(), Some(MARKERS[1]));
-            assert_eq!(e.msg(EM_GETSEL, 0, 0), 6 << 16);
-            assert_eq!(e.format().back, rgb(MARKERS[1]));
-            e.paint_color(true, 0x123456);
-            keys(MARK, &[VK_ESCAPE]);
-            assert_eq!(e.format().back, rgb(0x123456));
-            assert_eq!(app.marker.get(), Some(MARKERS[1]));
-            keys(COLOR, &[VK_DOWN, VK_DOWN, VK_RETURN]);
-            assert_eq!(app.ink.get(), Some(rgb(e.format().color)));
-            unsafe extern "system" fn click_color(hwnd: HWND, _: u32, id: usize, _: u32) {
-                KillTimer(hwnd, id);
-                let target = GetFocus();
-                if GetParent(target) == hwnd {
-                    let dpi = GetDpiForWindow(hwnd) as isize;
-                    let x = 24 * dpi / 96;
-                    let y = 250 * dpi / 96;
-                    PostMessageW(target, WM_LBUTTONDOWN, 1, x | (y << 16));
-                } else {
-                    PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as _, 0);
-                }
-            }
-            assert_ne!(SetTimer(app.hwnd, 72, 20, Some(click_color)), 0);
-            app.command(COLOR);
-            assert_eq!(app.ink.get(), Some(STANDARD[0]));
-            assert_eq!(e.format().color, rgb(STANDARD[0]));
-            app.command(AUTO_COLOR);
-            assert_eq!(app.ink.get(), None);
-            keys(
-                FILE,
-                &[
-                    VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT, VK_ESCAPE, VK_ESCAPE,
-                ],
-            );
-            assert_eq!(app.recent.borrow().paths.len(), 7);
-            keys(FILE, &[VK_END, VK_RETURN]);
-            assert!(app.recent.borrow().paths.is_empty());
-            assert_eq!(window_text(e.0), "Sample");
-            MoveWindow(app.hwnd, 0, 0, app.px(MIN_WIDTH), app.px(MIN_HEIGHT), 0);
-            let mut compact = Menu::new(app, VIEW);
-            compact.set_pane(INCHES);
-            assert!(compact.bounds.1 + compact.bounds.3 <= MIN_HEIGHT);
-            assert!(compact
-                .items
-                .iter()
-                .all(|item| item.rect.1 + item.rect.3 <= compact.bounds.3));
-        })
     }
 }

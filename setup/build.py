@@ -13,7 +13,7 @@ out = args.out.resolve()
 out.mkdir(exist_ok=True, parents=True)
 exe = args.exe.resolve(strict=True)
 os.chdir(out)
-V = "0.7.0"
+V = "0.8.0"
 def guid(key):
     return "{" + str(uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/arcana42/Wordpad-plus-plus/Setup/" + key)).upper() + "}"
 product = guid("Product-x64-" + V)
@@ -48,8 +48,8 @@ def build():
     system = Path(os.environ["WINDIR"])
     version = subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",
         "(Get-Item -LiteralPath $env:WPP_PAYLOAD).VersionInfo.FileVersion"], env=dict(os.environ,WPP_PAYLOAD=str(exe)),text=True).strip()
-    if version not in ["0.7","0.7.0","0.7.0.0"]:
-        raise ValueError("Expected Wordpad++ 0.7, found " + version)
+    if version not in ["0.8","0.8.0","0.8.0.0"]:
+        raise ValueError("Expected Wordpad++ 0.8, found " + version)
     msi = "Wordpad.msi"
     ddf = ['.OPTION EXPLICIT','.Set CabinetNameTemplate=Wordpad.cab','.Set DiskDirectoryTemplate=.',
            '.Set MaxDiskSize=0','.Set Cabinet=on','.Set Compress=on','.Set CompressionType=MSZIP',
@@ -59,7 +59,7 @@ def build():
     call("OpenDatabaseW",msi,3,byref(db))
     summary = c_uint()
     call("GetSummaryInformationW",db,None,20,byref(summary))
-    for prop,value in {1:1252,2:"Installation Database",3:"Wordpad++ 0.7",4:"Wordpad++",
+    for prop,value in {1:1252,2:"Installation Database",3:"Wordpad++ 0.8",4:"Wordpad++",
                        5:"Installer",7:"x64;1033",9:"{"+str(uuid.uuid4()).upper()+"}",14:500,15:10,18:"Wordpad++ Setup",19:2}.items():
         kind = 30 if isinstance(value,str) else (2 if prop==1 else 3)
         call("SummaryInfoSetPropertyW",summary,prop,kind,0 if kind==30 else value,None,value if kind==30 else None)
@@ -76,13 +76,13 @@ def build():
         ("UserPrograms","LocalAppDataFolder","Programs"),("INSTALLDIR","UserPrograms","WORDPADP|Wordpad++"),
         ("ProgramMenuFolder","TARGETDIR","."),("DesktopFolder","TARGETDIR",".")])
     features = {"Core":"Wordpad++","Start":"Start menu shortcut","Desktop":"Desktop shortcut",
-                "Documents":"Documents and Markdown","Notes":"OneNote notebooks"}
+                "Documents":"Documents","Notes":"OneNote notebooks and Markdown notes"}
     table("Feature","Feature Feature_Parent Title Description Display Level Directory_ Attributes",
           "s38 S38 L64 L255 I2 i2 S72 i2","Feature",
           [(k,"",v,"",i+1,1 if k=="Core" else 2,"",0) for i,(k,v) in enumerate(features.items())])
     table("File","File Component_ FileName FileSize Version Language Attributes Sequence",
           "s72 s72 l255 i4 S72 S20 I2 i2","File",[
-        ("ProgramFile","Core","WPP.EXE|Wordpad++.exe",exe.stat().st_size,"0.7.0.0","",512,1),
+        ("ProgramFile","Core","WPP.EXE|Wordpad++.exe",exe.stat().st_size,"0.8.0.0","",512,1),
         ("LicenseFile","Core","LICENSE.txt",lic.stat().st_size,"","",512,2)])
     table("Media","DiskId LastSequence DiskPrompt Cabinet VolumeLabel Source","i2 i4 L64 S255 S32 S72","DiskId",
           [(1,2,"","#Wordpad.cab","","")])
@@ -101,17 +101,22 @@ def build():
     add("Core",cap,"ApplicationName","Wordpad++")
     add("Core",cap,"ApplicationDescription","Edit documents, Markdown files and OneNote notebooks.")
     add("Core",cap,"ApplicationIcon",'"[#ProgramFile]",0')
-    for feature, extensions, idx, kind in [
-        ("Documents",[".docx",".rtf",".odt",".md"],0,"Document"),
-        ("Notes",[".one",".onepkg",".onetoc2"],3,"Note")]:
+    for feature, extensions, idx, kind, label in [
+        ("Documents",[".docx",".rtf",".odt"],0,"Document","Wordpad++ Document"),
+        ("Notes",[".one",".onepkg",".onetoc2"],3,"Note","Wordpad++ OneNote notebook"),
+        ("Notes",[".md"],3,"Markdown","Wordpad++ Markdown note")]:
         prog = "Arcana42.WordpadPlusPlus." + kind
-        add(feature, classes+prog, "", "Wordpad++ OneNote notebook" if kind=="Note" else "Wordpad++ Document")
+        add(feature, classes+prog, "", label)
         add(feature, classes+prog+r"\DefaultIcon","",'"[#ProgramFile]",'+str(idx))
         add(feature, classes+prog+r"\shell\open\command","",'"[#ProgramFile]" "%1"')
         for ext in extensions:
             add(feature,cap+r"\FileAssociations",ext,prog)
             # An unset private property formats to an empty REG_SZ.
             add(feature,classes+ext+r"\OpenWithProgids",prog,"[WordpadEmpty]")
+            # These open in Wordpad++ unless another program was chosen for
+            # them in Windows; Setup never changes such a choice.
+            if ext in (".onetoc2",".md"):
+                add(feature,classes+ext,"",prog)
     # Open with: every file type lists Wordpad++, which opens UTF-8 text
     # files (.log, .ini, .csv, ...) as plain text.
     text = "Arcana42.WordpadPlusPlus.Text"
@@ -123,10 +128,11 @@ def build():
     add("Documents", application, "FriendlyAppName", "Wordpad++")
     add("Documents", application+r"\shell\open\command", "", '"[#ProgramFile]" "%1"')
     table("Registry","Registry Root Key Name Value Component_","s72 i2 l255 L255 L0 s72","Registry",reg)
-    # Earlier 0.6 installers registered Markdown with our purple Note ProgID.
-    # Clean up just that entry when installing or repairing the program.
+    # Earlier installers registered Markdown with the ProgIDs of OneNote files
+    # and documents. Remove those entries when installing or repairing.
     table("RemoveRegistry","RemoveRegistry Root Key Name Component_","s72 i2 l255 L255 s72","RemoveRegistry",[
-        ("LegacyMarkdown",1,classes+r".md\OpenWithProgids","Arcana42.WordpadPlusPlus.Note","Core")])
+        ("LegacyMarkdown",1,classes+r".md\OpenWithProgids","Arcana42.WordpadPlusPlus.Note","Core"),
+        ("LegacyMarkdown2",1,classes+r".md\OpenWithProgids","Arcana42.WordpadPlusPlus.Document","Core")])
     table("Component","Component ComponentId Directory_ Attributes Condition KeyPath",
           "s72 S38 s72 i2 S255 S72","Component",
           [(f,guid("Component-x64-"+f),"INSTALLDIR",260,"","R"+str(i)) for i,f in enumerate(features)])
@@ -157,7 +163,7 @@ def build():
     Path("Identity.cs").write_text('static class Identity { public const string Product="'+product+'", Hash="'+digest+'"; }')
     csc = system/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(csc),"/nologo","/target:winexe","/platform:x64","/optimize+","/codepage:65001",
-        "/out:Wordpad-plus-plus-0.7-installer.exe","/win32icon:"+str(icon),"/win32manifest:"+str(here/"Setup.manifest"),
+        "/out:Wordpad-plus-plus-0.8-installer.exe","/win32icon:"+str(icon),"/win32manifest:"+str(here/"Setup.manifest"),
         "/resource:Wordpad.msi,Package","/resource:"+str(lic)+",License","/resource:"+str(icon.with_suffix(".png"))+",Blue",
         "/resource:"+str(root/"icons"/"Writer-Purple-Quill.png")+",Purple",str(here/"Setup.cs"),"Identity.cs"],check=True)
     print(product,digest)

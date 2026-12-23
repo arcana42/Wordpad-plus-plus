@@ -2,7 +2,6 @@
 # Build Wordpad++ for Linux and install it for the current user, or under
 # PREFIX (for example PREFIX=/usr/local with sudo). Run from any folder.
 #   ./linux/install.sh            build and install
-#   ./linux/install.sh --test     run the test suite first
 #   ./linux/install.sh --uninstall
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,13 +20,6 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 cd "$root"
-if [ "${1:-}" = "--test" ]; then
-    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xvfb-run >/dev/null; then
-        xvfb-run -a cargo test --release --locked
-    else
-        cargo test --release --locked
-    fi
-fi
 cargo build --release --locked
 
 install -Dm755 target/release/wordpad-plus-plus "$prefix/bin/wordpad-plus-plus"

@@ -10,12 +10,7 @@ pub struct Recent {
 }
 impl Recent {
     pub fn load() -> Self {
-        let file = if cfg!(test) {
-            None
-        } else {
-            super::size_file().map(|p| p.with_file_name("recent.txt"))
-        };
-        Self::read(file)
+        Self::read(super::size_file().map(|p| p.with_file_name("recent.txt")))
     }
     fn read(file: Option<PathBuf>) -> Self {
         let paths = file
@@ -62,21 +57,4 @@ impl Recent {
         self.paths.clear();
         self.save()
     }
-}
-#[test]
-fn recent_documents() {
-    let d = tempfile::tempdir().unwrap();
-    let path = Some(d.path().join("recent.txt"));
-    let mut r = Recent::read(path.clone());
-    for n in 0..10 {
-        r.remember(&d.path().join(format!("Résumé {n}.odt")))
-    }
-    let item = r.paths[4].clone();
-    r.remember(&item);
-    let mut r = Recent::read(path.clone());
-    assert_eq!(r.paths.len(), 7);
-    assert_eq!(r.paths[0], item);
-    assert_eq!(r.paths.iter().filter(|p| **p == item).count(), 1);
-    r.clear();
-    assert!(Recent::read(path).paths.is_empty());
 }

@@ -178,6 +178,8 @@ pub struct Inner {
     dark: Rc<Cell<bool>>,
     /// The width of the text, in pixels; pictures on the right use it.
     width: Rc<Cell<i32>>,
+    /// The page of a notebook, where tags can be clicked.
+    notes: Rc<Cell<bool>>,
     numbering: RefCell<Option<HashMap<i32, String>>>,
     tables: RefCell<Vec<Rc<TableBox>>>,
     changed: RefCell<Vec<Box<dyn Fn()>>>,
@@ -237,7 +239,7 @@ pub fn default_font() -> Font {
 impl Editor {
     /// Create an editor for a whole document.
     pub fn new(content: Content) -> Result<Self> {
-        let e = Self::build(false, Rc::new(Cell::new(1.)), Rc::default(), Rc::default());
+        let e = Self::build(false, Rc::new(Cell::new(1.)), Rc::default(), Rc::default(), Rc::default());
         e.focus.replace(Rc::downgrade(&e.0));
         let doc = match content {
             Content::Document(doc) => doc,
@@ -265,6 +267,7 @@ impl Editor {
             owner.zoom.clone(),
             owner.dark.clone(),
             owner.focus.clone(),
+            owner.notes.clone(),
         );
         let items: Vec<Item> = paragraphs.iter().cloned().map(Item::Para).collect();
         let mut it = e.buffer.start_iter();
@@ -276,6 +279,7 @@ impl Editor {
         zoom: Rc<Cell<f64>>,
         dark: Rc<Cell<bool>>,
         focus: Rc<RefCell<Weak<Inner>>>,
+        notes: Rc<Cell<bool>>,
     ) -> Self {
         let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
         buffer.set_enable_undo(false);
@@ -315,6 +319,7 @@ impl Editor {
             zoom,
             dark,
             width: Rc::new(Cell::new(600)),
+            notes,
             numbering: RefCell::default(),
             tables: RefCell::default(),
             changed: RefCell::default(),
@@ -744,15 +749,21 @@ impl Editor {
             }
         });
         self.view.add_controller(menu);
-        // Ctrl+click opens a link after confirmation.
+        // Ctrl+click opens a link after confirmation; a click can also be on a
+        // tag's box or a recording. Before the text gets it, which would
+        // move the caret there and take the click.
         let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = self.weak();
-        click.connect_pressed(move |g, _, x, y| {
+        click.connect_pressed(move |g, count, x, y| {
             let Some(e) = Editor::up(&w) else { return };
+            let view: &gtk::TextView = e.view.upcast_ref();
             if !g.current_event_state().contains(crate::linux::PRIMARY) {
+                if e.click_note(x, y, count) {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                }
                 return;
             }
-            let view: &gtk::TextView = e.view.upcast_ref();
             let (bx, by) =
                 view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
             if let Some(it) = view.iter_at_location(bx, by) {
@@ -1702,6 +1713,9 @@ impl Editor {
     }
     pub fn set_dark(&self, on: bool) {
         if self.dark.replace(on) != on {
+            // Drawings are shown again, for the new page color.
+            self.forget_floats();
+            self.schedule_floats();
             self.restyle();
         }
     }
@@ -2257,6 +2271,67 @@ impl Editor {
         }
         let label = from_buffer(&self.buffer.text(&s, &e, false));
         Some((s.offset(), e.offset(), label, url))
+    }
+    /// The paragraph a place is in, and where it starts.
+    fn paragraph_at(&self, at: &gtk::TextIter) -> (String, i32) {
+        let mut start = *at;
+        start.set_line_offset(0);
+        let mut end = start;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        (self.buffer.slice(&start, &end, true).to_string(), start.offset())
+    }
+    /// A click on a tag's check box checks it, or unchecks it; a double
+    /// click on a recording plays it.
+    fn click_note(&self, x: f64, y: f64, count: i32) -> bool {
+        let view: &gtk::TextView = self.view.upcast_ref();
+        let (bx, by) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        // The character under the pointer, not the nearest gap.
+        let Some((it, _)) = view.iter_at_position(bx, by) else { return false };
+        if count == 2 {
+            let file = self.font_at(&it).attachment.as_deref().and_then(crate::onenote_write::recording);
+            if let Some((name, data)) = &file {
+                crate::linux::window::play(view, name, data);
+            }
+            return file.is_some();
+        }
+        let (line, start) = self.paragraph_at(&it);
+        let at = (it.offset() - start) as usize;
+        if !self.notes.get() || !crate::note_tags::box_at(&line, at) {
+            return false;
+        }
+        let Some(new) = line.chars().nth(at).and_then(crate::note_tags::toggled) else { return false };
+        self.put(it.offset(), 1, &new.to_string());
+        true
+    }
+    /// Replaces a few characters, keeping their look and the selection.
+    pub fn put(&self, at: i32, drop: i32, new: &str) {
+        let (a, b) = self.selection();
+        let by = new.chars().count() as i32 - drop;
+        self.select(at, at + drop);
+        self.insert_text(new);
+        let moved = |v: i32| if v > at { (v + by).max(at) } else { v };
+        self.select(moved(a), moved(b));
+    }
+    /// Puts a tag on the paragraphs selected, or takes it off.
+    pub fn press_tag(&self, symbol: char) {
+        let (a, b) = self.selected_lines();
+        self.action(|| {
+            for n in (a..=b).rev() {
+                let Some(it) = self.buffer.iter_at_line(n) else { continue };
+                let (line, start) = self.paragraph_at(&it);
+                let (at, drop, new) = crate::note_tags::press(&line, symbol);
+                let caret = self.selection();
+                self.put(start + at as i32, drop as i32, &new);
+                // The caret stays with the text the tag went in front of.
+                if caret.0 == caret.1 && caret.0 == start && drop == 0 {
+                    let to = start + new.chars().count() as i32;
+                    self.select(to, to);
+                }
+            }
+        });
+        self.view.grab_focus();
     }
     pub fn link_at(&self, it: &gtk::TextIter) -> Option<String> {
         self.font_at(it).link
@@ -2898,30 +2973,4 @@ impl TableBox {
         }
         owner.refresh_anchor(&self.anchor);
     }
-}
-
-#[cfg(test)]
-pub fn cells_for_tests(e: &Editor) -> Vec<Editor> {
-    e.tables
-        .borrow()
-        .iter()
-        .filter(|t| !t.anchor.is_deleted())
-        .flat_map(|t| {
-            t.rows
-                .borrow()
-                .iter()
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-#[cfg(test)]
-pub fn table_offsets_for_tests(e: &Editor) -> Vec<i32> {
-    e.tables
-        .borrow()
-        .iter()
-        .filter(|t| !t.anchor.is_deleted())
-        .filter_map(|t| e.anchor_offset(t))
-        .collect()
 }

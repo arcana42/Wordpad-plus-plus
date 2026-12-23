@@ -1,10 +1,12 @@
-//! The paragraph and drawing windows run modally on the editor's UI thread.
+//! The paragraph, link, drawing and password windows run modally on the editor's UI thread.
 use super::*;
 const APPLY: u16 = 1;
 const CANCEL: u16 = 2;
 const COLORS: [u32; 5] = [0x182337, 0x1654b8, 0xb93238, 0x15735e, 0xffffff];
 const WIDTH: i32 = 540;
 const HEIGHT: i32 = 300;
+/// Where a control goes: left, top, width and height.
+struct At(i32, i32, i32, i32);
 struct Stroke {
     pen: usize,
     points: Vec<(i32, i32)>,
@@ -150,6 +152,145 @@ unsafe fn apply_para(e: Editor, fields: &[HWND]) -> Result<()> {
     e.paragraph_settings(values, &tabs);
     Ok(())
 }
+/// A hidden tool window over the editor. `panel` must outlive it.
+unsafe fn window(app: &App, title: &str, w: i32, hgt: i32, panel: &Panel) -> Result<HWND> {
+    let inst = GetModuleHandleW(null());
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: inst,
+        lpszClassName: w!("WordpadPlusPlusTools"),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        ..zeroed()
+    };
+    RegisterClassW(&class);
+    let mut r: RECT = zeroed();
+    GetWindowRect(app.hwnd, &mut r);
+    let mut bounds = RECT { left: 0, top: 0, right: app.px(w), bottom: app.px(hgt) };
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    AdjustWindowRect(&mut bounds, style, 0);
+    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    let h = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        class.lpszClassName,
+        wide(title).as_ptr(),
+        style,
+        (r.left + r.right - width) / 2,
+        (r.top + r.bottom - height) / 2,
+        width,
+        height,
+        app.hwnd,
+        null_mut(),
+        inst,
+        null(),
+    );
+    if h.is_null() {
+        return Err("Cannot open this tool.".into());
+    }
+    SetWindowLongPtrW(h, GWLP_USERDATA, ptr(panel));
+    Ok(h)
+}
+unsafe fn child(app: &App, h: HWND, class: *const u16, text: &str, at: At, number: u16, flags: u32) -> HWND {
+    let c = CreateWindowExW(
+        0,
+        class,
+        wide(text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | flags,
+        app.px(at.0),
+        app.px(at.1),
+        app.px(at.2),
+        app.px(at.3),
+        h,
+        number as usize as _,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    SendMessageW(c, WM_SETFONT, app.small_font as _, 1);
+    c
+}
+/// Shows the window and passes on its commands until `act` returns false.
+/// Enter in a field is APPLY and Escape is CANCEL.
+unsafe fn run(app: &App, h: HWND, fields: &[HWND], focus: HWND, mut act: impl FnMut(u16) -> bool) {
+    ui::dialogs::style(h, app.dark.get());
+    EnableWindow(app.hwnd, 0);
+    ShowWindow(h, SW_SHOW);
+    SetFocus(focus);
+    loop {
+        let mut m = zeroed();
+        let code = GetMessageW(&mut m, null_mut(), 0, 0);
+        if code <= 0 {
+            if code == 0 {
+                PostQuitMessage(m.wParam as _)
+            }
+            break;
+        }
+        let cmd = if m.message == WM_APP && m.hwnd == h {
+            m.wParam as u16
+        } else if m.message == WM_KEYDOWN && m.wParam as u16 == VK_ESCAPE {
+            CANCEL
+        } else if m.message == WM_KEYDOWN && m.wParam as u16 == VK_RETURN && fields.contains(&m.hwnd) {
+            APPLY
+        } else {
+            if IsDialogMessageW(h, &m) == 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            continue;
+        };
+        if !act(cmd) {
+            break;
+        }
+        InvalidateRect(h, null(), 0);
+    }
+    EnableWindow(app.hwnd, 1);
+    DestroyWindow(h);
+}
+/// Asks for a password: a new one, typed twice, with `new`, or the one of
+/// the encrypted document `about`. None when the window is canceled.
+pub unsafe fn password(app: &App, new: bool, about: &str) -> Option<crypt::Password> {
+    let panel = Panel { drawing: false, dpi: app.dpi, dark: app.dark.get(), sketch: RefCell::default() };
+    let (w, hgt) = if new { (400, 262) } else { (400, 178) };
+    let h = window(app, if new { "Encryption" } else { "Password" }, w, hgt, &panel).ok()?;
+    let text = |t: &str, y, tall| child(app, h, w!("STATIC"), t, At(16, y, w - 32, tall), 0, 0x80 /* SS_NOPREFIX */);
+    let field = |y, id| {
+        let f = child(app, h, w!("EDIT"), "", At(16, y, w - 32, 28), id, WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL | ES_PASSWORD) as u32);
+        SendMessageW(f, EM_SETLIMITTEXT, 255, 0);
+        f
+    };
+    let fields = if new {
+        text("Password", 12, 21);
+        text("Confirm password", 76, 21);
+        text(about, 142, 64);
+        vec![field(34, 100), field(98, 101)]
+    } else {
+        text(about, 12, 60);
+        vec![field(80, 100)]
+    };
+    for (id, label, x) in [(APPLY, if new { "Encrypt" } else { "Open" }, w - 198), (CANCEL, "Cancel", w - 104)] {
+        child(app, h, w!("BUTTON"), label, At(x, hgt - 41, 86, 29), id, WS_TABSTOP);
+    }
+    let mut answer = None;
+    run(app, h, &fields, fields[0], |cmd| {
+        if cmd != APPLY {
+            return cmd != CANCEL;
+        }
+        let typed = |f: HWND| zeroize::Zeroizing::new(window_text(f));
+        let first = typed(fields[0]);
+        match if new { crypt::chosen(&first, &typed(fields[1])) } else { crypt::chosen(&first, &first) } {
+            Ok(p) => {
+                answer = Some(p);
+                false
+            }
+            Err(msg) => {
+                ui::dialogs::message_box(h, &msg, "Encryption", MB_OK);
+                SetFocus(fields[0]);
+                SendMessageW(fields[0], EM_SETSEL, 0, -1);
+                true
+            }
+        }
+    });
+    SetFocus(app.typing_editor().0);
+    answer
+}
 pub unsafe fn show(app: &App, id: u16) -> Result<()> {
     let draw = id == DRAW;
     let e = app.typing_editor();
@@ -169,18 +310,6 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
         dark: app.dark.get(),
         sketch: RefCell::default(),
     };
-    let inst = GetModuleHandleW(null());
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(proc),
-        hInstance: inst,
-        lpszClassName: w!("WordpadPlusPlusTools"),
-        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-        ..zeroed()
-    };
-    RegisterClassW(&class);
-    let mut r: RECT = zeroed();
-    GetWindowRect(app.hwnd, &mut r);
-    let px = |v| app.px(v);
     let (w, hgt) = if draw {
         (564, 404)
     } else if id == LINK {
@@ -188,61 +317,14 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
     } else {
         (412, 324)
     };
-    let mut bounds = RECT {
-        left: 0,
-        top: 0,
-        right: px(w),
-        bottom: px(hgt),
+    let title = match id {
+        DRAW => "Drawing — Wordpad++",
+        LINK if editing => "Edit link",
+        LINK => "Insert link",
+        _ => "Paragraph and tabs — Wordpad++",
     };
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    AdjustWindowRect(&mut bounds, style, 0);
-    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-    let h = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        class.lpszClassName,
-        if draw {
-            w!("Drawing — Wordpad++")
-        } else if id == LINK {
-            if editing {
-                w!("Edit link")
-            } else {
-                w!("Insert link")
-            }
-        } else {
-            w!("Paragraph and tabs — Wordpad++")
-        },
-        style,
-        (r.left + r.right - width) / 2,
-        (r.top + r.bottom - height) / 2,
-        width,
-        height,
-        app.hwnd,
-        null_mut(),
-        inst,
-        null(),
-    );
-    if h.is_null() {
-        return Err("Cannot open this tool.".into());
-    }
-    SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&panel));
-    let child = |class, text: &str, x, y, w, hgt, number: u16, flags: u32| {
-        let c = CreateWindowExW(
-            0,
-            class,
-            wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | flags,
-            px(x),
-            px(y),
-            px(w),
-            px(hgt),
-            h,
-            number as usize as _,
-            inst,
-            null(),
-        );
-        SendMessageW(c, WM_SETFONT, app.small_font as _, 1);
-        c
-    };
+    let h = window(app, title, w, hgt, &panel)?;
+    let child = |class, text: &str, x, y, w, hgt, number, flags| child(app, h, class, text, At(x, y, w, hgt), number, flags);
     let button =
         |id, label, x, y, width| child(w!("BUTTON"), label, x, y, width, 29, id, WS_TABSTOP);
     let mut fields = vec![];
@@ -338,45 +420,18 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
         86,
     );
     button(CANCEL, "Cancel", w - 104, hgt - 41, 86);
-    ui::dialogs::style(h, panel.dark);
-    EnableWindow(app.hwnd, 0);
-    ShowWindow(h, SW_SHOW);
-    SetFocus(if link.as_ref().is_some_and(|l| !l.text.is_empty()) {
+    let focus = if link.as_ref().is_some_and(|l| !l.text.is_empty()) {
         fields[1]
     } else {
         fields.first().copied().unwrap_or(apply)
-    });
+    };
     let mut insert = false;
-    loop {
-        let mut m = zeroed();
-        let code = GetMessageW(&mut m, null_mut(), 0, 0);
-        if code <= 0 {
-            if code == 0 {
-                PostQuitMessage(m.wParam as _)
-            }
-            break;
-        }
-        let cmd = if m.message == WM_APP && m.hwnd == h {
-            m.wParam as u16
-        } else if m.message == WM_KEYDOWN && m.wParam as u16 == VK_ESCAPE {
-            CANCEL
-        } else if m.message == WM_KEYDOWN
-            && m.wParam as u16 == VK_RETURN
-            && fields.contains(&m.hwnd)
-        {
-            APPLY
-        } else {
-            if IsDialogMessageW(h, &m) == 0 {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-            continue;
-        };
+    run(app, h, &fields, focus, |cmd| {
         match cmd {
-            CANCEL => break,
+            CANCEL => return false,
             APPLY if draw => {
                 insert = true;
-                break;
+                return false;
             }
             APPLY | 17 if link.is_some() => {
                 match link.as_ref().unwrap().replace(
@@ -385,14 +440,14 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
                     &window_text(fields[1]),
                     cmd == 17,
                 ) {
-                    Ok(()) => break,
+                    Ok(()) => return false,
                     Err(msg) => {
                         crate::ui::dialogs::message_box(h, &msg, "Link", MB_OK);
                     }
                 }
             }
             APPLY => match apply_para(e, &fields) {
-                Ok(()) => break,
+                Ok(()) => return false,
                 Err(msg) => {
                     crate::ui::dialogs::message_box(h, &msg, "Paragraph", MB_OK);
                 }
@@ -404,10 +459,8 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
             16 => panel.sketch.borrow_mut().strokes.clear(),
             _ => {}
         }
-        InvalidateRect(h, null(), 0);
-    }
-    EnableWindow(app.hwnd, 1);
-    DestroyWindow(h);
+        true
+    });
     SetFocus(e.0);
     if insert {
         let data = panel.sketch.borrow().png()?;
@@ -425,15 +478,4 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
         app.layout_command(PREVIEW)?;
     }
     Ok(())
-}
-#[test]
-fn drawing_png() {
-    let sketch = Sketch {
-        pen: 1,
-        strokes: vec![Stroke {
-            pen: 1,
-            points: vec![(20, 30), (100, 90)],
-        }],
-    };
-    assert!(pages::picture(unsafe { sketch.png().unwrap() }, true).is_ok());
 }

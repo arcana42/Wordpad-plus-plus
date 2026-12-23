@@ -13,9 +13,12 @@ use std::path::Path;
 
 use md5::Digest;
 
+use crate::crypt::{Note, Password};
 use crate::files::Result;
+use crate::note_tags;
 use crate::odt::{Block, Font, Paragraph, Table};
 use crate::onenote::{Page, Section};
+pub use merge::{History, SectionFile, Sources};
 
 // ----- Revision store ---------------------------------------------------------
 
@@ -25,7 +28,7 @@ const FILE_FORMAT: &str = "109ADD3F-911B-49F5-A5D0-1791EDC8AED8";
 const STORE_HEADER: &str = "BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC";
 const STORE_FOOTER: &str = "71FBA722-0F79-4A0B-BB13-899256426B24";
 
-type Guid = [u8; 16];
+pub type Guid = [u8; 16];
 
 fn guid(text: &str) -> Guid {
     uuid::Uuid::parse_str(text).unwrap().to_bytes_le()
@@ -105,21 +108,32 @@ struct FileId {
     name_crc: u32,
 }
 impl FileId {
+    /// Gives a file this identity.
+    fn put(&self, data: &mut [u8]) {
+        data[FILE_GUID].copy_from_slice(&self.file);
+        data[ANCESTOR].copy_from_slice(&self.ancestor);
+        data[NAME_CRC].copy_from_slice(&self.name_crc.to_le_bytes());
+    }
     fn new(file: Guid) -> Self {
         Self { file, ancestor: [0; 16], name_crc: 0 }
     }
     /// A section named `name` (with its extension) in the folder of the
     /// table of contents `toc`.
     fn in_notebook(file: Guid, toc: Guid, name: &str) -> Self {
-        let mut bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.extend_from_slice(&[0, 0]);
-        Self { file, ancestor: toc, name_crc: crc32fast::hash(&bytes) }
+        Self { file, ancestor: toc, name_crc: name_crc(name) }
     }
+}
+fn name_crc(name: &str) -> u32 {
+    let mut bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.extend_from_slice(&[0, 0]);
+    crc32fast::hash(&bytes)
 }
 
 /// The bytes of a revision store file, written front to back. Lists are
 /// written after the data they point to; the header goes in last.
 struct Store {
+    /// Encrypts the property sets and files of a protected section.
+    note: Option<Note>,
     buf: Vec<u8>,
     next_list: u32,
     transactions: Vec<(u32, u32)>,
@@ -127,6 +141,7 @@ struct Store {
 impl Store {
     fn new() -> Self {
         Self {
+            note: None,
             buf: vec![0; 1024],
             next_list: 0x10,
             transactions: vec![],
@@ -179,8 +194,8 @@ impl Store {
             cb: (self.buf.len() - start) as u32,
         }
     }
-    /// Writes the transaction log and the header.
-    fn finish(mut self, file_type: &str, version: u32, root: Ref, id: &FileId) -> Vec<u8> {
+    /// The transaction log: every list with its node count.
+    fn log(&mut self) -> (Ref, u64) {
         // One transaction: every list with its node count, then a sentinel
         // holding the CRC of the log up to it.
         let mut log = vec![];
@@ -196,6 +211,11 @@ impl Store {
         let tlog = self.blob(&log);
         self.align();
         let length = self.buf.len() as u64;
+        (tlog, length)
+    }
+    /// Writes the transaction log and the header.
+    fn finish(mut self, file_type: &str, version: u32, root: Ref, id: &FileId) -> Vec<u8> {
+        let (tlog, length) = self.log();
         let mut h = Vec::with_capacity(1024);
         let fcr = |h: &mut Vec<u8>, r: Ref| {
             h.extend_from_slice(&r.stp.to_le_bytes());
@@ -241,6 +261,9 @@ impl Store {
         self.buf
     }
 }
+
+#[path = "onenote_merge.rs"]
+pub mod merge;
 
 // ----- Objects and properties --------------------------------------------
 
@@ -300,6 +323,20 @@ mod prop {
     pub const HIDDEN: u32 = 0x08001E16;
     pub const HYPERLINK: u32 = 0x08001E14;
     pub const LANGUAGE_ID: u32 = 0x14001C3B;
+    /// Tags, their definitions and what an attached recording is.
+    pub const NOTE_TAGS: u32 = 0x40003489;
+    pub const NOTE_TAG: u32 = 0x44000811;
+    pub const TAG_DEFINITION: u32 = 0x20003488;
+    pub const TAG_CREATED: u32 = 0x1400346E;
+    pub const TAG_COMPLETED: u32 = 0x1400346F;
+    pub const TAG_LABEL: u32 = 0x1C003468;
+    pub const TAG_SHAPE: u32 = 0x10003464;
+    pub const TAG_TYPE: u32 = 0x10003463;
+    pub const TAG_STATUS: u32 = 0x14003467;
+    pub const TAG_HIGHLIGHT: u32 = 0x14003465;
+    pub const TAG_TEXT_COLOR: u32 = 0x14003466;
+    pub const ITEM_STATUS: u32 = 0x10003470;
+    pub const RECORDING: u32 = 0x14001D24;
     pub const LIST_NODES: u32 = 0x24001C26;
     pub const NUMBER_LIST_FORMAT: u32 = 0x1C001C1A;
     pub const LIST_RESTART: u32 = 0x14001CB7;
@@ -345,6 +382,8 @@ mod jcid {
     pub const PARAGRAPH_STYLE: u32 = 0x0012004D;
     pub const EMBEDDED_FILE_CONTAINER: u32 = 0x00080036;
     pub const PICTURE_CONTAINER: u32 = 0x00080039;
+    pub const OUTLINE_GROUP: u32 = 0x00060019;
+    pub const TAG_DEFINITION: u32 = 0x00120043;
     /// The revision metadata OneNote keeps with each page revision.
     pub const REVISION_METADATA: u32 = 0x00020044;
     /// The page's version history context: its node and its metadata.
@@ -353,7 +392,7 @@ mod jcid {
     pub const READ_ONLY: u32 = 0x00100000;
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Value {
     Bool(bool),
     U8(u8),
@@ -367,6 +406,14 @@ enum Value {
     /// An array of context IDs (revisions of the same object space kept in
     /// their own context, such as a page's version history).
     Contexts(Vec<ExGuid>),
+    /// A property without a value.
+    Nothing,
+    Space(ExGuid),
+    Context(ExGuid),
+    /// Property sets inside this one: an array with the ID its items have,
+    /// or a single one.
+    Sets(u32, Vec<Vec<(u32, Value)>>),
+    Set(Vec<(u32, Value)>),
 }
 fn text(s: &str) -> Value {
     let mut v: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -377,12 +424,13 @@ fn float(v: f32) -> Value {
     Value::U32(v.to_bits())
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Object {
     oid: ExGuid,
     jcid: u32,
     props: Vec<(u32, Value)>,
     /// For file data objects: the data store entry and the extension.
-    file: Option<(Guid, String)>,
+    file: Option<(String, String)>,
 }
 
 /// The global ID table of one object group.
@@ -399,50 +447,84 @@ impl Table_ {
         }
     }
     fn compact(&self, e: ExGuid) -> u32 {
+        if e == ExGuid::NIL {
+            return 0;
+        }
         debug_assert!(e.n < 256);
         (e.n & 0xFF) | (self.index[&e.guid] << 8)
     }
 }
 
 /// An object's property set, as stored ([MS-ONESTORE] 2.6.1).
-fn prop_set(o: &Object, ids: &Table_) -> (Vec<u8>, bool, bool) {
-    let mut oids = vec![];
-    let mut osids = vec![];
-    let mut contexts = vec![];
-    let mut prids = vec![];
-    let mut data = vec![];
-    for (id, v) in &o.props {
-        let mut prid = *id;
-        match v {
-            Value::Bool(b) => {
-                if *b {
-                    prid |= 0x8000_0000;
+/// The object IDs at its start come first; returns where they end.
+fn prop_set(o: &Object, ids: &Table_) -> (Vec<u8>, usize, bool, bool) {
+    #[derive(Default)]
+    struct Streams {
+        oids: Vec<u32>,
+        osids: Vec<u32>,
+        contexts: Vec<u32>,
+    }
+    /// The properties' count, IDs and data; the IDs they refer to go to the
+    /// object's own streams, those of property sets inside included.
+    fn set(props: &[(u32, Value)], ids: &Table_, st: &mut Streams) -> Vec<u8> {
+        let mut prids = (props.len() as u16).to_le_bytes().to_vec();
+        let mut data = vec![];
+        let count = |data: &mut Vec<u8>, n: usize| data.extend_from_slice(&(n as u32).to_le_bytes());
+        for (id, v) in props {
+            let mut prid = *id;
+            match v {
+                Value::Nothing => {}
+                Value::Bool(b) => {
+                    if *b {
+                        prid |= 0x8000_0000;
+                    }
+                }
+                Value::U8(x) => data.push(*x),
+                Value::U16(x) => data.extend_from_slice(&x.to_le_bytes()),
+                Value::U32(x) => data.extend_from_slice(&x.to_le_bytes()),
+                Value::U64(x) => data.extend_from_slice(&x.to_le_bytes()),
+                Value::Bytes(b) => {
+                    count(&mut data, b.len());
+                    data.extend_from_slice(b);
+                }
+                Value::Object(e) => st.oids.push(ids.compact(*e)),
+                Value::Space(e) => st.osids.push(ids.compact(*e)),
+                Value::Context(e) => st.contexts.push(ids.compact(*e)),
+                Value::Objects(list) => {
+                    count(&mut data, list.len());
+                    st.oids.extend(list.iter().map(|e| ids.compact(*e)));
+                }
+                Value::Spaces(list) => {
+                    count(&mut data, list.len());
+                    st.osids.extend(list.iter().map(|e| ids.compact(*e)));
+                }
+                Value::Contexts(list) => {
+                    count(&mut data, list.len());
+                    st.contexts.extend(list.iter().map(|e| ids.compact(*e)));
+                }
+                Value::Sets(item, list) => {
+                    count(&mut data, list.len());
+                    if !list.is_empty() {
+                        data.extend_from_slice(&item.to_le_bytes());
+                    }
+                    for l in list {
+                        let bytes = set(l, ids, st);
+                        data.extend(bytes);
+                    }
+                }
+                Value::Set(l) => {
+                    let bytes = set(l, ids, st);
+                    data.extend(bytes);
                 }
             }
-            Value::U8(x) => data.push(*x),
-            Value::U16(x) => data.extend_from_slice(&x.to_le_bytes()),
-            Value::U32(x) => data.extend_from_slice(&x.to_le_bytes()),
-            Value::U64(x) => data.extend_from_slice(&x.to_le_bytes()),
-            Value::Bytes(b) => {
-                data.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                data.extend_from_slice(b);
-            }
-            Value::Object(e) => oids.push(ids.compact(*e)),
-            Value::Objects(list) => {
-                data.extend_from_slice(&(list.len() as u32).to_le_bytes());
-                oids.extend(list.iter().map(|e| ids.compact(*e)));
-            }
-            Value::Spaces(list) => {
-                data.extend_from_slice(&(list.len() as u32).to_le_bytes());
-                osids.extend(list.iter().map(|e| ids.compact(*e)));
-            }
-            Value::Contexts(list) => {
-                data.extend_from_slice(&(list.len() as u32).to_le_bytes());
-                contexts.extend(list.iter().map(|e| ids.compact(*e)));
-            }
+            prids.extend_from_slice(&prid.to_le_bytes());
         }
-        prids.push(prid);
+        prids.extend(data);
+        prids
     }
+    let mut st = Streams::default();
+    let body = set(&o.props, ids, &mut st);
+    let Streams { oids, osids, contexts } = st;
     let mut out = vec![];
     // The object space ID stream is there if there are object space or
     // context IDs; the context ID stream follows it ([MS-ONESTORE] 2.6.5).
@@ -464,17 +546,18 @@ fn prop_set(o: &Object, ids: &Table_) -> (Vec<u8>, bool, bool) {
             }
         }
     }
-    out.extend_from_slice(&(prids.len() as u16).to_le_bytes());
-    for p in &prids {
-        out.extend_from_slice(&p.to_le_bytes());
-    }
-    out.extend_from_slice(&data);
+    let clear = out.len();
+    out.extend_from_slice(&body);
     while out.len() % 8 != 0 {
         out.push(0);
     }
-    (out, !oids.is_empty(), !no_osids)
+    (out, clear, !oids.is_empty(), !no_osids)
 }
 
+/// How a file data object names its file in the section's file store.
+fn stored(g: &Guid) -> String {
+    format!("<ifndf>{}", guid_text(g))
+}
 fn string_buffer(s: &str, out: &mut Vec<u8>) {
     let units: Vec<u16> = s.encode_utf16().collect();
     out.extend_from_slice(&(units.len() as u32).to_le_bytes());
@@ -500,25 +583,35 @@ struct Space {
     revisions: Vec<Revision>,
 }
 
+/// The IDs a property set refers to.
+fn each_id(props: &[(u32, Value)], f: &mut impl FnMut(&ExGuid)) {
+    for (_, v) in props {
+        match v {
+            Value::Object(e) | Value::Space(e) | Value::Context(e) => f(e),
+            Value::Objects(l) | Value::Spaces(l) | Value::Contexts(l) => l.iter().for_each(&mut *f),
+            Value::Sets(_, l) => l.iter().for_each(|p| each_id(p, f)),
+            Value::Set(p) => each_id(p, f),
+            _ => {}
+        }
+    }
+}
 /// The GUIDs a revision's objects use.
 fn id_table(rev: &Revision) -> Table_ {
     let mut t = Table_::default();
     for o in &rev.objects {
         t.add(o.oid.guid);
-        for (_, v) in &o.props {
-            match v {
-                Value::Object(e) => t.add(e.guid),
-                Value::Objects(l) | Value::Spaces(l) | Value::Contexts(l) => l.iter().for_each(|e| t.add(e.guid)),
-                _ => {}
+        each_id(&o.props, &mut |e| {
+            if *e != ExGuid::NIL {
+                t.add(e.guid)
             }
-        }
+        });
     }
     t
 }
 
 /// The nodes of a revision in the current format: its objects in an object
 /// group, then its roots.
-fn revision_nodes(store: &mut Store, rev: &Revision) -> Vec<Node> {
+fn revision_nodes(store: &mut Store, rev: &Revision, first: bool) -> Result<Vec<Node>> {
     let ids = id_table(rev);
     let group = ExGuid { guid: new_guid(), n: 0 };
     let mut nodes = vec![];
@@ -541,19 +634,25 @@ fn revision_nodes(store: &mut Store, rev: &Revision) -> Vec<Node> {
             let mut b = ids.compact(o.oid).to_le_bytes().to_vec();
             b.extend_from_slice(&o.jcid.to_le_bytes());
             b.push(1);
-            string_buffer(&format!("<ifndf>{}", guid_text(data)), &mut b);
+            string_buffer(data, &mut b);
             string_buffer(ext, &mut b);
             nodes.push(node(0x072, b));
             continue;
         }
-        let (set, has_oids, has_osids) = prop_set(o, &ids);
-        let at = store.blob(&set);
+        let (set, clear, has_oids, has_osids) = prop_set(o, &ids);
+        let sealed = store.note.as_ref().map(|n| n.seal_set(&set, clear)).transpose()?;
+        let at = store.blob(sealed.as_ref().unwrap_or(&set));
         let mut b = ids.compact(o.oid).to_le_bytes().to_vec();
         b.extend_from_slice(&o.jcid.to_le_bytes());
         b.push(has_oids as u8 | (has_osids as u8) << 1);
         b.push(1);
         if o.jcid & jcid::READ_ONLY != 0 {
-            b.extend_from_slice(&md5::Md5::digest(&set));
+            // OneNote's own checksums don't match the contents either; a
+            // protected section's say nothing about them.
+            match &sealed {
+                Some(_) => b.extend_from_slice(&new_guid()),
+                None => b.extend_from_slice(&md5::Md5::digest(&set)),
+            }
             nodes.push(data_node(0x0C4, at, b));
         } else {
             nodes.push(data_node(0x0A4, at, b));
@@ -566,13 +665,19 @@ fn revision_nodes(store: &mut Store, rev: &Revision) -> Vec<Node> {
     ExGuid { guid: new_guid(), n: 1 }.bytes(&mut b);
     ExGuid::NIL.bytes(&mut b);
     b.extend_from_slice(&1u32.to_le_bytes()); // default content
-    b.extend_from_slice(&0u16.to_le_bytes());
+    // 2: the property sets are encrypted.
+    b.extend_from_slice(&if store.note.is_some() { 2u16 } else { 0 }.to_le_bytes());
     match rev.context {
         Some(ctx) => {
             ctx.bytes(&mut b);
             out.push(node(0x01F, b));
         }
         None => out.push(node(0x01E, b)),
+    }
+    // The key comes second in an object space's first revision.
+    if let Some(block) = store.note.as_ref().filter(|_| first).map(|n| n.block.clone()) {
+        let at = store.blob(&block);
+        out.push(data_node(0x07C, at, vec![]));
     }
     let mut b = vec![];
     group.bytes(&mut b);
@@ -593,7 +698,7 @@ fn revision_nodes(store: &mut Store, rev: &Revision) -> Vec<Node> {
         out.push(node(0x05A, b));
     }
     out.push(node(0x01C, vec![]));
-    out
+    Ok(out)
 }
 
 /// The nodes of a revision in the older format tables of contents use.
@@ -620,7 +725,7 @@ fn legacy_revision_nodes(store: &mut Store, rev: &Revision) -> Vec<Node> {
     ExGuid { guid: new_guid(), n: 1 }.bytes(&mut b);
     out.push(node(0x08C, b));
     for o in &rev.objects {
-        let (set, has_oids, has_osids) = prop_set(o, &ids);
+        let (set, _, has_oids, has_osids) = prop_set(o, &ids);
         let at = store.blob(&set);
         let mut b = ids.compact(o.oid).to_le_bytes().to_vec();
         // jci 1 (property set), odcs 0, then the reference flags.
@@ -659,6 +764,23 @@ fn mso_crc32(data: &[u8]) -> u32 {
     crc
 }
 
+/// Writes a picture or attached file to the store, protected if the section
+/// is.
+fn stored_file(store: &mut Store, data: &[u8]) -> Result<Ref> {
+    let sealed = store.note.as_ref().map(|n| n.seal_file(data)).transpose()?;
+    let data = sealed.as_deref().unwrap_or(data);
+    let mut blob = guid(STORE_HEADER).to_vec();
+    blob.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    blob.extend_from_slice(data);
+    while !blob.len().is_multiple_of(8) {
+        blob.push(0);
+    }
+    blob.extend_from_slice(&guid(STORE_FOOTER));
+    Ok(store.blob(&blob))
+}
+
 /// Writes object spaces and stored files into a complete file.
 fn write_store(
     file_type: &str,
@@ -667,8 +789,10 @@ fn write_store(
     files: &[(Guid, Vec<u8>)],
     legacy: bool,
     id: &FileId,
-) -> Vec<u8> {
+    password: Option<&Password>,
+) -> Result<Vec<u8>> {
     let mut store = Store::new();
+    store.note = password.map(Note::new).transpose()?;
     let mut root = vec![];
     let mut b = vec![];
     spaces[0].gosid.bytes(&mut b);
@@ -679,11 +803,11 @@ fn write_store(
         s.gosid.bytes(&mut b);
         b.extend_from_slice(&0u32.to_le_bytes());
         revisions.push(node(0x014, b));
-        for r in &s.revisions {
+        for (i, r) in s.revisions.iter().enumerate() {
             let rev = if legacy {
                 legacy_revision_nodes(&mut store, r)
             } else {
-                revision_nodes(&mut store, r)
+                revision_nodes(&mut store, r, i == 0)?
             };
             revisions.extend(rev);
         }
@@ -696,23 +820,14 @@ fn write_store(
     if !files.is_empty() {
         let mut entries = vec![];
         for (id, data) in files {
-            let mut blob = guid(STORE_HEADER).to_vec();
-            blob.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            blob.extend_from_slice(&0u32.to_le_bytes());
-            blob.extend_from_slice(&0u64.to_le_bytes());
-            blob.extend_from_slice(data);
-            while !blob.len().is_multiple_of(8) {
-                blob.push(0);
-            }
-            blob.extend_from_slice(&guid(STORE_FOOTER));
-            let at = store.blob(&blob);
+            let at = stored_file(&mut store, data)?;
             entries.push(data_node(0x094, at, id.to_vec()));
         }
         let list = store.list(&entries);
         root.push(list_node(0x090, list, vec![]));
     }
     let root = store.list(&root);
-    store.finish(file_type, version, root, id)
+    Ok(store.finish(file_type, version, root, id))
 }
 
 // ----- Pages as OneNote objects --------------------------------------------
@@ -748,6 +863,42 @@ fn indents() -> Value {
     Value::Bytes(b)
 }
 
+/// A paragraph's alignment and spacing, which is in half inches.
+fn paragraph_props(l: &crate::odt::Layout) -> [(u32, Value); 3] {
+    [
+        (prop::PARAGRAPH_ALIGNMENT, Value::U8(match l.align { 2 => 1, 3 => 2, _ => 0 })),
+        (prop::SPACE_BEFORE, float(l.before as f32 / 720.)),
+        (prop::SPACE_AFTER, float(l.after as f32 / 720.)),
+    ]
+}
+/// Microsoft OneNote refuses a page whose Unicode text does not end in a
+/// null; like OneNote, plain ASCII text is stored as 8-bit text.
+fn text_props(t: &str) -> Vec<(u32, Value)> {
+    if t.is_ascii() {
+        vec![(prop::TEXT_EXTENDED_ASCII, Value::Bytes(t.as_bytes().to_vec())), (prop::TEXT_IS_ASCII, Value::Bool(true))]
+    } else {
+        vec![(prop::RICH_TEXT_UNICODE, text(t))]
+    }
+}
+/// A picture's size as it is shown, in half inches.
+fn picture_size(pic: &crate::layout::Picture) -> [(u32, Value); 5] {
+    let (w, h) = (pic.width.max(60) as f32 / 720., pic.height.max(60) as f32 / 720.);
+    [
+        (prop::PICTURE_WIDTH, float(w)),
+        (prop::PICTURE_HEIGHT, float(h)),
+        (prop::LAYOUT_MAX_WIDTH, float(w)),
+        (prop::LAYOUT_MAX_HEIGHT, float(h)),
+        (prop::LAYOUT_SIZE_SET_BY_USER, Value::Bool(true)),
+    ]
+}
+/// Against the right margin of the outline ([MS-ONE] 2.3.2).
+const AT_RIGHT: [(u32, Value); 2] = [(prop::LAYOUT_ALIGNMENT_IN_PARENT, Value::U32(3)), (prop::LAYOUT_ALIGNMENT_SELF, Value::U32(3))];
+/// A place on the page, measured like the title, which is at the top left of
+/// the page's text.
+fn offsets((x, y): (i32, i32)) -> [(u32, Value); 2] {
+    [(prop::OFFSET_HORIZ, float((x + TEXT_LEFT) as f32 / 720.)), (prop::OFFSET_VERT, float(y.max(0) as f32 / 720.))]
+}
+
 /// Builds one page's objects.
 struct PageWriter {
     ids: Ids,
@@ -756,6 +907,39 @@ struct PageWriter {
     author: ExGuid,
     styles: HashMap<String, ExGuid>,
     now: u32,
+}
+/// What a paragraph is made of in OneNote, each in an outline element.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Text(&'a Paragraph),
+    Picture(&'a crate::layout::Picture),
+    File(&'a Font),
+    Table(&'a Table),
+}
+/// A paragraph's parts: pictures and attached files, then its text, then
+/// pictures placed after the text.
+fn parts(p: &Paragraph) -> Vec<Part<'_>> {
+    let pictures = |trailing: bool| {
+        let shown = move |(i, pic): &(usize, &crate::layout::Picture)| crate::layout::trails(p, *i) == trailing && pic.at.is_none();
+        p.extra.images.iter().enumerate().filter(shown).map(|i| Part::Picture(i.1))
+    };
+    let mut out: Vec<Part> = pictures(false).collect();
+    out.extend(p.extra.nested.as_deref().map(Part::Table));
+    out.extend(p.runs.iter().filter(|r| r.0.attachment.is_some()).map(|r| Part::File(&r.0)));
+    let has_text = p.runs.iter().any(|(f, t)| f.attachment.is_none() && !t.is_empty());
+    // A paragraph that only held placed pictures adds no empty line: they
+    // are on the page itself.
+    let only_placed = !p.extra.images.is_empty() && p.extra.images.iter().all(|p| p.at.is_some());
+    if has_text || (out.is_empty() && !only_placed) {
+        out.push(Part::Text(p));
+    }
+    out.extend(pictures(true));
+    out
+}
+/// How deep a paragraph is in its outline.
+fn depth(p: &Paragraph) -> i32 {
+    let list_indent = if p.layout.list > 0 { 360 } else { 0 };
+    ((p.layout.left - list_indent).max(0) / 360).min(8)
 }
 impl PageWriter {
     fn new() -> Self {
@@ -792,13 +976,9 @@ impl PageWriter {
     }
     fn paragraph_style(&mut self, name: &str, p: Option<&Paragraph>) -> ExGuid {
         let (align, before, after) = p.map_or((1, 0, 0), |p| (p.layout.align, p.layout.before, p.layout.after));
-        let mut props = vec![
-            (prop::PARAGRAPH_STYLE_ID, text(name)),
-            (prop::PARAGRAPH_ALIGNMENT, Value::U8(match align { 2 => 1, 3 => 2, _ => 0 })),
-        ];
-        // Spacing is in half-inch units.
-        props.push((prop::SPACE_BEFORE, float(before as f32 / 720.)));
-        props.push((prop::SPACE_AFTER, float(after as f32 / 720.)));
+        let layout = p.map(|p| p.layout.clone()).unwrap_or_default();
+        let mut props = vec![(prop::PARAGRAPH_STYLE_ID, text(name))];
+        props.extend(paragraph_props(&layout));
         if name == "PageTitle" {
             props.push((prop::FONT, text("Calibri Light")));
             props.push((prop::FONT_SIZE, Value::U16(40)));
@@ -840,6 +1020,51 @@ impl PageWriter {
     /// A rich text object for a run list. Links become OneNote's hidden
     /// HYPERLINK field followed by the visible text.
     fn rich_text(&mut self, runs: &[(Font, String)], style: ExGuid, title: bool) -> ExGuid {
+        // Symbols in front of the text are OneNote's tags.
+        let (tags, runs) = if title { (vec![], runs.to_vec()) } else { note_tags::take(runs, &[]) };
+        let id = self.plain_text(&runs, style, title);
+        if !tags.is_empty() {
+            let tags = tags.into_iter().filter_map(|t| self.tag(t)).collect();
+            // The definitions come after the text they are on.
+            if let Some(o) = self.objects.iter_mut().rev().find(|o| o.oid == id) {
+                o.props.push((prop::NOTE_TAGS, Value::Sets(prop::NOTE_TAG, tags)));
+            }
+        }
+        id
+    }
+    /// A tag for a symbol, with its definition.
+    fn tag(&mut self, symbol: char) -> Option<Vec<(u32, Value)>> {
+        let (shape, label, number) = note_tags::new_tag(symbol)?;
+        let definition = self.definition(shape, label, number);
+        let done = symbol == note_tags::DONE;
+        let mut set = vec![(prop::TAG_DEFINITION, Value::Object(definition)), (prop::TAG_CREATED, Value::U32(self.now))];
+        if done {
+            set.push((prop::TAG_COMPLETED, Value::U32(self.now)));
+        }
+        set.push((prop::ITEM_STATUS, Value::U16(done as u16)));
+        Some(set)
+    }
+    fn definition(&mut self, shape: u16, label: &str, number: u16) -> ExGuid {
+        let key = format!("t:{shape}:{label}");
+        if let Some(id) = self.styles.get(&key) {
+            return *id;
+        }
+        let id = self.add(
+            jcid::TAG_DEFINITION,
+            vec![
+                (prop::TAG_TYPE, Value::U16(number)),
+                (prop::TAG_SHAPE, Value::U16(shape)),
+                (prop::TAG_HIGHLIGHT, Value::U32(colorref(None))),
+                (prop::TAG_TEXT_COLOR, Value::U32(colorref(None))),
+                // It has a name and an icon.
+                (prop::TAG_STATUS, Value::U32(9)),
+                (prop::TAG_LABEL, text(label)),
+            ],
+        );
+        self.styles.insert(key, id);
+        id
+    }
+    fn plain_text(&mut self, runs: &[(Font, String)], style: ExGuid, title: bool) -> ExGuid {
         let mut text_all = String::new();
         let mut bounds = vec![];
         let mut formats = vec![];
@@ -870,14 +1095,7 @@ impl PageWriter {
             (prop::PARAGRAPH_STYLE, Value::Object(style)),
             (prop::TEXT_LANG, Value::U16(1033)),
         ];
-        // Microsoft OneNote refuses a page whose Unicode text does not end
-        // in a null; like OneNote, plain ASCII text is stored as 8-bit text.
-        if text_all.is_ascii() {
-            props.push((prop::TEXT_EXTENDED_ASCII, Value::Bytes(text_all.as_bytes().to_vec())));
-            props.push((prop::TEXT_IS_ASCII, Value::Bool(true)));
-        } else {
-            props.push((prop::RICH_TEXT_UNICODE, text(&text_all)));
-        }
+        props.extend(text_props(&text_all));
         if title {
             props.push((prop::IS_TITLE_TEXT, Value::Bool(true)));
         }
@@ -951,30 +1169,18 @@ impl PageWriter {
             oid: container,
             jcid: jcid::PICTURE_CONTAINER,
             props: vec![],
-            file: Some((store, ext.to_owned())),
+            file: Some((stored(&store), ext.to_owned())),
         });
-        let (w, h) = (pic.width.max(60) as f32 / 720., pic.height.max(60) as f32 / 720.);
-        let mut props = vec![
-            (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
-            (prop::PICTURE_CONTAINER, Value::Object(container)),
-            (prop::PICTURE_WIDTH, float(w)),
-            (prop::PICTURE_HEIGHT, float(h)),
-            (prop::LAYOUT_MAX_WIDTH, float(w)),
-            (prop::LAYOUT_MAX_HEIGHT, float(h)),
-            (prop::LAYOUT_SIZE_SET_BY_USER, Value::Bool(true)),
-        ];
+        let mut props = vec![(prop::LAST_MODIFIED_TIME, Value::U32(self.now)), (prop::PICTURE_CONTAINER, Value::Object(container))];
+        props.extend(picture_size(pic));
         // A picture moved to the right is aligned right in its outline
         // ([MS-ONE] 2.3.2: horizontal alignment 3, against the right margin).
         if pic.right && pic.at.is_none() {
-            props.push((prop::LAYOUT_ALIGNMENT_IN_PARENT, Value::U32(3)));
-            props.push((prop::LAYOUT_ALIGNMENT_SELF, Value::U32(3)));
+            props.extend(AT_RIGHT);
         }
         // A picture placed freely sits on the page at its offset, measured
         // like the title, which is at the top left of the page's text.
-        if let Some((x, y)) = pic.at {
-            props.push((prop::OFFSET_HORIZ, float((x + TEXT_LEFT) as f32 / 720.)));
-            props.push((prop::OFFSET_VERT, float(y.max(0) as f32 / 720.)));
-        }
+        props.extend(pic.at.into_iter().flat_map(offsets));
         Some(self.add(jcid::IMAGE, props))
     }
     fn attachment(&mut self, f: &Font) -> Option<ExGuid> {
@@ -992,7 +1198,7 @@ impl PageWriter {
             oid: container,
             jcid: jcid::EMBEDDED_FILE_CONTAINER,
             props: vec![],
-            file: Some((store, ext)),
+            file: Some((stored(&store), ext)),
         });
         // OneNote draws an attached file with the icon stored with it, and
         // shows a broken one when there is none: give it a document icon.
@@ -1003,106 +1209,98 @@ impl PageWriter {
             oid: icon,
             jcid: jcid::PICTURE_CONTAINER,
             props: vec![],
-            file: Some((icon_store, ".png".into())),
+            file: Some((stored(&icon_store), ".png".into())),
         });
         // 32 pixels, in half inches.
         let size = 32.0 / 48.0;
-        Some(self.add(
-            jcid::EMBEDDED_FILE,
+        let mut props = vec![
+            (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
+            (prop::EMBEDDED_FILE_CONTAINER, Value::Object(container)),
+            (prop::PICTURE_WIDTH, float(size)),
+            (prop::PICTURE_HEIGHT, float(size)),
+            (prop::PICTURE_CONTAINER, Value::Object(icon)),
+            (prop::EMBEDDED_FILE_NAME, text(&name)),
+            (prop::SOURCE_FILEPATH, text(&name)),
+        ];
+        // Sound and video are recordings to OneNote, which plays them.
+        if let Some(video) = crate::files::recording(&name) {
+            props.push((prop::RECORDING, Value::U32(1 + video as u32)));
+        }
+        Some(self.add(jcid::EMBEDDED_FILE, props))
+    }
+    /// The outline elements for a paragraph's parts.
+    fn paragraph(&mut self, p: &Paragraph) -> Vec<(ExGuid, Option<(u16, u16)>)> {
+        parts(p).into_iter().filter_map(|part| self.part(part)).collect()
+    }
+    /// The outline element for a part; for text, the text itself and its
+    /// list, for `wrap`.
+    fn part(&mut self, part: Part) -> Option<(ExGuid, Option<(u16, u16)>)> {
+        let id = match part {
+            Part::Text(p) => {
+                let style = self.paragraph_style("p", Some(p));
+                let list = (p.layout.list > 0).then_some((p.layout.list, p.layout.list_start));
+                return Some((self.rich_text(&p.runs, style, false), list));
+            }
+            Part::Picture(pic) => self.picture(pic)?,
+            Part::File(f) => self.attachment(f)?,
+            Part::Table(t) => self.table(t),
+        };
+        Some((self.element(vec![id], vec![], None), None))
+    }
+    /// The page's title, an outline of its own.
+    fn title(&mut self, title: &str) -> ExGuid {
+        let style = self.paragraph_style("PageTitle", None);
+        let font = Font { face: "Calibri Light".into(), size: 400, ..Default::default() };
+        let text = self.rich_text(&[(font, title.to_owned())], style, true);
+        let element = self.element(vec![text], vec![], None);
+        let outline = self.outline(vec![element], true, None);
+        self.add(
+            jcid::TITLE,
             vec![
                 (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
-                (prop::EMBEDDED_FILE_CONTAINER, Value::Object(container)),
-                (prop::PICTURE_WIDTH, float(size)),
-                (prop::PICTURE_HEIGHT, float(size)),
-                (prop::PICTURE_CONTAINER, Value::Object(icon)),
-                (prop::EMBEDDED_FILE_NAME, text(&name)),
-                (prop::SOURCE_FILEPATH, text(&name)),
+                (prop::OFFSET_HORIZ, float(0.0)),
+                (prop::OFFSET_VERT, float(0.0)),
+                (prop::LAYOUT_ALIGNMENT_IN_PARENT, Value::U32(589836)),
+                (prop::LAYOUT_ALIGNMENT_SELF, Value::U32(0)),
+                (0x14001CF1, Value::U32(0)),
+                (prop::ELEMENT_CHILD_NODES, Value::Objects(vec![outline])),
             ],
-        ))
+        )
     }
-    /// The outline elements for a paragraph: pictures and attached files,
-    /// then its text, then pictures placed after the text.
-    fn paragraph(&mut self, p: &Paragraph) -> Vec<(ExGuid, Option<(u16, u16)>)> {
-        let mut out = vec![];
-        for (i, pic) in p.extra.images.iter().enumerate() {
-            if crate::layout::trails(p, i) || pic.at.is_some() {
-                continue;
-            }
-            if let Some(img) = self.picture(pic) {
-                out.push((self.element(vec![img], vec![], None), None));
-            }
-        }
-        if let Some(t) = &p.extra.nested {
-            let table = self.table(t);
-            out.push((self.element(vec![table], vec![], None), None));
-        }
-        for (f, _) in &p.runs {
-            if f.attachment.is_some() {
-                if let Some(file) = self.attachment(f) {
-                    out.push((self.element(vec![file], vec![], None), None));
+    fn row(&mut self, row: &[Vec<Paragraph>], widths: &[f32]) -> ExGuid {
+        let mut cells = vec![];
+        for (i, width) in widths.iter().enumerate() {
+            let blank = vec![Paragraph::default()];
+            let cell = row.get(i).filter(|c| !c.is_empty()).unwrap_or(&blank);
+            let mut elements = vec![];
+            for p in cell {
+                for (id, list) in self.paragraph(p) {
+                    elements.push(self.wrap(id, list, vec![]));
                 }
             }
-        }
-        let has_text = p.runs.iter().any(|(f, t)| f.attachment.is_none() && !t.is_empty());
-        // A paragraph that only held placed pictures adds no empty line:
-        // they are on the page itself.
-        let only_placed = !p.extra.images.is_empty() && p.extra.images.iter().all(|p| p.at.is_some());
-        if has_text || (out.is_empty() && !only_placed) {
-            let style = self.paragraph_style("p", Some(p));
-            let rt = self.rich_text(&p.runs, style, false);
-            let list = (p.layout.list > 0).then_some((p.layout.list, p.layout.list_start));
-            out.push((rt, list));
-        }
-        for (i, pic) in p.extra.images.iter().enumerate() {
-            if !crate::layout::trails(p, i) || pic.at.is_some() {
-                continue;
+            let mut props = vec![
+                (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
+                (prop::ELEMENT_CHILD_NODES, Value::Objects(elements)),
+                (prop::INDENT_DISTANCE, indents()),
+                (prop::LAYOUT_MAX_WIDTH, float(*width)),
+            ];
+            if let Some(fill) = cell.first().and_then(|p| p.layout.cell_fill) {
+                props.push((prop::CELL_BACKGROUND, Value::U32(colorref(Some(fill)))));
             }
-            if let Some(img) = self.picture(pic) {
-                out.push((self.element(vec![img], vec![], None), None));
-            }
+            cells.push(self.add(jcid::TABLE_CELL, props));
         }
-        out
+        self.add(
+            jcid::TABLE_ROW,
+            vec![
+                (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
+                (prop::ELEMENT_CHILD_NODES, Value::Objects(cells)),
+            ],
+        )
     }
     fn table(&mut self, t: &Table) -> ExGuid {
         let columns = t.rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        let widths: Vec<f32> = (0..columns)
-            .map(|i| t.widths.get(i).map_or(1.5, |w| *w as f32 / 720.).max(0.3))
-            .collect();
-        let mut rows = vec![];
-        for row in &t.rows {
-            let mut cells = vec![];
-            for i in 0..columns {
-                let blank = vec![Paragraph::default()];
-                let cell = row.get(i).filter(|c| !c.is_empty()).unwrap_or(&blank);
-                let mut elements = vec![];
-                for p in cell {
-                    for (id, list) in self.paragraph(p) {
-                        elements.push(self.wrap(id, list, vec![]));
-                    }
-                }
-                let mut props = vec![
-                    (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
-                    (prop::ELEMENT_CHILD_NODES, Value::Objects(elements)),
-                    (prop::INDENT_DISTANCE, indents()),
-                    (prop::LAYOUT_MAX_WIDTH, float(widths[i])),
-                ];
-                if let Some(fill) = cell.first().and_then(|p| p.layout.cell_fill) {
-                    props.push((prop::CELL_BACKGROUND, Value::U32(colorref(Some(fill)))));
-                }
-                cells.push(self.add(jcid::TABLE_CELL, props));
-            }
-            rows.push(self.add(
-                jcid::TABLE_ROW,
-                vec![
-                    (prop::LAST_MODIFIED_TIME, Value::U32(self.now)),
-                    (prop::ELEMENT_CHILD_NODES, Value::Objects(cells)),
-                ],
-            ));
-        }
-        let mut col_widths = vec![columns as u8];
-        for w in &widths {
-            col_widths.extend_from_slice(&w.to_le_bytes());
-        }
+        let widths = column_widths(t, columns);
+        let rows: Vec<ExGuid> = t.rows.iter().map(|row| self.row(row, &widths)).collect();
         let mut locked = vec![columns as u8];
         locked.extend(std::iter::repeat_n(0, columns.div_ceil(8)));
         self.add(
@@ -1112,7 +1310,7 @@ impl PageWriter {
                 (prop::ROW_COUNT, Value::U32(rows.len() as u32)),
                 (prop::COLUMN_COUNT, Value::U32(columns as u32)),
                 (prop::ELEMENT_CHILD_NODES, Value::Objects(rows)),
-                (prop::COLUMN_WIDTHS, Value::Bytes(col_widths)),
+                (prop::COLUMN_WIDTHS, width_bytes(&widths)),
                 (prop::COLUMNS_LOCKED, Value::Bytes(locked)),
                 (prop::BORDERS_VISIBLE, Value::Bool(true)),
             ],
@@ -1162,13 +1360,9 @@ impl PageWriter {
                 (prop::LAYOUT_MAX_WIDTH, float(12.0)),
             ]);
         } else {
-            let (x, y) = at.unwrap_or((0, 1800));
-            props.extend([
-                (prop::LAYOUT_MAX_WIDTH, float(if at.is_some() { AREA_WIDTH } else { 13.0 })),
-                (prop::OFFSET_HORIZ, float((x as f32 + TEXT_LEFT as f32) / 720.)),
-                (prop::OFFSET_VERT, float(y as f32 / 720.)),
-                (prop::LAYOUT_ALIGNMENT_SELF, Value::U32(9)),
-            ]);
+            props.push((prop::LAYOUT_MAX_WIDTH, float(if at.is_some() { AREA_WIDTH } else { 13.0 })));
+            props.extend(offsets(at.unwrap_or((0, 1800))));
+            props.push((prop::LAYOUT_ALIGNMENT_SELF, Value::U32(9)));
         }
         self.add(jcid::OUTLINE, props)
     }
@@ -1194,11 +1388,7 @@ fn body_elements<'a>(w: &mut PageWriter, blocks: impl IntoIterator<Item = &'a Bl
     };
     for b in blocks {
         let (depth, parts) = match b {
-            Block::Para(p) => {
-                let list_indent = if p.layout.list > 0 { 360 } else { 0 };
-                let depth = ((p.layout.left - list_indent).max(0) / 360).min(8);
-                (depth, w.paragraph(p))
-            }
+            Block::Para(p) => (depth(p), w.paragraph(p)),
             Block::Table(t) => {
                 let table = w.table(t);
                 (0, vec![(w.element(vec![table], vec![], None), None)])
@@ -1218,6 +1408,15 @@ fn body_elements<'a>(w: &mut PageWriter, blocks: impl IntoIterator<Item = &'a Bl
     top
 }
 
+/// A table's column widths in half inches.
+fn column_widths(t: &Table, columns: usize) -> Vec<f32> {
+    (0..columns).map(|i| t.widths.get(i).map_or(1.5, |w| *w as f32 / 720.).max(0.3)).collect()
+}
+fn width_bytes(widths: &[f32]) -> Value {
+    let mut out = vec![widths.len() as u8];
+    out.extend(widths.iter().flat_map(|w| w.to_le_bytes()));
+    Value::Bytes(out)
+}
 fn plain(p: &Paragraph) -> String {
     p.runs.iter().map(|r| r.1.as_str()).collect()
 }
@@ -1325,25 +1524,7 @@ const AREA_WIDTH: f32 = 8.0;
 fn write_page(page: &Page) -> WrittenPage {
     let mut w = PageWriter::new();
     let (title, body) = page_body(page);
-    let title_style = w.paragraph_style("PageTitle", None);
-    let title_font = Font {
-        face: "Calibri Light".into(),
-        size: 400,
-        ..Default::default()
-    };
-    let title_text = w.rich_text(&[(title_font, title.clone())], title_style, true);
-    let title_element = w.element(vec![title_text], vec![], None);
-    let title_outline = w.outline(vec![title_element], true, None);
-    let mut title_props = vec![
-        (prop::LAST_MODIFIED_TIME, Value::U32(w.now)),
-        (prop::OFFSET_HORIZ, float(0.0)),
-        (prop::OFFSET_VERT, float(0.0)),
-        (prop::LAYOUT_ALIGNMENT_IN_PARENT, Value::U32(589836)),
-        (prop::LAYOUT_ALIGNMENT_SELF, Value::U32(0)),
-    ];
-    title_props.push((0x14001CF1, Value::U32(0)));
-    title_props.push((prop::ELEMENT_CHILD_NODES, Value::Objects(vec![title_outline])));
-    let title_node = w.add(jcid::TITLE, title_props);
+    let title_node = w.title(&title);
     use crate::onenote::area_origin;
     let mut elements = body_elements(&mut w, body.iter().filter(|b| area_origin(b).is_none()));
     // Always keep the body first, even when all text is in separate outlines.
@@ -1420,7 +1601,7 @@ fn write_page(page: &Page) -> WrittenPage {
             (prop::LAST_MODIFIED_TIME_STAMP, Value::U64(filetime())),
         ],
     );
-    let guid = new_guid();
+    let guid = page.origin.id.unwrap_or_else(new_guid);
     // Keep the page's original date across Save As. The revision above
     // still records the current modification time.
     let created = page.blocks.first().and_then(|b| match b {
@@ -1450,26 +1631,27 @@ fn write_page(page: &Page) -> WrittenPage {
 
 /// A section file. Returns its bytes and its file GUID, which a notebook's
 /// table of contents refers to.
-pub fn section_file(section: &Section) -> (Vec<u8>, Guid) {
-    section_file_in(section, None)
+pub fn section_file(section: &Section, password: Option<&Password>) -> Result<(Vec<u8>, Guid)> {
+    section_file_in(section, None, password)
 }
 
 /// A section file, in a notebook when `notebook` names the table of
 /// contents beside it and the section's file name.
-fn section_file_in(section: &Section, notebook: Option<(Guid, &str)>) -> (Vec<u8>, Guid) {
+fn section_file_in(section: &Section, notebook: Option<(Guid, &str)>, password: Option<&Password>) -> Result<(Vec<u8>, Guid)> {
     let mut pages: Vec<WrittenPage> = section.pages.iter().map(write_page).collect();
     if pages.is_empty() {
         pages.push(write_page(&Page {
             title: "Untitled page".into(),
             level: 1,
             blocks: vec![],
+            origin: Default::default(),
         }));
     }
-    section_from_pages(section.color, pages, notebook)
+    section_from_pages(section.color, pages, notebook, password)
 }
 
 /// A section file holding pages already written.
-fn section_from_pages(color: Option<u32>, pages: Vec<WrittenPage>, notebook: Option<(Guid, &str)>) -> (Vec<u8>, Guid) {
+fn section_from_pages(color: Option<u32>, pages: Vec<WrittenPage>, notebook: Option<(Guid, &str)>, password: Option<&Password>) -> Result<(Vec<u8>, Guid)> {
     let mut w = PageWriter::new();
     let metadata: Vec<ExGuid> = pages
         .iter()
@@ -1520,7 +1702,7 @@ fn section_from_pages(color: Option<u32>, pages: Vec<WrittenPage>, notebook: Opt
         Some((toc, name)) => FileId::in_notebook(file_guid, toc, name),
         None => FileId::new(file_guid),
     };
-    (write_store(SECTION_FILE, 0x2A, &spaces, &files, false, &id), file_guid)
+    Ok((write_store(SECTION_FILE, 0x2A, &spaces, &files, false, &id, password)?, file_guid))
 }
 
 /// A table of contents listing section files and section group folders.
@@ -1540,7 +1722,7 @@ fn toc_entry(i: usize, name: &str, file: Option<Guid>, color: Option<u32>) -> Ve
 
 /// A table of contents with the GUID `file`; a section group's names the
 /// table of contents of the folder above as its ancestor.
-fn toc_file(entries: &[(String, Option<Guid>, Option<u32>)], file: Guid, parent: Option<Guid>) -> Vec<u8> {
+fn toc_file(entries: &[(String, Option<Guid>, Option<u32>)], file: Guid, parent: Option<Guid>) -> Result<Vec<u8>> {
     let mut ids = Ids::new();
     let mut objects = vec![];
     let mut children = vec![];
@@ -1562,7 +1744,8 @@ fn toc_file(entries: &[(String, Option<Guid>, Option<u32>)], file: Guid, parent:
         revisions: vec![Revision::new(objects, vec![(root, 1)])],
     };
     let id = FileId { file, ancestor: parent.unwrap_or([0; 16]), name_crc: 0 };
-    write_store(TOC_FILE, 0x1B, &[space], &[], true, &id)
+    // Tables of contents stay readable, in OneNote too.
+    write_store(TOC_FILE, 0x1B, &[space], &[], true, &id, None)
 }
 
 /// A file name for a section or group, without characters Windows forbids.
@@ -1575,11 +1758,217 @@ fn safe_name(name: &str) -> String {
     if s.is_empty() { "Section".into() } else { s }
 }
 
+/// A section's file name, the first one not in `used`.
+fn unused_name(section: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let base = safe_name(section);
+    let mut name = format!("{base}.one");
+    let mut n = 2;
+    while !used.insert(name.to_lowercase()) {
+        name = format!("{base} ({n}).one");
+        n += 1;
+    }
+    name
+}
+/// Where `notebook_files` puts sections with these names: their folders and
+/// file names.
+fn section_paths(names: &[&str]) -> Vec<(Vec<String>, String)> {
+    let mut used: HashMap<Vec<String>, std::collections::HashSet<String>> = HashMap::new();
+    names
+        .iter()
+        .map(|name| {
+            let mut groups: Vec<String> = name.split(" › ").map(str::to_owned).collect();
+            let last = groups.pop().unwrap_or_default();
+            let groups: Vec<String> = groups.iter().map(|g| safe_name(g)).collect();
+            let file = unused_name(&last, used.entry(groups.clone()).or_default());
+            (groups, file)
+        })
+        .collect()
+}
+
+/// A section of an open notebook, to save where it is.
+pub struct Kept {
+    pub section: Section,
+    /// Its name in the notebook on disk.
+    pub was: String,
+    /// The pages it had when it was opened or last saved.
+    pub known: Vec<Guid>,
+    /// It has another password, so it wasn't opened: its file stays as it is.
+    pub closed: bool,
+}
+/// The pages of a section that have a place in its file.
+pub fn page_ids(section: &Section) -> Vec<Guid> {
+    section.pages.iter().filter_map(|p| p.origin.id).collect()
+}
+impl Kept {
+    /// Whether it has changes to save.
+    fn changed(&self) -> bool {
+        self.section.pages.iter().any(|p| !p.origin.clean) || page_ids(&self.section) != self.known
+    }
+}
+/// A section's file with its changes. What Wordpad++ doesn't show stays,
+/// and a page that changed keeps what it was as a version. Files that can't
+/// be changed that way are written anew.
+fn changed_file(sources: &Sources, section: &Section, known: Option<&[Guid]>, password: Option<&Password>) -> Result<Vec<u8>> {
+    match sources.section(section, known, password) {
+        Ok(data) => Ok(data),
+        Err(_) => Ok(section_file(section, password)?.0),
+    }
+}
+
+/// Saves an open notebook to the files it came from. In a notebook folder
+/// only the sections with changes are written, or `all` of them when the
+/// password changed. A section keeps its identity in the notebook, and what
+/// its file held before goes to the History folder.
+pub fn save_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all: bool) -> Result<()> {
+    // Nothing to save: leave the files alone.
+    if !all && sections.iter().all(|s| !s.changed() && s.was == s.section.name) && path.exists() {
+        return Ok(());
+    }
+    let ext = crate::files::extension(path);
+    if ext != "onetoc2" {
+        if sections.iter().any(|s| s.closed) {
+            return Err("A section of this package has a different password and wasn't opened, so saving would lose it. Use Save as to save the others.".into());
+        }
+        let list: Vec<Section> = sections.iter().map(|s| s.section.clone()).collect();
+        let sources = Sources::of(path, password);
+        if ext == "onepkg" {
+            return replace(path, &cabinet(&list, Some(&sources), password, cab::CompressionType::MsZip)?, password);
+        }
+        let known: Vec<Guid> = sections.iter().flat_map(|s| s.known.iter().copied()).collect();
+        let mut data = changed_file(&sources, &merged(path, &list), Some(&known), password)?;
+        if let Ok(old) = std::fs::read(path) {
+            keep_identity(&mut data, &old);
+        }
+        return replace(path, &data, password);
+    }
+    let dir = path.parent().ok_or("The notebook's folder is missing.")?;
+    let at = |(groups, file): &(Vec<String>, String)| groups.iter().fold(dir.to_path_buf(), |d, g| d.join(g)).join(file);
+    let old = section_paths(&sections.iter().map(|s| s.was.as_str()).collect::<Vec<_>>());
+    let new = section_paths(&sections.iter().map(|s| s.section.name.as_str()).collect::<Vec<_>>());
+    // Make everything first, so a failure leaves the notebook as it was.
+    let mut writes = vec![];
+    for (i, s) in sections.iter().enumerate() {
+        let (from, to) = (at(&old[i]), at(&new[i]));
+        let rewrite = !s.closed && (s.changed() || all);
+        if !rewrite && from == to {
+            continue;
+        }
+        let before = std::fs::read(&from)
+            .map_err(|e| format!("The section \"{}\" could not be read from the notebook's folder, so it can't be saved there. Use Save as to save a copy.\n\n{e}", s.was))?;
+        let mut data = if rewrite {
+            let source = SectionFile::read(before.clone(), password).ok();
+            changed_file(&Sources::new(source.into_iter().collect()), &s.section, Some(&s.known), password)?
+        } else {
+            before.clone()
+        };
+        keep_identity(&mut data, &before);
+        if from != to {
+            if to.exists() && !old.iter().any(|o| at(o) == to) && !same_file_name(&from, &to) {
+                return Err(format!("The notebook already has a file named \"{}\". Choose another name for the section.", new[i].1));
+            }
+            data[NAME_CRC].copy_from_slice(&name_crc(&new[i].1).to_le_bytes());
+        }
+        writes.push((from, to, data));
+    }
+    let renamed = writes.iter().any(|w| w.0 != w.1);
+    for (from, to, data) in &writes {
+        if from == to {
+            replace(to, data, password)?;
+        } else {
+            crate::history::keep_copy(from, password);
+            if let Some(folder) = to.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+            }
+            crate::files::write_bytes(to, data)?;
+        }
+    }
+    if renamed {
+        for (from, to, _) in writes.iter().filter(|w| w.0 != w.1) {
+            if same_file_name(from, to) {
+                let _ = std::fs::rename(from, to);
+            } else if !new.iter().any(|n| at(n) == *from) {
+                std::fs::remove_file(from).map_err(|e| e.to_string())?;
+                // A section group that is now empty goes with its last section.
+                if let Some(folder) = from.parent().filter(|f| *f != dir) {
+                    let left = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
+                    if left.iter().all(|f| crate::files::extension(f) == "onetoc2") {
+                        let _ = std::fs::remove_dir_all(folder);
+                    }
+                }
+            }
+        }
+        let list: Vec<_> = new.iter().zip(sections).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.section.color)).collect();
+        write_contents(dir, Some(path), &list, None)?;
+    }
+    Ok(())
+}
+/// Whether every one of these sections has its file in the notebook at
+/// `path`, so `save_in_place` can save them there.
+pub fn fits(path: &Path, sections: &[Section]) -> bool {
+    let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
+    crate::files::extension(path) != "onetoc2"
+        || path.parent().is_some_and(|dir| {
+            section_paths(&names).iter().all(|(groups, file)| groups.iter().fold(dir.to_path_buf(), |d, g| d.join(g)).join(file).is_file())
+        })
+}
+/// Names that differ in case only are one file on Windows and macOS.
+fn same_file_name(a: &Path, b: &Path) -> bool {
+    !cfg!(all(unix, not(target_os = "macos"))) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+/// Writes a file, keeping a copy of what it held.
+fn replace(path: &Path, data: &[u8], password: Option<&Password>) -> Result<()> {
+    crate::history::keep_copy(path, password);
+    crate::files::write_bytes(path, data)
+        .map_err(|e| format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display()))
+}
+const FILE_GUID: std::ops::Range<usize> = 16..32;
+/// The table of contents a section belongs to, then its name's checksum.
+const ANCESTOR: std::ops::Range<usize> = 128..144;
+const NAME_CRC: std::ops::Range<usize> = 144..148;
+/// Gives a rewritten section the identity of the file it replaces, so its
+/// notebook still knows it.
+fn keep_identity(data: &mut [u8], old: &[u8]) {
+    if old.len() >= 1024 && old[..16] == guid(SECTION_FILE) {
+        for part in [FILE_GUID, ANCESTOR, NAME_CRC] {
+            data[part.clone()].copy_from_slice(&old[part]);
+        }
+    }
+}
+fn guid_of(file: &Path) -> Option<Guid> {
+    let mut head = [0; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open(file).ok()?, &mut head).ok()?;
+    head[FILE_GUID].try_into().ok()
+}
+/// Rewrites the tables of contents after a rename: the folder's own, which
+/// keeps its identity, and those of its section groups.
+fn write_contents(dir: &Path, own: Option<&Path>, list: &[(&[String], &str, Option<u32>)], parent: Option<Guid>) -> Result<()> {
+    let toc = own.map_or_else(|| dir.join("Open Notebook.onetoc2"), Path::to_path_buf);
+    let id = guid_of(&toc).unwrap_or_else(new_guid);
+    let mut entries = vec![];
+    let mut groups: Vec<&str> = vec![];
+    for (path, file, color) in list {
+        match path.first() {
+            None => entries.push(((*file).to_owned(), guid_of(&dir.join(file)), *color)),
+            Some(g) if !groups.contains(&g.as_str()) => {
+                groups.push(g);
+                entries.push((g.clone(), None, None));
+            }
+            _ => {}
+        }
+    }
+    crate::files::write_bytes(&toc, &toc_file(&entries, id, parent)?)?;
+    for g in groups {
+        let inside: Vec<_> = list.iter().filter(|s| s.0.first().is_some_and(|n| n == g)).map(|s| (&s.0[1..], s.1, s.2)).collect();
+        write_contents(&dir.join(g), None, &inside, Some(id))?;
+    }
+    Ok(())
+}
+
 /// The files of a notebook: relative path and contents. Sections named
 /// "Group › Section" go in group folders, each with its own table of
 /// contents, as OneNote keeps them.
-pub fn notebook_files(sections: &[Section]) -> Vec<(String, Vec<u8>)> {
-    fn add(prefix: &str, sections: Vec<(Vec<String>, &Section)>, parent: Option<Guid>, out: &mut Vec<(String, Vec<u8>)>) {
+fn notebook_files(sections: &[Section], sources: Option<&Sources>, password: Option<&Password>) -> Result<Vec<(String, Vec<u8>)>> {
+    fn add(prefix: &str, sections: Vec<(Vec<String>, &Section)>, parent: Option<Guid>, sources: Option<&Sources>, password: Option<&Password>, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
         let toc = new_guid();
         let mut entries = vec![];
         let mut groups: Vec<(String, Vec<(Vec<String>, &Section)>)> = vec![];
@@ -1596,29 +1985,32 @@ pub fn notebook_files(sections: &[Section]) -> Vec<(String, Vec<u8>)> {
                 }
                 continue;
             }
-            let base = safe_name(path.first().map_or(&s.name, |n| n));
-            let mut name = format!("{base}.one");
-            let mut n = 2;
-            while !used.insert(name.to_lowercase()) {
-                name = format!("{base} ({n}).one");
-                n += 1;
-            }
-            let (data, guid) = section_file_in(s, Some((toc, &name)));
+            let name = unused_name(path.first().map_or(&s.name, |n| n), &mut used);
+            let (data, guid) = match sources {
+                Some(from) => {
+                    let mut data = changed_file(from, s, None, password)?;
+                    let id = FileId::in_notebook(new_guid(), toc, &name);
+                    id.put(&mut data);
+                    (data, id.file)
+                }
+                None => section_file_in(s, Some((toc, &name)), password)?,
+            };
             entries.push((name.clone(), Some(guid), s.color));
             out.push((format!("{prefix}{name}"), data));
         }
         for (group, list) in groups {
-            add(&format!("{prefix}{group}/"), list, Some(toc), out);
+            add(&format!("{prefix}{group}/"), list, Some(toc), sources, password, out)?;
         }
-        out.push((format!("{prefix}Open Notebook.onetoc2"), toc_file(&entries, toc, parent)));
+        out.push((format!("{prefix}Open Notebook.onetoc2"), toc_file(&entries, toc, parent)?));
+        Ok(())
     }
     let list = sections
         .iter()
         .map(|s| (s.name.split(" › ").map(str::to_owned).collect(), s))
         .collect();
     let mut out = vec![];
-    add("", list, None, &mut out);
-    out
+    add("", list, None, sources, password, &mut out)?;
+    Ok(out)
 }
 
 /// The formats a notebook can be saved in, besides documents: extension and
@@ -1634,36 +2026,47 @@ pub fn is_notebook_format(ext: &str) -> bool {
     NOTEBOOK_FORMATS.iter().any(|f| f.0 == ext)
 }
 
-/// Saves sections in a notebook format. Returns the file or folder to open
-/// it from: the section, the table of contents, the package or the vault.
-pub fn save_as(path: &Path, ext: &str, sections: &[Section]) -> Result<std::path::PathBuf> {
+/// The same for a notebook that was opened from the file `from`: what its
+/// sections hold that Wordpad++ doesn't show goes along.
+pub fn save_copy(path: &Path, ext: &str, sections: &[Section], from: Option<&Path>, password: Option<&Password>) -> Result<std::path::PathBuf> {
+    let sources = from.filter(|f| crate::onenote::is_path(f) && ext != "vault").map(|f| Sources::of(f, password));
+    let sources = sources.as_ref();
     match ext {
-        "one" => save_section(path, sections).map(|_| path.to_path_buf()),
-        "onetoc2" => save_notebook(path, sections),
-        "onepkg" => save_package(path, sections).map(|_| path.to_path_buf()),
+        "one" => {
+            let section = merged(path, sections);
+            let data = match sources {
+                Some(from) => {
+                    let mut data = changed_file(from, &section, None, password)?;
+                    let id = FileId::new(new_guid());
+                    id.put(&mut data);
+                    data
+                }
+                None => section_file(&section, password)?.0,
+            };
+            crate::files::write_bytes(path, &data).map(|_| path.to_path_buf())
+        }
+        "onetoc2" => write_notebook(path, notebook_files(sections, sources, password)?),
+        "onepkg" => {
+            crate::files::write_bytes(path, &cabinet(sections, sources, password, cab::CompressionType::MsZip)?).map(|_| path.to_path_buf())
+        }
+        "vault" if password.is_some() => Err(crate::crypt::refusal(ext)),
         "vault" => crate::obsidian::save_vault(&path.with_extension(""), sections),
         _ => Err(format!("Wordpad++ cannot save notebooks as .{ext}.")),
     }
 }
 
-/// Saves every page as one section file.
-pub fn save_section(path: &Path, sections: &[Section]) -> Result<()> {
-    let name = path
-        .file_stem()
-        .map_or_else(|| "Section".into(), |s| s.to_string_lossy().into_owned());
-    let section = Section {
-        name,
+/// Every page in one section, named after its file.
+fn merged(path: &Path, sections: &[Section]) -> Section {
+    Section {
+        name: path.file_stem().map_or_else(|| "Section".into(), |s| s.to_string_lossy().into_owned()),
         color: sections.first().and_then(|s| s.color),
         pages: sections.iter().flat_map(|s| s.pages.clone()).collect(),
-    };
-    crate::files::write_bytes(path, &section_file(&section).0)
+    }
 }
 
-/// Saves a notebook: a folder named after `path`, holding the table of
-/// contents and the section files. The folder must not exist or be empty.
-pub fn save_notebook(path: &Path, sections: &[Section]) -> Result<std::path::PathBuf> {
+fn write_notebook(path: &Path, files: Vec<(String, Vec<u8>)>) -> Result<std::path::PathBuf> {
     let dir = notebook_folder(path)?;
-    for (name, data) in notebook_files(sections) {
+    for (name, data) in files {
         let target = dir.join(&name);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1693,25 +2096,15 @@ pub fn notebook_folder(path: &Path) -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
-/// Saves a notebook package: a cabinet file holding the notebook's files.
-pub fn save_package(path: &Path, sections: &[Section]) -> Result<()> {
-    crate::files::write_bytes(path, &package_bytes(sections)?)
-}
-
-/// A notebook as a OneNote package (a cabinet file), in memory.
-pub fn package_bytes(sections: &[Section]) -> Result<Vec<u8>> {
-    cabinet(sections, cab::CompressionType::MsZip)
-}
-
 /// A notebook package without compression, for crash-recovery drafts. The
 /// cab crate compresses at the slowest level, so this writes about 30 times
 /// and reads about 4 times faster, at the cost of a larger file.
-pub fn draft_package_bytes(sections: &[Section]) -> Result<Vec<u8>> {
-    cabinet(sections, cab::CompressionType::None)
+pub fn draft_package_bytes(sections: &[Section], password: Option<&Password>) -> Result<Vec<u8>> {
+    cabinet(sections, None, password, cab::CompressionType::None)
 }
 
-fn cabinet(sections: &[Section], compression: cab::CompressionType) -> Result<Vec<u8>> {
-    let files = notebook_files(sections);
+fn cabinet(sections: &[Section], sources: Option<&Sources>, password: Option<&Password>, compression: cab::CompressionType) -> Result<Vec<u8>> {
+    let files = notebook_files(sections, sources, password)?;
     let mut builder = cab::CabinetBuilder::new();
     {
         let folder = builder.add_folder(compression);
@@ -1745,6 +2138,32 @@ fn image_extension(data: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// The name and contents of an attached recording, to play it.
+pub fn recording(a: &crate::odt::Attachment) -> Option<(String, Vec<u8>)> {
+    package_parts(&package_native(&a.data)?).filter(|f| crate::files::recording(&f.0).is_some())
+}
+/// The recordings being played, in a folder only this user can read.
+static PLAYED: std::sync::Mutex<Option<tempfile::TempDir>> = std::sync::Mutex::new(None);
+/// Puts a recording in a temporary file for another program to play. It is
+/// there until `forget_played`, since the notebook can be encrypted.
+pub fn play_file(name: &str, data: &[u8]) -> Result<std::path::PathBuf> {
+    let mut played = PLAYED.lock().unwrap_or_else(|e| e.into_inner());
+    if played.is_none() {
+        *played = Some(tempfile::Builder::new().prefix("Wordpad++ ").tempdir().map_err(|e| e.to_string())?);
+    }
+    let digest: String = md5::Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let dir = played.as_ref().unwrap().path().join(digest);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(safe_name(name));
+    if !file.exists() {
+        crate::files::write_bytes(&file, data)?;
+    }
+    Ok(file)
+}
+/// Removes the recordings that were played, when Wordpad++ closes.
+pub fn forget_played() {
+    PLAYED.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
 /// The OLE 1 native data in a package attachment.
 fn package_native(data: &[u8]) -> Option<Vec<u8>> {
     #[cfg(not(windows))]
@@ -1776,319 +2195,4 @@ fn package_parts(native: &[u8]) -> Option<(String, Vec<u8>)> {
         .file_name()
         .map_or(label.clone(), |n| n.to_string_lossy().into_owned());
     Some((name, data))
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::odt::Paragraph;
-
-    fn para(text: &str) -> Block {
-        let mut p = Paragraph::default();
-        p.runs.push((Font::default(), text.to_owned()));
-        Block::Para(p)
-    }
-
-    #[test]
-    fn reads_package_attachments() {
-        #[cfg(not(windows))]
-        use crate::linux::package;
-        #[cfg(windows)]
-        use crate::package;
-        let native = package::native("notes.txt", b"hello");
-        assert_eq!(package_parts(&native), Some(("notes.txt".into(), b"hello".to_vec())));
-    }
-
-    /// A small PNG: 2 x 2 pixels.
-    pub(crate) fn png() -> Vec<u8> {
-        let mut pixmap = tiny_skia::Pixmap::new(2, 2).unwrap();
-        pixmap.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
-        pixmap.encode_png().unwrap()
-    }
-
-    fn rich_page() -> Page {
-        use crate::edit::{BOLD, ITALIC};
-        let mut p = Paragraph::default();
-        p.runs.push((Font { effects: BOLD, size: 280, ..Default::default() }, "Bold ".into()));
-        p.runs.push((Font { effects: ITALIC, color: Some(0x1f4e79), ..Default::default() }, "italic ".into()));
-        p.runs.push((Font { link: Some("https://example.com/".into()), ..Default::default() }, "link".into()));
-        let mut bullet = Paragraph::default();
-        bullet.layout.list = 1;
-        bullet.layout.left = 360;
-        bullet.runs.push((Font::default(), "Bullet".into()));
-        let mut numbered = Paragraph::default();
-        numbered.layout.list = 2;
-        numbered.layout.left = 720;
-        numbered.runs.push((Font::default(), "Nested number".into()));
-        let mut picture = Paragraph::default();
-        picture.extra.images.push(crate::pages::picture(png(), false).unwrap());
-        #[cfg(not(windows))]
-        use crate::linux::package;
-        #[cfg(windows)]
-        use crate::package;
-        let mut attached = Paragraph::default();
-        attached.runs.push((
-            Font {
-                attachment: Some(std::sync::Arc::new(crate::odt::Attachment {
-                    class: "Package".into(),
-                    data: package::compound(&package::native("plan.txt", b"step one")).unwrap(),
-                })),
-                ..Default::default()
-            },
-            "[plan.txt]".into(),
-        ));
-        let cell = |t: &str| vec![{ let mut p = Paragraph::default(); p.runs.push((Font::default(), t.into())); p }];
-        let table = Table { widths: vec![1440, 2160], rows: vec![vec![cell("A1"), cell("B1")], vec![cell("A2"), cell("B2")]] };
-        Page {
-            title: "Rich".into(),
-            level: 1,
-            blocks: vec![Block::Para(p), Block::Para(bullet), Block::Para(numbered), Block::Table(table), Block::Para(picture), Block::Para(attached)],
-        }
-    }
-
-    fn texts(blocks: &[Block]) -> Vec<String> {
-        let mut out = vec![];
-        for b in blocks {
-            match b {
-                Block::Para(p) => out.push(plain(p)),
-                Block::Table(t) => {
-                    for row in &t.rows {
-                        for cell in row {
-                            out.extend(cell.iter().map(plain));
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Checks a page read back from any of the formats.
-    fn check_rich(page: &crate::onenote::Page) {
-        use crate::edit::{BOLD, ITALIC};
-        assert_eq!(page.title, "Rich");
-        let t = texts(&page.blocks);
-        for want in ["Bold italic link", "Bullet", "Nested number", "A1", "B1", "A2", "B2", "[plan.txt]"] {
-            assert!(t.iter().any(|x| x == want), "{want} missing from {t:?}");
-        }
-        let paras: Vec<&Paragraph> = page.blocks.iter().filter_map(|b| match b { Block::Para(p) => Some(p), _ => None }).collect();
-        let first = paras.iter().find(|p| plain(p) == "Bold italic link").unwrap();
-        assert!(first.runs.iter().any(|(f, t)| t == "Bold " && f.effects & BOLD != 0 && f.size == 280));
-        assert!(first.runs.iter().any(|(f, t)| t == "italic " && f.effects & ITALIC != 0 && f.color == Some(0x1f4e79)));
-        assert!(first.runs.iter().any(|(f, t)| t == "link" && f.link.as_deref() == Some("https://example.com/")));
-        let bullet = paras.iter().find(|p| plain(p) == "Bullet").unwrap();
-        assert_eq!(bullet.layout.list, 1);
-        let numbered = paras.iter().find(|p| plain(p) == "Nested number").unwrap();
-        assert_eq!(numbered.layout.list, 2);
-        assert!(numbered.layout.left > bullet.layout.left, "nesting kept");
-        assert!(paras.iter().any(|p| p.extra.images.len() == 1), "picture kept");
-        let table = page.blocks.iter().find_map(|b| match b { Block::Table(t) => Some(t), _ => None }).unwrap();
-        assert_eq!((table.rows.len(), table.rows[0].len()), (2, 2));
-        let attached = paras.iter().find(|p| plain(p) == "[plan.txt]").unwrap();
-        assert!(attached.runs[0].0.attachment.is_some(), "attached file kept");
-    }
-
-    /// Writes sample notebooks to $WPP_EXPORT, to open in Microsoft OneNote.
-    #[test]
-    #[ignore]
-    fn export_samples() {
-        let Some(out) = std::env::var_os("WPP_EXPORT") else { return };
-        let out = std::path::PathBuf::from(out);
-        std::fs::create_dir_all(&out).unwrap();
-        let big = |r: u8, g: u8, b: u8| {
-            let mut pixmap = tiny_skia::Pixmap::new(240, 140).unwrap();
-            pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
-            let mut pic = crate::pages::picture(pixmap.encode_png().unwrap(), false).unwrap();
-            pic.width = 240 * 15;
-            pic.height = 140 * 15;
-            pic
-        };
-        // The simplest file: one section, one page, one line.
-        let simple = vec![Section { name: "Simple".into(), color: None, pages: vec![Page { title: "Hello".into(), level: 1, blocks: vec![para("Hello from Wordpad++")] }] }];
-        save_section(&out.join("Simple.one"), &simple).unwrap();
-        // Everything the writer knows.
-        let mut rich = rich_page();
-        if let Block::Para(p) = &mut rich.blocks[4] {
-            p.extra.images = vec![big(40, 120, 200)];
-        }
-        let mut placed = Paragraph::default();
-        placed.runs.push((Font::default(), "A picture placed freely is to the right:".into()));
-        let mut free = big(220, 80, 40);
-        free.at = Some((6480, 720));
-        placed.extra.images.push(free);
-        let sections = vec![
-            Section { name: "Work".into(), color: Some(0x91BAAE), pages: vec![
-                rich,
-                Page { title: "Placed".into(), level: 1, blocks: vec![Block::Para(placed), para("More text below.")] },
-                Page { title: "Sub-page".into(), level: 2, blocks: vec![para("A sub-page")] },
-            ] },
-            Section { name: "Home".into(), color: Some(0xF5B183), pages: vec![Page { title: "Groceries".into(), level: 1, blocks: vec![para("Milk"), para("Eggs")] }] },
-        ];
-        save_section(&out.join("Rich section.one"), &sections).unwrap();
-        save_notebook(&out.join("Rich notebook.onetoc2"), &sections).unwrap();
-        save_package(&out.join("Rich package.onepkg"), &sections).unwrap();
-    }
-
-    /// Microsoft OneNote refuses a page whose text is stored as Unicode
-    /// without a final null; it stores plain ASCII as 8-bit text.
-    #[test]
-    fn text_is_stored_the_way_onenote_reads_it() {
-        let mut w = PageWriter::new();
-        let style = w.paragraph_style("p", None);
-        let font = Font::default();
-        let ascii = w.rich_text(&[(font.clone(), "Plain".into())], style, false);
-        let wide = w.rich_text(&[(font, "Caf\u{e9}".into())], style, false);
-        let props = |id: ExGuid| w.objects.iter().find(|o| o.oid == id).unwrap().props.clone();
-        let p = props(ascii);
-        assert!(p.iter().any(|(id, v)| *id == prop::TEXT_EXTENDED_ASCII && matches!(v, Value::Bytes(b) if b == b"Plain")));
-        assert!(p.iter().all(|(id, _)| *id != prop::RICH_TEXT_UNICODE && *id != prop::TEXT_RUN_INDEX));
-        let p = props(wide);
-        let unicode = p.iter().find_map(|(id, v)| match v { Value::Bytes(b) if *id == prop::RICH_TEXT_UNICODE => Some(b.clone()), _ => None }).unwrap();
-        assert!(unicode.ends_with(&[0, 0]), "Unicode text ends in a null");
-    }
-
-    /// MsoCrc32 values that Microsoft OneNote wrote for one and for three
-    /// reference counts of 1.
-    #[test]
-    fn mso_crc_matches_onenote() {
-        assert_eq!(mso_crc32(&1u32.to_le_bytes()), 0xAF00_0000);
-        let three: Vec<u8> = (0..3).flat_map(|_| 1u32.to_le_bytes()).collect();
-        assert_eq!(mso_crc32(&three), 0xD910_3979);
-    }
-
-    /// The file name CRCs Microsoft OneNote wrote for two notebook sections.
-    #[test]
-    fn name_crc_matches_onenote() {
-        assert_eq!(FileId::in_notebook([0; 16], [0; 16], "Work.one").name_crc, 0x9128_546D);
-        assert_eq!(FileId::in_notebook([0; 16], [0; 16], "Home.one").name_crc, 0x90E3_F799);
-    }
-
-    /// Section positions in a notebook start at 1: OneNote moves a section
-    /// at 0 to the end.
-    #[test]
-    fn sections_keep_their_order() {
-        let order: Vec<u32> = (0..3)
-            .map(|i| {
-                toc_entry(i, "S.one", None, None)
-                    .into_iter()
-                    .find_map(|(id, v)| match v { Value::U32(n) if id == prop::ORDERING_ID => Some(n), _ => None })
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(order, [1, 2, 3]);
-    }
-
-    #[test]
-    fn floating_pictures_keep_their_place() {
-        let title = {
-            let mut p = Paragraph::default();
-            p.runs.push((Font { face: "Calibri Light".into(), size: 400, ..Default::default() }, "Placed".into()));
-            p
-        };
-        let picture = |at: Option<(i32, i32)>| {
-            let mut pic = crate::pages::picture(png(), false).unwrap();
-            pic.width = 1440;
-            pic.height = 720;
-            pic.at = at;
-            pic
-        };
-        let mut title = title;
-        title.extra.images.push(picture(Some((5040, 360))));
-        let mut body = para("Body text");
-        if let Block::Para(p) = &mut body {
-            p.extra.images.push(picture(Some((720, 4320))));
-            p.extra.images.push(picture(None));
-        }
-        // A paragraph left holding only a placed picture adds no empty line.
-        let mut holder = Paragraph::default();
-        holder.extra.images.push(picture(Some((2880, 2880))));
-        let sections = vec![Section {
-            name: "Free".into(),
-            color: None,
-            pages: vec![Page { title: "Placed".into(), level: 1, blocks: vec![Block::Para(title), body, Block::Para(holder), para("End")] }],
-        }];
-        let dir = tempfile::tempdir().unwrap();
-        for ext in ["one", "onetoc2", "onepkg"] {
-            let opened = save_as(&dir.path().join(format!("Free {ext}.{ext}")), ext, &sections).unwrap();
-            let back = crate::onenote::open(&opened).unwrap().unwrap();
-            let mut placed = vec![];
-            let mut inline = 0;
-            for b in &back[0].pages[0].blocks {
-                if let Block::Para(p) = b {
-                    for pic in &p.extra.images {
-                        assert_eq!((pic.width, pic.height), (1440, 720), "{ext}: size");
-                        match pic.at {
-                            Some(at) => placed.push(at),
-                            None => inline += 1,
-                        }
-                    }
-                }
-            }
-            placed.sort();
-            assert_eq!(placed, [(720, 4320), (2880, 2880), (5040, 360)], "{ext}: placed pictures");
-            let empty = back[0].pages[0].blocks.iter().filter(|b| matches!(b, Block::Para(p) if p.runs.iter().all(|r| r.1.trim().is_empty()) && p.extra.images.is_empty())).count();
-            assert_eq!(empty, 0, "{ext}: no empty lines");
-            assert_eq!(inline, 1, "{ext}: the inline picture stays in the text");
-        }
-    }
-
-    #[test]
-    fn round_trips_through_every_format() {
-        let sections = vec![
-            Section { name: "Work".into(), color: Some(0x91BAAE), pages: vec![rich_page(), Page { title: "Plain".into(), level: 2, blocks: vec![para("Second page")] }] },
-            Section { name: "Group › Inner".into(), color: None, pages: vec![Page { title: "Deep".into(), level: 1, blocks: vec![para("In a group")] }] },
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        // Section file: every page in one section.
-        let one = dir.path().join("All.one");
-        save_section(&one, &sections).unwrap();
-        let back = crate::onenote::import_section(&one).unwrap();
-        assert_eq!(back[0].pages.len(), 3);
-        check_rich(&back[0].pages[0]);
-        // Notebook: folder with the table of contents and section files.
-        let toc = save_notebook(&dir.path().join("Book.onetoc2"), &sections).unwrap();
-        assert!(dir.path().join("Book/Work.one").exists() && dir.path().join("Book/Group/Inner.one").exists());
-        let back = crate::onenote::import_notebook(&toc).unwrap();
-        assert_eq!(back.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Work", "Group › Inner"]);
-        check_rich(&back[0].pages[0]);
-        assert_eq!(back[0].pages[1].level, 2);
-        assert_eq!(back[1].pages[0].title, "Deep");
-        // Package: the same notebook in a cabinet file.
-        let pkg = dir.path().join("Book.onepkg");
-        save_package(&pkg, &sections).unwrap();
-        let back = crate::onenote::import_notebook(&pkg).unwrap();
-        assert_eq!(back.len(), 2);
-        check_rich(&back[0].pages[0]);
-        assert_eq!(back[1].pages[0].title, "Deep");
-        // A second notebook with the same name is refused rather than mixed in.
-        assert!(save_notebook(&dir.path().join("Book.onetoc2"), &sections).is_err());
-    }
-
-    #[test]
-    fn writes_a_store_the_reader_accepts() {
-        let section = Section {
-            name: "Notes".into(),
-            color: Some(0x8AA8E4),
-            pages: vec![
-                Page { title: "First".into(), level: 1, blocks: vec![para("Hello"), para("World")] },
-                Page { title: "Second".into(), level: 2, blocks: vec![para("Again")] },
-            ],
-        };
-        let (data, _) = section_file(&section);
-        let back = crate::onenote::import(&data, "Notes.one").unwrap();
-        assert_eq!(back.len(), 1);
-        let pages = &back[0].pages;
-        assert_eq!(pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
-        assert_eq!(pages[1].level, 2);
-        assert_eq!(back[0].color, Some(0x8AA8E4));
-        let words: Vec<String> = pages[0]
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Para(p) => Some(plain(p)),
-                _ => None,
-            })
-            .collect();
-        assert!(words.contains(&"Hello".to_owned()) && words.contains(&"World".to_owned()), "{words:?}");
-    }
 }

@@ -1,7 +1,11 @@
 //! Small dialogs and popovers: messages, links, paragraph settings, the
 //! table picker, color palettes and date formats.
 use gtk::{gdk, glib, prelude::*};
-use std::{cell::Cell, rc::Rc};
+use crate::crypt::{chosen, Password};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 /// Give a dialog window the palette of the main window.
 pub fn themed(w: &gtk::Window) {
@@ -178,6 +182,85 @@ pub fn link(
     } else {
         address.grab_focus();
     }
+}
+
+/// Asks for a password: a new one, typed twice, with `new`, or the one of
+/// the encrypted document `about`. `done` gets None when it is canceled.
+pub fn password(
+    parent: &gtk::Window,
+    new: bool,
+    about: &str,
+    done: impl FnOnce(Option<Password>) + 'static,
+) -> gtk::Window {
+    let (w, body, buttons) = dialog(parent, if new { "Encryption" } else { "Password" });
+    let label = |t: &str| {
+        let l = gtk::Label::new(Some(t));
+        l.set_xalign(0.);
+        l.set_wrap(true);
+        l.set_max_width_chars(44);
+        l
+    };
+    let field = || {
+        let e = gtk::PasswordEntry::new();
+        e.set_show_peek_icon(true);
+        e.set_activates_default(true);
+        e.set_width_request(360);
+        e
+    };
+    let (first, again) = (field(), field());
+    if new {
+        body.append(&label("Password"));
+        body.append(&first);
+        body.append(&label("Confirm password"));
+        body.append(&again);
+        body.append(&label(about));
+    } else {
+        body.append(&label(about));
+        body.append(&first);
+    }
+    let problem = label("");
+    problem.add_css_class("problem");
+    problem.set_visible(false);
+    body.append(&problem);
+    let cancel = gtk::Button::with_label("Cancel");
+    let w2 = w.clone();
+    cancel.connect_clicked(move |_| w2.close());
+    let ok = gtk::Button::with_label(if new { "Encrypt" } else { "Open" });
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    w.set_default_widget(Some(&ok));
+    // Answer once: with the password, or None however the window closes.
+    let done = Rc::new(RefCell::new(Some(done)));
+    {
+        let (w, first, again, done) = (w.clone(), first.clone(), again.clone(), done.clone());
+        ok.connect_clicked(move |_| {
+            let text = first.text();
+            match chosen(&text, if new { again.text() } else { text.clone() }.as_str()) {
+                Ok(p) => {
+                    let done = done.take();
+                    w.close();
+                    if let Some(done) = done {
+                        done(Some(p));
+                    }
+                }
+                Err(err) => {
+                    problem.set_text(&err);
+                    problem.set_visible(true);
+                    first.grab_focus();
+                }
+            }
+        });
+    }
+    w.connect_close_request(move |_| {
+        if let Some(done) = done.take() {
+            done(None);
+        }
+        glib::Propagation::Proceed
+    });
+    w.present();
+    first.grab_focus();
+    w
 }
 
 /// Indents and spacing in points; tab stops as a comma-separated list.

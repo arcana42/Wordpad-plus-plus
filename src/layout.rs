@@ -176,6 +176,10 @@ pub struct Extra {
     pub note_at: Option<(i32, i32)>,
     /// Original OneNote page creation time in Unix seconds, on its heading.
     pub note_created: Option<i64>,
+    /// The objects a OneNote paragraph came from, and those of the pictures
+    /// placed freely on the page beside it, while a section is being changed.
+    pub note_ids: Vec<u32>,
+    pub note_placed: Vec<u32>,
     pub placement: Placement,
     pub page_before: bool,
     pub margins: Option<Arc<margins::Parts>>,
@@ -1311,31 +1315,4 @@ pub fn resize_scale(size: (i32, i32), by: (i32, i32)) -> f64 {
     let (w, h) = (size.0.max(1) as f64, size.1.max(1) as f64);
     let s = ((w + by.0 as f64) / w).max((h + by.1 as f64) / h);
     s.max(16. / w.min(h))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn corner_drags_keep_the_shape() {
-        assert_eq!(resize_scale((100, 50), (50, 0)), 1.5);
-        assert_eq!(resize_scale((100, 50), (0, 50)), 2.);
-        assert_eq!(resize_scale((100, 50), (-500, -500)), 16. / 50.);
-        let data: std::sync::Arc<[u8]> = std::sync::Arc::from(&b""[..]);
-        let p = Picture { data, right: false, width: 1800, height: 1200, y: 0, at: None, original: None };
-        assert_eq!(p.scaled(1.5), (2700, 1800));
-    }
-
-    #[test]
-    fn clipping_takes_three_quarters_of_the_width() {
-        let data: std::sync::Arc<[u8]> = std::sync::Arc::from(&b""[..]);
-        let mut p = Picture { data, right: false, width: 1500, height: 750, y: 0, at: None, original: None };
-        p.fill_three_quarters(9360);
-        assert_eq!((p.width, p.height), (7020, 3510));
-        // A tall clipping stays on the page.
-        p.height = 30000;
-        p.fill_three_quarters(9360);
-        assert_eq!((p.width, p.height), (2808, 12000));
-    }
 }

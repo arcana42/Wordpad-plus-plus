@@ -1,6 +1,7 @@
 //! A self-contained PDF 1.7 writer. The page image matches the preview,
 //! with an invisible, positioned text layer for search and selection.
 use crate::{
+    crypt,
     files::Result,
     odt::Text,
     pages::{paginate, Canvas, Kind},
@@ -11,6 +12,7 @@ use std::io::Write;
 struct Pdf {
     bytes: Vec<u8>,
     offsets: Vec<usize>,
+    crypt: Option<crypt::Pdf>,
 }
 impl Pdf {
     fn object(&mut self, id: usize, body: &[u8]) {
@@ -23,6 +25,9 @@ impl Pdf {
         let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
         z.write_all(data).map_err(|e| e.to_string())?;
         let mut data = z.finish().map_err(|e| e.to_string())?;
+        if let Some(crypt) = &self.crypt {
+            data = crypt.stream(&data)?;
+        }
         let mut stream = format!(
             "<< {fields} /Filter /FlateDecode /Length {} >>\nstream\n",
             data.len()
@@ -37,6 +42,13 @@ impl Pdf {
         Ok(())
     }
     fn finish(mut self) -> Vec<u8> {
+        let mut secure = String::new();
+        if let Some(crypt) = self.crypt.take() {
+            let id = self.offsets.len();
+            self.offsets.push(0);
+            self.object(id, crypt.dictionary.as_bytes());
+            secure = format!(" /Encrypt {id} 0 R /ID {}", crypt.id);
+        }
         let xref = self.bytes.len();
         let size = self.offsets.len();
         writeln!(self.bytes, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
@@ -45,20 +57,24 @@ impl Pdf {
         }
         writeln!(
             self.bytes,
-            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+            "trailer\n<< /Size {size} /Root 1 0 R{secure} >>\nstartxref\n{xref}\n%%EOF"
         )
         .unwrap();
         self.bytes
     }
 }
-pub fn encode(doc: &Text) -> Result<Vec<u8>> {
+/// A PDF of the document, encrypted with AES-256 when there is a password.
+pub fn encode(doc: &Text, password: Option<&crypt::Password>) -> Result<Vec<u8>> {
     let mut canvas = Canvas::new()?;
     let pages = paginate(&mut canvas, doc)?;
     let mut pdf = Pdf {
         bytes: b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec(),
         offsets: vec![0; 4 + 3 * pages.len()],
+        crypt: password.map(crypt::Pdf::new).transpose()?,
     };
-    pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    // AES-256 is part of PDF 2.0, or of 1.7 with Adobe's extension level 8.
+    let level = if password.is_some() { " /Extensions << /ADBE << /BaseVersion /1.7 /ExtensionLevel 8 >> >>" } else { "" };
+    pdf.object(1, format!("<< /Type /Catalog /Pages 2 0 R{level} >>").as_bytes());
     let kids = (0..pages.len())
         .map(|i| format!("{} 0 R ", 4 + 3 * i))
         .collect::<String>();

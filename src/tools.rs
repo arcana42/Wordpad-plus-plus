@@ -4,6 +4,7 @@ use files::Result;
 use windows_sys::Win32::Globalization::{GetDateFormatW, GetTimeFormatW};
 #[path = "panel.rs"]
 mod panel;
+pub use panel::password;
 pub fn dates() -> [String; 7] {
     let formatted = |time: bool, flags: u32, pattern: &str| {
         let mut buf = [0u16; 256];
@@ -41,7 +42,7 @@ pub unsafe fn open(app: &App, id: u16) -> Result<()> {
 
 #[path = "ole.rs"]
 mod ole;
-pub use ole::{browse_object, capture_objects, embedded_objects, enable_storage, object_positions};
+pub use ole::{attachment_at, browse_object, capture_objects, embedded_objects, enable_storage, object_positions};
 
 type Raw = *mut std::ffi::c_void;
 #[derive(Default)]

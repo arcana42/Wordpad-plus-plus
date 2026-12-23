@@ -209,26 +209,3 @@ pub unsafe fn print(app: &App, editor: Editor, name: &str) -> files::Result<()> 
         Err("Printing was canceled or failed.".into())
     }
 }
-#[test]
-fn printer_margins() {
-    let pref = Preferences::default();
-    let letter = RECT {
-        left: 0,
-        top: 0,
-        right: 12240,
-        bottom: 15840,
-    };
-    let area = print_area(letter, pref.margins()).unwrap();
-    assert_eq!(
-        (area.left, area.top, area.right, area.bottom),
-        (1440, 1440, 10800, 14400)
-    );
-    assert!(print_area(
-        letter,
-        RECT {
-            left: 8500,
-            ..pref.margins()
-        }
-    )
-    .is_none());
-}

@@ -33,6 +33,7 @@ impl Editor {
         let areas = crate::onenote::take_areas(&mut doc);
         let page = Self::new(Content::Document(doc))?;
         page.set_free_pictures(true);
+        page.notes.set(true);
         for (at, blocks) in areas {
             let paras = blocks
                 .into_iter()

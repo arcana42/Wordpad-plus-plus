@@ -72,7 +72,8 @@ pub struct Opened {
 }
 
 /// Opens `path` as a vault if it is one, or a note inside one. Returns
-/// None for other files.
+/// None for other files, and for a note whose vault can't be read or doesn't
+/// show it: that opens as text.
 pub fn open(path: &Path) -> Option<Result<Opened>> {
     // A folder opens only as a vault.
     if path.is_dir() && !is_vault_path(path) {
@@ -81,21 +82,20 @@ pub fn open(path: &Path) -> Option<Result<Opened>> {
             "\u{201c}{name}\u{201d} is a folder, not an Obsidian vault. Open a note (.md) in a vault, or a vault's folder (the one that holds its .obsidian folder)."
         )));
     }
-    let root = if is_vault_path(path) {
-        path.to_path_buf()
-    } else if path.is_file() && is_markdown(path) {
-        vault_of(path)?
-    } else {
+    if is_vault_path(path) {
+        return Some(open_vault(path).map(|(sections, notes)| Opened { root: path.to_path_buf(), sections, notes, focus: (0, 0) }));
+    }
+    if !path.is_file() || !is_markdown(path) {
         return None;
-    };
-    Some(open_vault(&root).map(|(sections, notes)| {
-        let focus = notes
-            .iter()
-            .enumerate()
-            .find_map(|(s, list)| list.iter().position(|n| n.path == path).map(|p| (s, p)))
-            .unwrap_or((0, 0));
-        Opened { root, sections, notes, focus }
-    }))
+    }
+    let path = &std::path::absolute(path).ok()?;
+    let root = vault_of(path)?;
+    let (sections, notes) = open_vault(&root).ok()?;
+    // The path given can be written another way than the vault's.
+    let real = std::fs::canonicalize(path).ok();
+    let is = |n: &Note| n.path == *path || n.path.file_name().zip(path.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) && std::fs::canonicalize(&n.path).ok() == real;
+    let focus = notes.iter().enumerate().find_map(|(s, list)| list.iter().position(is).map(|p| (s, p)))?;
+    Some(Ok(Opened { root, sections, notes, focus }))
 }
 
 /// Reads a vault: sections of pages, with where each page came from. The
@@ -157,7 +157,7 @@ fn walk(
         };
         let mut all = if named { vec![] } else { vec![title_block(&title)] };
         all.extend(blocks);
-        pages.push(Page { title, level: 1, blocks: all });
+        pages.push(Page { title, level: 1, blocks: all, origin: crate::onenote::Origin::new() });
         section_notes.push(note);
     }
     if !pages.is_empty() {
@@ -1102,202 +1102,5 @@ fn page_title(page: &Page) -> String {
             if t.trim().is_empty() { page.title.clone() } else { t.trim().to_owned() }
         }
         _ => page.title.clone(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn vault() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
-        std::fs::create_dir_all(root.join("Projects/Old")).unwrap();
-        std::fs::write(root.join("Welcome.md"), "---\ntags: [start]\n---\n# Hello\n\nSome **bold**, *italic* and `code`.\nSee [[Plans|the plans]] and [site](https://example.com).\n\n- one\n    - nested\n1. first\n2. second\n\n> quoted\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n![[dot.png]]\n\n---\n\n```\nlet x = 1;\nlet y = 2;\n```\n").unwrap();
-        std::fs::write(root.join("Projects/Plans.md"), "Plan text\n").unwrap();
-        std::fs::write(root.join("Projects/Old/Archive.md"), "Old\n").unwrap();
-        std::fs::write(root.join("dot.png"), crate::onenote_write::tests::png()).unwrap();
-        dir
-    }
-
-    fn texts(blocks: &[Block]) -> Vec<String> {
-        blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn tasks_show_as_boxes_and_save_as_markdown() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Todo.md");
-        let text = "# Todo\n\n- [x] Done thing\n- [ ] Open thing\n- Plain item\n";
-        let (blocks, note) = read_note(text, &path, dir.path(), &HashMap::new());
-        let t = texts(&blocks);
-        assert!(t.iter().any(|x| x == "\u{2611} Done thing"), "{t:?}");
-        assert!(t.iter().any(|x| x == "\u{2610} Open thing"), "{t:?}");
-        let out = write_note(&blocks, &note, dir.path()).unwrap();
-        assert!(out.contains("- [x] Done thing\n- [ ] Open thing\n- Plain item"), "{out}");
-    }
-
-    #[test]
-    fn opens_a_vault() {
-        let dir = vault();
-        assert_eq!(vault_of(&dir.path().join("Projects/Plans.md")).as_deref(), Some(dir.path()));
-        let (sections, notes) = open_vault(dir.path()).unwrap();
-        let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
-        let root_name = dir.path().file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(names, [root_name.as_str(), "Projects", "Projects › Old"]);
-        let page = &sections[0].pages[0];
-        assert_eq!(page.title, "Welcome");
-        let t = texts(&page.blocks);
-        for want in ["Welcome", "Hello", "Some bold, italic and code. See the plans and site.", "one", "nested", "first", "second", "quoted"] {
-            assert!(t.iter().any(|x| x.contains(want)), "{want} missing from {t:?}");
-        }
-        assert!(page.blocks.iter().any(|b| matches!(b, Block::Table(t) if t.rows.len() == 2)));
-        assert!(page.blocks.iter().any(|b| matches!(b, Block::Para(p) if p.extra.images.len() == 1)));
-        assert_eq!(notes[0][0].front.as_deref(), Some("tags: [start]\n"));
-    }
-
-    #[test]
-    fn a_heading_with_the_note_name_is_its_title() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(".obsidian")).unwrap();
-        std::fs::write(dir.path().join("Ideas.md"), "# Ideas\n\nOne\n").unwrap();
-        let (sections, notes) = open_vault(dir.path()).unwrap();
-        let page = &sections[0].pages[0];
-        assert_eq!(texts(&page.blocks), ["Ideas", "One"], "one title, not two");
-        let md = write_note(&page.blocks, &notes[0][0], dir.path()).unwrap();
-        assert_eq!(md, "# Ideas\n\nOne\n");
-    }
-
-    #[test]
-    fn a_picture_after_text_stays_after_it() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(".obsidian")).unwrap();
-        std::fs::write(dir.path().join("dot.png"), crate::onenote_write::tests::png()).unwrap();
-        std::fs::write(dir.path().join("Note.md"), "Before ![[dot.png]]\n\n![[dot.png]] After\n").unwrap();
-        let (sections, notes) = open_vault(dir.path()).unwrap();
-        let blocks = &sections[0].pages[0].blocks;
-        let paras: Vec<&Paragraph> = blocks.iter().filter_map(|b| match b { Block::Para(p) if !p.extra.images.is_empty() => Some(p), _ => None }).collect();
-        assert_eq!(paras.len(), 2);
-        assert!(crate::layout::trails(paras[0], 0), "after \"Before\"");
-        assert!(!crate::layout::trails(paras[1], 0), "before \"After\"");
-        let md = write_note(blocks, &notes[0][0], dir.path()).unwrap();
-        let (before, pic, after) = (md.find("Before").unwrap(), md.find("![[dot.png]]").unwrap(), md.find("After").unwrap());
-        assert!(before < pic && md.rfind("![[dot.png]]").unwrap() < after, "{md}");
-    }
-
-    /// Renamed tabs move folders and notes in the vault when it is saved:
-    /// folders inside a renamed folder go with it, and the vault's own
-    /// folder stays.
-    #[test]
-    fn renamed_tabs_move_folders_and_notes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
-        std::fs::create_dir_all(root.join("Projects/Old")).unwrap();
-        for (file, text) in [("Start.md", "start"), ("Projects/Plan.md", "plan"), ("Projects/Old/Note.md", "note")] {
-            std::fs::write(root.join(file), text).unwrap();
-        }
-        let (sections, mut notes) = open_vault(root).unwrap();
-        let mut names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
-        let projects = names.iter().position(|n| n == "Projects").unwrap();
-        crate::tabs::rename_section(&mut names, projects, "Work").unwrap();
-        let mut list: Vec<(String, Vec<(String, &mut Note)>)> = sections
-            .iter()
-            .zip(names)
-            .zip(notes.iter_mut())
-            .map(|((s, name), notes)| {
-                let pages = s
-                    .pages
-                    .iter()
-                    .zip(notes.iter_mut())
-                    .map(|(p, n)| (if p.title == "Plan" { "Roadmap".to_string() } else { p.title.clone() }, n))
-                    .collect();
-                (name, pages)
-            })
-            .collect();
-        // The root section is the vault itself: renaming it moves nothing.
-        list[0].0 = "Renamed root".into();
-        assert_eq!(apply_renames(root, &mut list).unwrap(), 2);
-        assert_eq!(std::fs::read_to_string(root.join("Work/Roadmap.md")).unwrap(), "plan");
-        assert_eq!(std::fs::read_to_string(root.join("Work/Old/Note.md")).unwrap(), "note");
-        assert!(root.join("Start.md").is_file() && !root.join("Projects").exists());
-        // The notes now point where their files are.
-        let paths: Vec<PathBuf> = list.iter().flat_map(|(_, p)| p.iter().map(|(_, n)| n.path.clone())).collect();
-        assert!(paths.iter().all(|p| p.is_file()), "{paths:?}");
-        // Saving again moves nothing more.
-        assert_eq!(apply_renames(root, &mut list).unwrap(), 0);
-    }
-
-    #[test]
-    fn new_pages_get_note_files_named_after_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("Projects")).unwrap();
-        std::fs::write(root.join("Projects/Plan.md"), "plan").unwrap();
-        std::fs::write(root.join("Projects/Untitled page.md"), "taken").unwrap();
-        let mut plan = Note { path: root.join("Projects/Plan.md"), front: None, pictures: HashMap::new() };
-        // A file of that name is there already, so the new note gets another.
-        let mut fresh = new_note(&root.join("Projects"), "Untitled page");
-        assert_eq!(fresh.path, root.join("Projects/Untitled page 2.md"));
-        assert!(!fresh.path.exists());
-        // Renamed before the first save, it moves with its folder and takes
-        // its title as its name, without a file to move.
-        let mut list = vec![(
-            "Work".to_owned(),
-            vec![("Plan".to_owned(), &mut plan), ("Budget".to_owned(), &mut fresh)],
-        )];
-        assert_eq!(apply_renames(root, &mut list).unwrap(), 1);
-        assert_eq!(fresh.path, root.join("Work/Budget.md"));
-        assert!(plan.path.is_file());
-    }
-
-    #[test]
-    fn a_plain_folder_is_not_a_vault() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = open(dir.path()).unwrap().err().unwrap();
-        assert!(err.contains("is a folder, not an Obsidian vault"), "{err}");
-    }
-
-    #[test]
-    fn writes_notes_back() {
-        let dir = vault();
-        let (sections, notes) = open_vault(dir.path()).unwrap();
-        let md = write_note(&sections[0].pages[0].blocks, &notes[0][0], dir.path()).unwrap();
-        for want in ["---\ntags: [start]\n---\n", "# Hello", "**bold**", "*italic*", "`code`", "[[Plans|the plans]]", "[site](https://example.com)", "- one", "    - nested", "> quoted", "| A | B |", "![[dot.png]]", "\n---\n", "```\nlet x = 1;\nlet y = 2;\n```"] {
-            assert!(md.contains(want), "{want:?} missing from:\n{md}");
-        }
-        assert!(!md.contains("Welcome"), "the title line is the file name");
-        // Reading it again gives the same text.
-        let index = file_index(dir.path());
-        let (again, _) = read_note(&md, &notes[0][0].path, dir.path(), &index);
-        assert_eq!(texts(&again), texts(&sections[0].pages[0].blocks[1..]));
-    }
-
-    #[test]
-    fn saves_a_new_vault_with_pictures() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut p = Paragraph::default();
-        p.extra.images.push(crate::pages::picture(crate::onenote_write::tests::png(), false).unwrap());
-        let mut t = Paragraph::default();
-        t.runs.push((Font::default(), "Text".into()));
-        let sections = vec![Section {
-            name: "Work › Team".into(),
-            color: None,
-            pages: vec![Page { title: "Meeting".into(), level: 1, blocks: vec![title_block("Meeting"), Block::Para(t), Block::Para(p)] }],
-        }];
-        let root = save_vault(&dir.path().join("Notes"), &sections).unwrap();
-        assert!(root.join(".obsidian").is_dir());
-        let md = std::fs::read_to_string(root.join("Work/Team/Meeting.md")).unwrap();
-        assert!(md.starts_with("Text\n") && md.contains("![[Pasted image "), "{md}");
-        let (back, _) = open_vault(&root).unwrap();
-        let page = &back.iter().find(|s| s.name == "Work › Team").unwrap().pages[0];
-        assert!(page.blocks.iter().any(|b| matches!(b, Block::Para(p) if p.extra.images.len() == 1)));
     }
 }

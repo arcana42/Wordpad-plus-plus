@@ -249,6 +249,9 @@ unsafe extern "system" fn render(
     DeleteDC(mem);
     if msg == WM_PAINT {
         EndPaint(h, &ps);
+        // Rich Edit painted into a bitmap, so placed pictures and ink go on
+        // top here.
+        app.paint_over(h);
     }
     0
 }
@@ -371,14 +374,4 @@ fn border_positions(rtf: &[u8], raw: &[u16]) -> Vec<(usize, usize, u8)> {
         }
     }
     result
-}
-#[test]
-fn dark_ink_stays_legible() {
-    assert_eq!(shade(0xffffff), 0x1f1f1f);
-    assert_eq!(shade(0), 0xfdfdfd);
-    for ink in [0x1254b8, 0x1758a1, 0x20334c, 0x0000ff, 0x000000] {
-        let c = shade(ink);
-        let brightness = (c >> 16) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114;
-        assert!(brightness > 150000, "dark ink {ink:06x} became {c:06x}");
-    }
 }

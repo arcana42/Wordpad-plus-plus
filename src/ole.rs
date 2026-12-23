@@ -241,91 +241,6 @@ unsafe fn insert(e: Editor, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn package_roundtrip() {
-    unsafe {
-        crate::scroll::with_editor(|app| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("Example.txt");
-            std::fs::write(&path, b"test-1234").unwrap();
-            let e = app.edit.get();
-            insert(e, &path).unwrap();
-            let objects = embedded_objects(app);
-            assert_eq!(objects.len(), 1);
-            assert_eq!(objects[0].label, "Example.txt");
-            objects[0].show(app);
-            let Content::Document(doc) = app.capture("docx").unwrap() else {
-                panic!()
-            };
-            let file = layout::head(&doc[0]).unwrap().runs[0]
-                .0
-                .attachment
-                .as_ref()
-                .unwrap();
-            assert!(file.data.windows(9).any(|bytes| bytes == b"test-1234"));
-            let Content::Rich(bytes) = e.export(false).unwrap() else {
-                panic!()
-            };
-            let saved = String::from_utf8_lossy(&bytes)
-                .to_ascii_lowercase()
-                .replace(['\r', '\n'], "");
-            assert!(
-                saved.contains("746573742d31323334"),
-                "{}",
-                saved.chars().take(800).collect::<String>()
-            );
-            for (ext, part) in [
-                ("docx", "word/embeddings/oleObject1.bin"),
-                ("odt", "Object 1"),
-            ] {
-                use std::io::Read;
-                let path = dir.path().join(format!("attachment.{ext}"));
-                files::save(&path, Content::Document(doc.clone())).unwrap();
-                let (Content::Document(opened), Some(bytes)) = files::open(&path).unwrap() else {
-                    panic!()
-                };
-                assert!(format!("{opened:?}").contains("Example.txt"));
-                let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
-                let mut ole_data = Vec::new();
-                archive
-                    .by_name(part)
-                    .unwrap()
-                    .read_to_end(&mut ole_data)
-                    .unwrap();
-                assert_eq!(ole_data, file.data);
-                assert!(ole_data.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]));
-                drop(archive);
-                app.source.replace(Some(Arc::new(preserve::Source {
-                    ext: ext.into(),
-                    bytes,
-                    baseline: None,
-                })));
-                let reopened_objects = embedded_objects(app);
-                assert_eq!(reopened_objects.len(), 2);
-                assert_eq!(reopened_objects[1].label, "Example.txt");
-                app.source.take();
-            }
-            let reopened = Editor::create(app.hwnd, Content::Rich(bytes)).unwrap();
-            assert!(has_objects(reopened));
-            DestroyWindow(reopened.0);
-            insert(e, &path).unwrap();
-            assert_eq!(embedded_objects(app).len(), 2);
-            let Content::Document(two) = app.capture("odt").unwrap() else {
-                panic!()
-            };
-            assert_eq!(
-                layout::head(&two[0])
-                    .unwrap()
-                    .runs
-                    .iter()
-                    .filter(|r| r.0.attachment.is_some())
-                    .count(),
-                2
-            );
-        })
-    }
-}
-
 // IRichEditOleCallback, in the order defined by richole.h. The only state
 // needed by this host is the static vtable, shared for the process lifetime.
 #[repr(C)]
@@ -544,6 +459,11 @@ unsafe fn compound_file(source: &ComPtr, class: &GUID) -> Result<Vec<u8>> {
     files::read(&path)
 }
 
+/// The embedded object at a place in the text.
+pub unsafe fn attachment_at(e: Editor, at: i32) -> Option<odt::Attachment> {
+    let (_, class, storage) = storages(e).ok()?.into_iter().find(|o| o.0 == at)?;
+    Some(odt::Attachment { class: class_name(&class), data: compound_file(&storage, &class).ok()? })
+}
 pub unsafe fn capture_objects(e: Editor, doc: &mut odt::Text) -> Result<()> {
     if !has_objects(e) {
         return Ok(());

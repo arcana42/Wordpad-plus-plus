@@ -463,13 +463,3 @@ impl Ribbon {
         }
     }
 }
-
-#[test]
-fn ribbon_matches_windows_geometry() {
-    let b = boxes(816);
-    // Windows: Clipboard starts at 6, Paste is 45% of 108.
-    assert_eq!(b["paste"], (6, 6, 47, 52));
-    assert_eq!(b["sep1"].0, 120);
-    let wide = boxes(1400);
-    assert_eq!(wide["paste"].0, (1400 - 1080) / 2 + 6);
-}

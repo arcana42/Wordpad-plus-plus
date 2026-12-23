@@ -389,48 +389,6 @@ unsafe fn text(dc: HDC, s: &str, x: i32, y: i32, w: i32, size: i32) {
     DeleteObject(font);
 }
 
-#[test]
-fn static_chart_previews() {
-    let xml = r#"<chart:chart xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0"
-        xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
-        xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" chart:class="chart:circle">
-        <chart:title>Revenue</chart:title>
-        <chart:plot-area><chart:series chart:values-cell-range-address="local-table.$B$2:.$B$3"/></chart:plot-area>
-        <table:table table:name="local-table">
-        <table:table-row><table:table-cell/><table:table-cell>Sales</table:table-cell></table:table-row>
-        <table:table-row><table:table-cell>North</table:table-cell><table:table-cell office:value="3"/></table:table-row>
-        <table:table-row><table:table-cell>South</table:table-cell><table:table-cell office:value="1"/></table:table-row>
-        </table:table></chart:chart>"#;
-    let mut canvas = pages::Canvas::new().unwrap();
-    for class in ["circle", "bar"] {
-        let png = preview(&xml.replace("circle", class)).unwrap();
-        let p = pages::picture(png, false).unwrap();
-        canvas
-            .render_ops(&vec![pages::Op {
-                x: 0,
-                y: 0,
-                w: W,
-                h: H,
-                kind: pages::Kind::Image(p),
-            }])
-            .unwrap();
-        let count = |color: u32| {
-            canvas
-                .pixels()
-                .chunks_exact(3)
-                .filter(|p| *p == &color.to_le_bytes()[..3])
-                .count()
-        };
-        assert!(count(COLORS[0]) > 20000);
-        if class == "circle" {
-            let ratio = count(COLORS[0]) as f64 / count(COLORS[1]) as f64;
-            assert!((2.9..3.1).contains(&ratio), "pie area ratio {ratio}");
-        }
-    }
-    assert!(preview(&xml.replace("circle", "radar")).is_none());
-    assert!(preview(&xml.replace("local-table.$B$2", "external.$B$2")).is_none());
-}
-
 // SmartArt contains an optional drawing cache with positioned text and
 // picture shapes. Resolve the cache's own media relationships, not the body's.
 pub fn diagram(

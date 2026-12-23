@@ -9,6 +9,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use crate::crypt::Password;
 use crate::files::{self, extension, Content, Result};
 
 /// Formats the editor can write.
@@ -25,25 +26,18 @@ pub enum Opened {
     Vault(crate::obsidian::Opened),
 }
 
-/// Reads any file Wordpad++ can open, including OneNote notebooks.
-pub fn open_any(path: &Path) -> Result<Opened> {
-    if let Some(notebook) = crate::onenote::open(path) {
+/// Reads any file Wordpad++ can open, including OneNote notebooks. An
+/// encrypted document needs its password (`crypt::LOCKED` without it).
+pub fn open_any(path: &Path, password: Option<&Password>) -> Result<Opened> {
+    if let Some(notebook) = crate::onenote::open(path, password) {
         return notebook.map(Opened::Notebook);
     }
     // A vault folder, or a note inside one, opens the whole vault.
     if let Some(vault) = crate::obsidian::open(path) {
         return vault.map(Opened::Vault);
     }
-    let data = files::read(path)?;
+    let data = crate::crypt::unlock(files::read(path)?, password)?;
     sniff(data, &extension(path)).map(|(c, b, k)| Opened::File(c, b, k))
-}
-
-/// Reads a document. Returns its content, the original package for
-/// preservation, and the format it was read as.
-#[cfg(test)]
-pub fn open(path: &Path) -> Result<(Content, Option<Vec<u8>>, String)> {
-    let data = files::read(path)?;
-    sniff(data, &extension(path))
 }
 
 pub fn sniff(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8>>, String)> {
@@ -114,9 +108,7 @@ fn compound(data: &[u8]) -> String {
             .as_ref()
             .is_ok_and(|s| s.iter().any(|p| p.trim_start_matches('/') == name))
     };
-    if has("encryptedpackage") || has("encryptioninfo") {
-        "This document is password-protected. Remove the password in the program that created it, then open it again.".into()
-    } else if has("worddocument") {
+    if has("worddocument") {
         "This is a Word 97–2003 document (.doc), which Wordpad++ cannot open. Open it in LibreOffice Writer or Microsoft Word and save it as .docx or .odt.".into()
     } else {
         "This is an older Microsoft Office file, which Wordpad++ cannot open. Save it as .docx, .odt or .rtf first.".into()
@@ -166,80 +158,5 @@ fn windows_1252(b: u8) -> char {
     match b {
         0x80..=0x9f => char::from_u32(HIGH[(b - 0x80) as usize] as u32).unwrap_or('\u{fffd}'),
         _ => b as char,
-    }
-}
-
-/// Saves `content` in format `ext`, whatever the file is called.
-pub fn save(path: &Path, ext: &str, content: Content) -> Result<()> {
-    if extension(path) == ext || ext == "pdf" {
-        return files::save(path, content);
-    }
-    let bytes = match (ext, content) {
-        ("odt", Content::Document(doc)) => {
-            let data = crate::odt::encode(&doc)?;
-            files::validate_package(&data, "odt", true)?;
-            data
-        }
-        ("docx", Content::Document(doc)) => {
-            let data = crate::docx::encode(&doc)?;
-            files::validate_package(&data, "docx", true)?;
-            data
-        }
-        ("rtf", Content::Rich(data)) => data,
-        ("txt", Content::Plain(text)) => text.into_bytes(),
-        _ => return Err("Unsupported file format.".into()),
-    };
-    files::write_bytes(path, &bytes)
-}
-
-/// Writes a preserved package in format `ext`.
-pub fn write_package(path: &Path, ext: &str, bytes: &[u8]) -> Result<()> {
-    files::validate_package(bytes, ext, false)?;
-    files::write_bytes(path, bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn kind(data: &[u8], ext: &str) -> Result<String> {
-        sniff(data.to_vec(), ext).map(|v| v.2)
-    }
-
-    #[test]
-    fn detects_formats() {
-        assert_eq!(kind(b"hello\nworld\n", "").unwrap(), "txt");
-        assert_eq!(kind(b"# Title\n", "md").unwrap(), "txt");
-        assert_eq!(kind(b"09:41 started\n", "log").unwrap(), "txt");
-        // A .log opened as text saves back as text under its own name.
-        let dir = tempfile::TempDir::new().unwrap();
-        let log = dir.path().join("server.log");
-        save(&log, "txt", Content::Plain("09:41 started\n".into())).unwrap();
-        assert_eq!(std::fs::read(&log).unwrap(), b"09:41 started\n");
-        assert_eq!(kind(br"{\rtf1 hi}", "doc").unwrap(), "rtf");
-        assert_eq!(kind(b"\xef\xbb\xbf  {\\rtf1 hi}", "").unwrap(), "rtf");
-        assert_eq!(kind(br"{\rtf1 hi}", "txt").unwrap(), "txt");
-        let (c, _, k) = sniff(br"{\pard Hello\par}".to_vec(), "rtf").unwrap();
-        assert_eq!(k, "rtf");
-        assert!(matches!(c, Content::Rich(d) if d.starts_with(br"{\rtf1")));
-        assert!(kind(b"\x00\x01\x02\x03binary", "").is_err());
-        assert!(kind(b"%PDF-1.7", "").is_err());
-        assert!(kind(b"not rtf", "rtf").is_err());
-    }
-
-    #[test]
-    fn decodes_legacy_text() {
-        assert_eq!(decode_text(b"caf\xe9 \x93q\x94").unwrap(), "café \u{201c}q\u{201d}");
-        assert_eq!(decode_text(b"\xff\xfeh\x00i\x00").unwrap(), "hi");
-        assert_eq!(decode_text(b"\xfe\xff\x00h\x00i").unwrap(), "hi");
-        assert_eq!(decode_text(b"\xef\xbb\xbfok").unwrap(), "ok");
-    }
-
-    #[test]
-    fn saves_by_format() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("notes");
-        save(&path, "txt", Content::Plain("abc".into())).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
     }
 }

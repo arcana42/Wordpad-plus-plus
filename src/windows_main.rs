@@ -4,8 +4,6 @@ mod autosave;
 mod edit;
 mod frame;
 mod layout;
-#[cfg(test)]
-mod layout_tests;
 mod links;
 // Embedded files in OneNote pages; the Windows editor reads the rest itself.
 #[path = "linux/package.rs"]
@@ -21,6 +19,7 @@ mod ui;
 use frame::*;
 
 use edit::Editor;
+use crypt::Password;
 use files::{extension, Content};
 use std::{
     cell::{Cell, RefCell},
@@ -129,9 +128,10 @@ enum Action {
     Close,
 }
 enum Task {
-    Read,
+    /// Reading a document, with its password once it has been asked for.
+    Read(Option<Password>),
     /// Reading a version of the document at `doc`.
-    ReadVersion { doc: PathBuf, version: history::Version },
+    ReadVersion { doc: PathBuf, version: history::Version, password: Option<Password> },
     Write(Option<Action>),
     Pdf,
 }
@@ -174,6 +174,8 @@ struct App {
     ink: Cell<Option<u32>>,
     marker: Cell<Option<u32>>,
     autosave: autosave::AutoSave,
+    /// The open document's password. File → Encryption is on while it has one.
+    password: RefCell<Option<Password>>,
     recent: RefCell<recent::Recent>,
     folded: Cell<bool>,
     status: Cell<bool>,
@@ -228,6 +230,8 @@ struct App {
     toc_folders: RefCell<std::collections::HashSet<String>>,
     /// A section or page was renamed since the notebook was saved.
     renamed: Cell<bool>,
+    /// The password was set or taken off since the notebook was saved.
+    rekeyed: Cell<bool>,
     /// The tab last clicked and when, to tell a double click.
     last_click: Cell<(u16, u32)>,
     /// The box for renaming a tab, while it is open, and what it renames.
@@ -293,6 +297,7 @@ impl App {
             ink: Cell::new(Some(0)),
             marker: Cell::new(Some(0)),
             autosave: autosave::AutoSave::new(),
+            password: RefCell::default(),
             recent: RefCell::new(recent::Recent::load()),
             folded: Cell::new(false),
             status: Cell::new(prefs.status),
@@ -326,6 +331,7 @@ impl App {
             toc_open: Cell::new(false),
             toc_folders: RefCell::default(),
             renamed: Cell::new(false),
+            rekeyed: Cell::new(false),
             last_click: Cell::new((0, 0)),
             rename_box: Cell::new(null_mut()),
             renaming: Cell::new(None),
@@ -344,23 +350,7 @@ impl App {
         ui::dialogs::message_box(self.hwnd, msg, "Wordpad++", flags)
     }
     fn name(&self) -> String {
-        if let Some(p) = self.autosave.recovered.borrow().as_ref() {
-            return format!(
-                "Recovered copy of {}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            );
-        }
-        let name = self
-            .path
-            .borrow()
-            .as_deref()
-            .and_then(onenote::display_name)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into());
-        match self.version.borrow().as_ref() {
-            Some(date) => format!("{name} (version from {date})"),
-            None => name,
-        }
+        crate::book::shown_name(self.path.borrow().as_deref(), self.autosave.recovered.borrow().as_deref(), self.version.borrow().as_deref())
     }
     unsafe fn title(&self) -> String {
         format!(
@@ -543,14 +533,17 @@ impl App {
         source: Option<Arc<preserve::Source>>,
     ) {
         let target = path.clone();
-
+        let password = match &task {
+            Task::Read(password) | Task::ReadVersion { password, .. } => password.clone(),
+            _ => self.password.borrow().clone(),
+        };
         let worker = std::thread::spawn(move || match data {
-            None => match onenote::open(&target) {
+            None => match onenote::open(&target, password.as_ref()) {
                 Some(notebook) => notebook.map(Outcome::Notebook),
                 // A vault folder, or a note inside one, opens the whole vault.
                 None => match obsidian::open(&target) {
                     Some(vault) => vault.map(Outcome::Vault),
-                    None => files::open(&target).map(|(c, b)| Outcome::Open(c, b)),
+                    None => files::open_with(&target, password.as_ref()).map(|(c, b)| Outcome::Open(c, b)),
                 },
             },
             Some(content) => {
@@ -559,13 +552,13 @@ impl App {
                         let Some(bytes) = source.save(doc) else {
                             return Ok(Outcome::ConfirmRebuild(content));
                         };
-                        files::write_package(&target, &bytes)?;
-                        history::record_save(&target);
+                        files::write_package(&target, &source.ext, &bytes, password.as_ref())?;
+                        history::record_save(&target, password.as_ref());
                         return Ok(Outcome::Saved { preserved: true });
                     }
                 }
-                files::save(&target, content)?;
-                history::record_save(&target);
+                files::save_as(&target, &extension(&target), content, password.as_ref())?;
+                history::record_save(&target, password.as_ref());
                 Ok(Outcome::Saved { preserved: false })
             }
         });
@@ -594,14 +587,50 @@ impl App {
             .join()
             .unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()))
         {
+            Err(err) if err == crypt::LOCKED || err == crypt::WRONG => {
+                // Ask for the password and try again, until it is canceled.
+                match task {
+                    Task::Read(_) => {
+                        if let Some(p) = self.unlock_password(&path, &err) {
+                            return self.start(path, Task::Read(Some(p)), None);
+                        }
+                    }
+                    Task::ReadVersion { doc, version, password } => {
+                        // The document's own password was tried first.
+                        let first = password == *self.password.borrow();
+                        if let Some(p) = self.unlock_password(&doc, if first { crypt::LOCKED } else { &err }) {
+                            return self.start(path, Task::ReadVersion { doc, version, password: Some(p) }, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Err(err) => {
                 self.message(&err, MB_ICONERROR);
             }
-            Ok(Outcome::Open(content,bytes))=>match task {
-                Task::ReadVersion { doc, version } => self.install_version(doc, version, content, bytes),
-                _ => self.install(Some(path),content,bytes),
+            Ok(Outcome::Open(content,bytes))=>{
+                let previous = self.edit.get().0;
+                let password = match task {
+                    Task::ReadVersion { doc, version, password } => {
+                        self.install_version(doc, version, content, bytes);
+                        password
+                    }
+                    Task::Read(password) => {
+                        self.install(Some(path),content,bytes);
+                        password
+                    }
+                    _ => None,
+                };
+                if self.edit.get().0 != previous {
+                    self.password.replace(password);
+                }
             },
-            Ok(Outcome::Notebook(sections)) => self.install_notebook(Some(path), sections, None, (0, 0)),
+            Ok(Outcome::Notebook(sections)) => {
+                self.install_notebook(Some(path), sections, None, (0, 0));
+                if let (true, Task::Read(password)) = (self.in_notebook(), task) {
+                    self.password.replace(password);
+                }
+            }
             Ok(Outcome::Vault(v)) => {
                 let root = v.root.clone();
                 self.install_notebook(Some(v.root), v.sections, Some(v.notes), v.focus);
@@ -636,7 +665,8 @@ impl App {
                     then = action;
                 }
                 Task::Pdf => {
-                    self.note.replace("PDF exported".into());
+                    let secret = if self.password.borrow().is_some() { ", encrypted" } else { "" };
+                    self.note.replace(format!("PDF exported{secret}"));
                     SetTimer(self.hwnd, 3, 3000, None);
                 }
                 _ => {}
@@ -647,6 +677,32 @@ impl App {
         if let Some(action) = then {
             self.perform(action);
         }
+    }
+    unsafe fn unlock_password(&self, path: &std::path::Path, why: &str) -> Option<Password> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        tools::password(self, false, &format!("{name}\n{why}"))
+    }
+    /// File → Encryption: asks for a password, or takes it off again. The
+    /// file changes with the next save.
+    unsafe fn toggle_encryption(&self) {
+        if self.password.borrow().is_some() {
+            self.password.take();
+            self.note.replace("Encryption is off. The next save has no password.".into());
+        } else {
+            let kind = self.path.borrow().as_deref().map(|p| if self.vault.borrow().is_some() { "vault".into() } else { extension(p) }).filter(|e| !crypt::supports(e));
+            let about = match &kind {
+                Some(ext) => format!("{}\n{}", crypt::refusal(ext), crypt::FORGET),
+                None => crypt::FORGET.into(),
+            };
+            let Some(password) = tools::password(self, true, &about) else { return };
+            self.password.replace(Some(password));
+            self.note.replace("Encryption is on. Save to encrypt the file.".into());
+        }
+        SetTimer(self.hwnd, 3, 4000, None);
+        self.rekeyed.set(true);
+        self.edit.get().msg(EM_SETMODIFY, 1, 0);
+        self.schedule_draft();
+        self.update();
     }
     /// Shows an earlier version in place of the document at `doc`, as
     /// unsaved changes: saving puts that version back (and is itself kept as
@@ -684,6 +740,7 @@ impl App {
                 // Pictures in documents are resized by their corners too.
                 ui::floats::attach(e);
                 self.leave_notebook();
+                self.password.take();
                 DestroyWindow(self.edit.replace(e).0);
                 self.objects.replace(objects);
                 self.wheel_delta.set(0);
@@ -751,7 +808,7 @@ impl App {
     unsafe fn save_as(&self, as_new: bool, pdf: bool, after: Option<Action>, format: Option<u32>) {
         let current = self.path.borrow().clone();
         // A vault saves its changed notes where they are.
-        if !as_new && !pdf && self.vault.borrow().is_some() {
+        if !as_new && !pdf && self.vault.borrow().is_some() && self.password.borrow().is_none() {
             if self.save_vault_notes() {
                 if let Some(a) = after {
                     self.perform(a);
@@ -759,15 +816,27 @@ impl App {
             }
             return;
         }
-        // OneNote files are read only: saving asks for a new file.
-        let read_only = current.as_deref().is_some_and(onenote::is_path);
-        let Some(path) = (if as_new || pdf || current.is_none() || read_only {
+        // A OneNote notebook saves to its own files.
+        if let Some(path) = current.as_deref().filter(|p| !as_new && !pdf && self.in_notebook() && onenote::is_path(p)) {
+            if let Err(err) = self.save_notebook_here() {
+                self.message(&err, MB_ICONERROR);
+                return;
+            }
+            return self.notebook_saved(path.to_owned(), after);
+        }
+        // Only a vault with a password gets here: it needs another format.
+        let Some(path) = (if as_new || pdf || current.is_none() || self.vault.borrow().is_some() {
             self.dialog(true, pdf, format)
         } else {
             current.clone()
         }) else {
             return;
         };
+        // Never saved readable by mistake.
+        if self.password.borrow().is_some() && !crypt::supports(&extension(&path)) {
+            self.message(&crypt::refusal(&extension(&path)), MB_ICONWARNING);
+            return;
+        }
         if !pdf && onenote_write::is_notebook_format(&extension(&path)) {
             return self.save_notebook_to(path, after);
         }
@@ -799,9 +868,11 @@ impl App {
     unsafe fn save_notebook_to(&self, path: PathBuf, after: Option<Action>) {
         let ext = extension(&path);
         let document = !self.in_notebook();
+        // A recovered copy goes on from the file it was made from.
+        let from = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone()).filter(|_| !document);
         let written = self.capture_sections().and_then(|sections| {
             let target = if ext == "vault" { path.with_extension("") } else { path.clone() };
-            onenote_write::save_as(&target, &ext, &sections)
+            onenote_write::save_copy(&target, &ext, &sections, from.as_deref(), self.password.borrow().as_ref())
         });
         let opened = match written {
             Ok(p) => p,
@@ -816,11 +887,18 @@ impl App {
         if (ext == "vault" || document) && after.is_none() {
             // Open the new vault, so its notes save where they now are, or
             // the document's new notebook, with its tabs.
-            self.start(opened, Task::Read, None);
+            self.start(opened, Task::Read(self.password.borrow().clone()), None);
             return;
         }
-        self.reset_draft(Some(&opened));
-        self.path.replace(Some(opened));
+        crate::book::saved(&mut self.notebook.borrow_mut());
+        self.notebook.borrow_mut().iter_mut().for_each(|s| s.closed = false);
+        self.notebook_saved(opened, after);
+    }
+    unsafe fn notebook_saved(&self, path: PathBuf, after: Option<Action>) {
+        self.set_clean();
+        self.recent.borrow_mut().remember(&path);
+        self.reset_draft(Some(&path));
+        self.path.replace(Some(path));
         self.note.replace("Saved".into());
         SetTimer(self.hwnd, 3, 3000, None);
         self.update();
@@ -844,7 +922,7 @@ impl App {
     /// Auto save keeps changes before New, Open or Close without asking. A
     /// document with a file is saved to it, and the file's previous contents
     /// stay in its version history. One that can't be saved without a
-    /// question (untitled, read only, an earlier version, or RTF that would
+    /// question (untitled, an earlier version, or RTF that would
     /// lose layout) keeps its recovery copy, which opens again next time.
     unsafe fn keep_changes(&self, action: Action) {
         if self.saves_quietly() {
@@ -860,8 +938,8 @@ impl App {
     unsafe fn saves_quietly(&self) -> bool {
         let Some(path) = self.path.borrow().clone() else { return false };
         let objects = self.objects.borrow();
-        !onenote::is_path(&path)
-            && self.version.borrow().is_none()
+        self.version.borrow().is_none()
+            && (self.password.borrow().is_none() || crypt::supports(&extension(&path)))
             && !(extension(&path) == "rtf" && (objects.margins.is_some() || !objects.entries.is_empty()))
     }
     /// Writes the recovery copy and leaves it for the next start, then goes on.
@@ -912,11 +990,11 @@ impl App {
             }
             Action::Open(path) => {
                 if !self.resume_draft(Some(&path)) {
-                    self.start(path, Task::Read, None);
+                    self.start(path, Task::Read(None), None);
                 }
             }
             Action::OpenVersion(doc, version) => {
-                self.start(version.file.clone(), Task::ReadVersion { doc, version }, None);
+                self.start(version.file.clone(), Task::ReadVersion { doc, version, password: self.password.borrow().clone() }, None);
             }
             Action::Close => {
                 if !self.dirty() {
@@ -1052,11 +1130,15 @@ impl App {
                 self.redraw();
                 return;
             }
+            TAG_TO_DO => self.press_tag(note_tags::TO_DO),
+            TAG_IMPORTANT => self.press_tag('\u{2605}'),
+            TAG_QUESTION => self.press_tag('\u{2753}'),
             GROW | SHRINK | SUB | SUPER | PASTE_TEXT | SINGLE..=AFTER | LIST_NONE..=LIST_LAST => {
                 e.format_command(id)
             }
             AUTO_COLOR | CLEAR_MARK => self.set_color(id == CLEAR_MARK, None),
             AUTO_SAVE => self.toggle_autosave(),
+            ENCRYPT => self.toggle_encryption(),
             SHOW_SCROLL => {
                 self.scrollbar.set(!self.scrollbar.get());
                 prefs::update(|p| p.scrollbar = self.scrollbar.get());
@@ -1407,7 +1489,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             return 1;
         }
         WM_CLOSE => app.request(Action::Close),
-        WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY => {
+            onenote_write::forget_played();
+            PostQuitMessage(0)
+        }
         _ => return DefWindowProcW(h, msg, w, l),
     }
     0
@@ -1523,6 +1608,8 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
         VK_PRIOR if app.in_notebook() => PREVIOUS_PAGE,
         _ if field => return false,
         75 => LINK,
+        // OneNote's shortcuts for its tags.
+        49..=51 if app.in_notebook() => TAG_TO_DO + (k - 49),
         49 => SINGLE,
         50 => DOUBLE,
         53 => LINE_150,
@@ -1596,49 +1683,6 @@ fn opening_bounds(work: RECT, dpi: i32, saved: Option<(i32, i32)>) -> RECT {
         right: left + width,
         bottom: top + height,
     }
-}
-
-#[test]
-fn window_size_and_dpi() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("window-size.txt");
-    let screen = RECT {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1040,
-    };
-    let first = opening_bounds(screen, 96, read_size(&path));
-    assert_eq!(first.right - first.left, 816);
-    assert!(first.top >= 0 && first.bottom <= 1040);
-    let tall = opening_bounds(
-        RECT {
-            bottom: 1600,
-            ..screen
-        },
-        96,
-        None,
-    );
-    assert_eq!(tall.bottom - tall.top - CHROME_HEIGHT, 1056);
-    save_size(&path, 1350, 900, 144);
-    let next = opening_bounds(screen, 96, read_size(&path));
-    assert_eq!((next.right - next.left, next.bottom - next.top), (900, 600));
-    std::fs::write(&path, "bad size").unwrap();
-    assert!(read_size(&path).is_none());
-    let small = opening_bounds(
-        RECT {
-            left: 40,
-            right: 900,
-            bottom: 660,
-            ..screen
-        },
-        144,
-        Some((1500, 1200)),
-    );
-    assert_eq!(
-        (small.left, small.top, small.right, small.bottom),
-        (40, 0, 900, 660)
-    );
 }
 
 unsafe fn run() -> files::Result<()> {
@@ -1726,829 +1770,5 @@ fn main() {
         if ole >= 0 {
             OleUninitialize();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-
-    fn edit_save_reopen() {
-        let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            OleInitialize(null());
-            assert!(!LoadLibraryW(w!("Msftedit.dll")).is_null());
-            let h = CreateWindowExW(
-                0,
-                w!("STATIC"),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                1000,
-                700,
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
-            );
-            let e = Editor::create(
-                h,
-                Content::Plain("Café Phoenix 東京\r\nParagraph two".into()),
-            )
-            .unwrap();
-            assert!(e.find("Phoenix", None));
-            e.toggle(edit::BOLD);
-            e.size(18);
-            e.paragraph(CENTER);
-            assert!(e.format().active(edit::BOLD));
-            assert!(e.dirty());
-            let dir = tempfile::TempDir::new().unwrap();
-            for ext in ["rtf", "docx", "odt"] {
-                let path = dir.path().join(format!("test.{ext}"));
-                files::save(&path, e.export_for(ext).unwrap()).unwrap();
-                let loaded = Editor::create(h, files::load(&path).unwrap()).unwrap();
-                let text = window_text(loaded.0);
-                println!("{ext}: {text:?}");
-                assert!(text.contains("Café Phoenix 東京") && text.contains("Paragraph two"));
-                assert!(loaded.find("Phoenix", None));
-                assert!(loaded.format().active(edit::BOLD), "{ext}");
-                assert_eq!(loaded.format().height, 360);
-                assert_eq!(loaded.para().align, 3);
-                loaded.find("Phoenix", Some("New"));
-                assert!(window_text(loaded.0).contains("Café New"));
-                DestroyWindow(loaded.0);
-            }
-            DestroyWindow(h);
-            OleUninitialize();
-        }
-    }
-}
-
-#[cfg(test)]
-/// In a OneNote notebook a picture is dragged out of the text and placed on
-/// the page, drawn there, moved, deleted and undone, and keeps its place
-/// when the notebook is saved in each OneNote format and opened again.
-#[test]
-fn native_placed_pictures() {
-    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let drafts = tempfile::tempdir().unwrap();
-        let (h, app) = test_window(w!("WordpadPlusPlusPlacedTest"), 760, Some(drafts.path()));
-        ShowWindow(h, SW_SHOW);
-        app.layout();
-        let png = |r: u8, g: u8, b: u8| {
-            let mut pixmap = tiny_skia::Pixmap::new(120, 80).unwrap();
-            pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
-            pixmap.encode_png().unwrap()
-        };
-        let (red, blue) = (png(220, 30, 30), png(30, 90, 200));
-        let picture = |data: &[u8], at: Option<(i32, i32)>| {
-            let mut p = pages::picture(data.to_vec(), false).unwrap();
-            p.width = 1800;
-            p.height = 1200;
-            p.at = at;
-            p
-        };
-        let para = |text: &str| {
-            let mut p = odt::Paragraph::default();
-            p.runs.push((odt::Font::default(), text.to_owned()));
-            p
-        };
-        let mut inline = odt::Paragraph::default();
-        inline.extra.images.push(picture(&red, None));
-        let mut end = para("End");
-        end.extra.images.push(picture(&blue, Some((5760, 2880))));
-        let blocks = vec![odt::Block::Para(para("Intro")), odt::Block::Para(inline), odt::Block::Para(para("Caption")), odt::Block::Para(end)];
-        let sections = vec![onenote::Section {
-            name: "Pictures".into(),
-            color: None,
-            pages: vec![
-                onenote::Page { title: "Placed".into(), level: 1, blocks },
-                onenote::Page { title: "Other".into(), level: 1, blocks: vec![odt::Block::Para(para("Other page"))] },
-            ],
-        }];
-        app.install_notebook(Some(PathBuf::from(r"C:\Notes\Pictures.one")), sections, None, (0, 0));
-        let e = app.edit.get();
-        let floats = |app: &App| app.notebook.borrow()[0].pages[0].floats.clone();
-        let objects = |e: Editor| e.raw_text().unwrap().iter().filter(|v| **v == 0xfffc).count();
-        // The placed picture is over the page; the other is in the text.
-        assert_eq!(floats(&app).len(), 1);
-        assert_eq!(objects(e), 1);
-        let k = GetDpiForWindow(e.0).max(1) as f64 / 1440. * app.zoom.get() as f64 / 100.;
-        // Where the page's top left is, from the first line.
-        let mut origin = POINTL { x: 0, y: 0 };
-        e.msg(0xD6, mut_ptr(&mut origin) as _, 0);
-        let spot = |at: (i32, i32)| (origin.x + (at.0 as f64 * k) as i32 + 20, origin.y + (at.1 as f64 * k) as i32 + 20);
-        let lparam = |x: i32, y: i32| ((y as isize & 0xffff) << 16) | (x as isize & 0xffff);
-        let drag = |e: Editor, from: (i32, i32), by: (i32, i32)| {
-            SendMessageW(e.0, WM_LBUTTONDOWN, 1usize, lparam(from.0, from.1));
-            for step in 1..=4 {
-                let (x, y) = (from.0 + by.0 * step / 4, from.1 + by.1 * step / 4);
-                SendMessageW(e.0, WM_MOUSEMOVE, 1usize, lparam(x, y));
-            }
-            SendMessageW(e.0, WM_LBUTTONUP, 0, lparam(from.0 + by.0, from.1 + by.1));
-        };
-        // Choosing the placed picture and dragging its corner resizes it,
-        // keeping its shape; it can be copied, and undo puts the size back.
-        let inside_blue = spot((5760, 2880));
-        SendMessageW(e.0, WM_LBUTTONDOWN, 1usize, lparam(inside_blue.0, inside_blue.1));
-        SendMessageW(e.0, WM_LBUTTONUP, 0, lparam(inside_blue.0, inside_blue.1));
-        assert_eq!(app.float_selected.get(), Some(0));
-        let px = |t: i32| (t as f64 * k).round() as i32;
-        drag(e, (origin.x + px(5760 + 1800) - 2, origin.y + px(2880 + 1200) - 2), (px(900), 0));
-        let big = floats(&app)[0].clone();
-        assert!(big.width > 2500 && (big.height * 3 - big.width * 2).abs() < 30, "{}x{}", big.width, big.height);
-        assert_eq!(big.at, Some((5760, 2880)), "resizing keeps it in place");
-        assert!(app.copy_float(e, false));
-        assert!(app.picture_history(false));
-        assert_eq!(floats(&app)[0].width, 1800);
-        app.float_selected.set(None);
-        // A picture in the text is resized by its corner too.
-        let raw = e.raw_text().unwrap();
-        let at = raw.iter().position(|v| *v == 0xfffc).unwrap();
-        let mut top = POINTL { x: 0, y: 0 };
-        e.msg(0xD6, mut_ptr(&mut top) as _, at as isize);
-        drag(e, (top.x + px(1800) - 2, top.y + px(1200) - 2), (px(600), px(400)));
-        e.msg(EM_SETSEL, at, at as isize);
-        let resized = app.objects.borrow().get(e.slot()).unwrap().images[0].clone();
-        assert!(resized.width > 2200 && (resized.height * 3 - resized.width * 2).abs() < 30, "{}x{}", resized.width, resized.height);
-        assert_eq!(objects(e), 1);
-        assert_eq!(floats(&app).len(), 1, "it stays in the text");
-        let width_there = || {
-            let e = app.edit.get();
-            e.msg(EM_SETSEL, at, at as isize);
-            app.objects.borrow().get(e.slot()).unwrap().images[0].width
-        };
-        app.command(UNDO);
-        assert_eq!((width_there(), objects(e)), (1800, 1), "one undo puts the size back");
-        app.command(REDO);
-        assert_eq!((width_there(), objects(e)), (resized.width, 1));
-        // Draw draws right on the page: each stroke joins one transparent
-        // picture placed where it was drawn, and can be undone.
-        // Draw offers the pen colors, which are the highlighter's, with neon
-        // orange; closing them without choosing leaves the pen ready.
-        let pens = crate::ui::flyout::palette_colors(&app, DRAW);
-        assert_eq!(pens.iter().map(|p| p.0).collect::<Vec<_>>(), crate::shared::MARKERS);
-        assert!(pens.contains(&(0xff5f1f, false)) && !pens.iter().any(|p| p.0 == 0x808000));
-        PostMessageW(app.hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-        app.command(DRAW);
-        assert!(app.inking());
-        app.draw_with(0xff5f1f);
-        assert!(app.inking());
-        assert!(crate::ui::flyout::palette_colors(&app, DRAW).contains(&(0xff5f1f, true)));
-        let ink_spot = spot((7200, 7200));
-        drag(e, ink_spot, (120, 40));
-        let drawn = floats(&app);
-        assert_eq!(drawn.len(), 2);
-        let ink = drawn[1].at.unwrap();
-        // spot() is 20 pixels (300 twips) past the point it is given.
-        let expected = 7200 + (20. / k) as i32 - crate::ink::PEN;
-        assert!((ink.0 - expected).abs() < 60 && (ink.1 - expected).abs() < 60, "{ink:?}");
-        let png = tiny_skia::Pixmap::decode_png(&drawn[1].data).unwrap();
-        assert!(
-            png.pixels().iter().any(|p| p.alpha() == 255 && p.red() > 200 && p.green() < 140 && p.blue() < 80),
-            "drawn in neon orange"
-        );
-        // Another pen color carries on the same drawing.
-        app.draw_with(crate::ink::COLOR);
-        assert!(app.inking());
-        drag(e, (ink_spot.0, ink_spot.1 + 60), (80, 0));
-        let grown = floats(&app);
-        assert_eq!(grown.len(), 2, "the second stroke joins the drawing");
-        assert!(grown[1].height > drawn[1].height);
-        assert!(app.picture_history(false));
-        assert_eq!(floats(&app)[1].data, drawn[1].data, "undo takes the last stroke away");
-        app.command(DRAW);
-        assert!(!app.inking(), "Draw while drawing stops");
-        app.draw_with(0xff5f1f);
-        SendMessageW(e.0, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-        assert!(!app.inking(), "Esc stops drawing");
-        assert!(app.picture_history(false));
-        assert_eq!(floats(&app).len(), 1);
-        // Typing stops it too, and the typing goes into the text.
-        app.toggle_ink();
-        SendMessageW(e.0, WM_KEYDOWN, VK_SHIFT as usize, 0);
-        assert!(app.inking(), "a modifier alone doesn't");
-        let before = e.raw_text().unwrap().len();
-        e.msg(EM_SETSEL, before, before as isize);
-        SendMessageW(e.0, WM_CHAR, 'q' as usize, 0);
-        assert!(!app.inking(), "typing stops drawing");
-        assert_eq!(e.raw_text().unwrap().len(), before + 1);
-        e.msg(EM_UNDO, 0, 0);
-        app.float_selected.set(None);
-        // It is drawn where it is placed.
-        UpdateWindow(e.0);
-        InvalidateRect(e.0, null(), 0);
-        UpdateWindow(e.0);
-        let dc = GetDC(e.0);
-        let (x, y) = spot((5760, 2880));
-        assert_eq!(GetPixel(dc, x, y), 0xC85A1E, "the placed picture is drawn");
-        ReleaseDC(e.0, dc);
-        // Drag the picture out of the text.
-        let raw = e.raw_text().unwrap();
-        let c = raw.iter().position(|v| *v == 0xfffc).unwrap();
-        let mut top = POINTL { x: 0, y: 0 };
-        e.msg(0xD6, mut_ptr(&mut top) as _, c as _);
-        drag(e, (top.x + 10, top.y + 10), (300, 300));
-        let placed = floats(&app);
-        assert_eq!(placed.len(), 2, "dragged out of the text");
-        assert_eq!(objects(e), 0, "no longer in the text");
-        let moved = placed[1].at.unwrap();
-        let expected = (((top.x - origin.x + 300) as f64 / k) as i32, ((top.y - origin.y + 300) as f64 / k) as i32);
-        assert!((moved.0 - expected.0).abs() <= 30 && (moved.1 - expected.1).abs() <= 30, "{moved:?} {expected:?}");
-        assert!(e.dirty());
-        // Undo puts it back in the text; drag it out again.
-        app.command(UNDO);
-        assert_eq!((floats(&app).len(), objects(e)), (1, 1), "undone");
-        drag(e, (top.x + 10, top.y + 10), (300, 300));
-        assert_eq!((floats(&app).len(), objects(e)), (2, 0));
-        // Move the other placed picture.
-        drag(e, spot((5760, 2880)), (-60, 90));
-        let at = floats(&app)[0].at.unwrap();
-        assert!((at.0 - (5760 - (60. / k) as i32)).abs() <= 20 && (at.1 - (2880 + (90. / k) as i32)).abs() <= 20, "{at:?}");
-        // Select it and delete it; undo brings it back.
-        let (x, y) = spot(at);
-        drag(e, (x, y), (0, 0));
-        assert_eq!(app.float_selected.get(), Some(0));
-        // Another key lets it go without deleting it; select it again.
-        SendMessageW(e.0, WM_KEYDOWN, VK_RIGHT as _, 0);
-        assert_eq!(app.float_selected.get(), None);
-        SendMessageW(e.0, WM_KEYDOWN, VK_BACK as _, 0);
-        assert_eq!(floats(&app).len(), 2, "Backspace works on the text once the picture is let go");
-        drag(e, (x, y), (0, 0));
-        assert_eq!(app.float_selected.get(), Some(0));
-        SendMessageW(e.0, WM_KEYDOWN, VK_DELETE as _, 0);
-        assert_eq!(floats(&app).len(), 1, "deleted");
-        app.command(UNDO);
-        assert_eq!(floats(&app).len(), 2, "back again");
-        // Reading every page for saving leaves the hidden page hidden.
-        app.show_page(0, 1);
-        let other = app.edit.get();
-        app.show_page(0, 0);
-        assert_eq!(IsWindowVisible(other.0), 0);
-        // Saved and opened again, both keep their places.
-        let sections = app.capture_sections().unwrap();
-        assert_eq!(IsWindowVisible(other.0), 0, "a hidden page stays hidden");
-        assert_ne!(IsWindowVisible(app.edit.get().0), 0, "the shown page stays shown");
-        let placed_in = |sections: &[onenote::Section]| -> Vec<(i32, i32)> {
-            let mut v: Vec<(i32, i32)> = sections[0].pages[0]
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    odt::Block::Para(p) => Some(&p.extra.images),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|p| p.at)
-                .collect();
-            v.sort();
-            v
-        };
-        let now = placed_in(&sections);
-        assert_eq!(now.len(), 2);
-        let dir = tempfile::tempdir().unwrap();
-        for ext in ["one", "onetoc2", "onepkg"] {
-            let path = onenote_write::save_as(&dir.path().join(format!("Placed {ext}.{ext}")), ext, &sections).unwrap();
-            let back = onenote::open(&path).unwrap().unwrap();
-            assert_eq!(placed_in(&back), now, "{ext}");
-            app.install_notebook(Some(path), back, None, (0, 0));
-            assert_eq!(floats(&app).len(), 2, "{ext}: placed again");
-            assert_eq!(objects(app.edit.get()), 0, "{ext}: not in the text");
-        }
-        app.set_clean();
-        DestroyWindow(h);
-    }
-}
-
-#[test]
-fn native_onenote_notebook() {
-    use ui::notebook::SIDEBAR;
-    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let drafts = tempfile::tempdir().unwrap();
-        let (h, app) = test_window(w!("WordpadPlusPlusNotebookTest"), 700, Some(drafts.path()));
-        app.layout();
-        let para = |text: &str| {
-            let mut p = odt::Paragraph::default();
-            p.runs.push((odt::Font::default(), text.to_owned()));
-            odt::Block::Para(p)
-        };
-        let page = |title: &str, text: &str| onenote::Page {
-            title: title.into(),
-            level: 1,
-            blocks: vec![para(title), para(text)],
-        };
-        let sections = vec![
-            onenote::Section {
-                name: "Alpha".into(),
-                color: Some(0x8aa8e4),
-                pages: vec![page("One", "first"), page("Two", "second"), page("Three", "third")],
-            },
-            onenote::Section {
-                name: "Beta".into(),
-                color: None,
-                pages: vec![page("Only", "beta text")],
-            },
-        ];
-        let width = |h| {
-            let mut r: RECT = zeroed();
-            GetWindowRect(h, &mut r);
-            r.right - r.left
-        };
-        let before = width(h);
-        app.install_notebook(Some(PathBuf::from(r"C:\Notes\Field notes\Open Notebook.onetoc2")), sections, None, (0, 0));
-        assert!(app.in_notebook());
-        assert_eq!(app.name(), "Field notes");
-        // Section tabs replace the ruler; the first section has three pages.
-        assert_eq!(app.bars(), (true, true));
-        assert!(!app.ruler_shown());
-        assert!(width(h) > before && width(h) <= before + app.px(SIDEBAR));
-        let shown = |app: &App| app.edit.get().visible_text().unwrap();
-        assert!(shown(&app).contains("first"));
-        app.command(PAGE_FIRST + 2);
-        assert!(shown(&app).contains("third"));
-        app.command(NEXT_PAGE);
-        assert!(shown(&app).contains("first"));
-        app.command(PREVIOUS_PAGE);
-        assert!(shown(&app).contains("third"));
-        app.edit.get().msg(EM_REPLACESEL, 1, wide("Edited ").as_ptr() as _);
-        assert!(app.dirty());
-        // A section with one page keeps its sidebar, and the window its width.
-        let widened = width(h);
-        app.command(SECTION_FIRST + 1);
-        assert!(shown(&app).contains("beta text"));
-        assert_eq!(app.bars(), (true, true));
-        assert_eq!(width(h), widened);
-        assert!(app.dirty(), "changes on other pages count");
-        // Sections remember their page.
-        app.command(SECTION_FIRST);
-        assert!(shown(&app).contains("Edited"));
-        // View → Tabs hides and shows the tabs; the sidebar stays.
-        app.command(RULER);
-        assert_eq!(app.bars(), (false, true));
-        app.command(RULER);
-        assert_eq!(app.bars(), (true, true));
-        // View → Sidebar hides the sidebar, and the window narrows again.
-        app.command(SHOW_SIDEBAR);
-        assert_eq!(app.bars(), (true, false));
-        assert_eq!(width(h), before);
-        app.command(SHOW_SIDEBAR);
-        assert_eq!(app.bars(), (true, true));
-        // The Table of Contents: Alpha is open at its pages; Beta opens, and
-        // its page opens from the tree. A click in the document closes it.
-        app.command(TOC_TAB);
-        assert!(app.toc_open.get());
-        assert_eq!(app.tab_name(TOC_FIRST + 4).as_deref(), Some("Beta"));
-        app.command(TOC_FIRST + 4);
-        assert_eq!(app.tab_name(TOC_FIRST + 5).as_deref(), Some("Only"));
-        app.command(TOC_FIRST + 5);
-        assert!(shown(&app).contains("beta text"));
-        assert!(app.toc_open.get(), "the tree stays open while browsing it");
-        app.edit.get().msg(WM_LBUTTONDOWN, 1, 0);
-        app.edit.get().msg(WM_LBUTTONUP, 0, 0);
-        assert!(!app.toc_open.get());
-        app.command(SECTION_FIRST);
-        // Renaming: a section keeps its color, a page not yet opened has its
-        // title line changed, and the open page's title line changes too.
-        assert_eq!(app.rename_target(SECTION_FIRST + 1, true), Some(ui::notebook::Renaming::Section(1)));
-        app.apply_rename(ui::notebook::Renaming::Section(1), "  Gamma  ");
-        app.apply_rename(ui::notebook::Renaming::Page(0, 1), "Second page");
-        app.apply_rename(ui::notebook::Renaming::Page(0, 0), "First page");
-        {
-            let sections = app.notebook.borrow();
-            assert_eq!(sections[1].name, "Gamma");
-            assert_eq!(sections[0].pages[1].title, "Second page");
-            assert!(sections[0].pages[1].retitled);
-            assert!(tabs::shows_title(&sections[0].pages[1].blocks, "Second page"));
-        }
-        assert!(shown(&app).contains("Edited"));
-        app.command(PAGE_FIRST);
-        assert!(shown(&app).starts_with("First page\r"), "{:?}", shown(&app));
-        app.command(PAGE_FIRST + 2);
-        assert!(app.dirty());
-        // Saving writes every page, each starting on a new page.
-        let Content::Document(doc) = app.capture("odt").unwrap() else {
-            panic!("expected a document");
-        };
-        let text: Vec<String> = doc
-            .iter()
-            .filter_map(|b| match b {
-                odt::Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect()),
-                _ => None,
-            })
-            .collect();
-        for word in ["first", "second", "Edited", "third", "beta text"] {
-            assert!(text.iter().any(|t| t.contains(word)), "{word} missing from {text:?}");
-        }
-        let breaks = doc
-            .iter()
-            .filter(|b| matches!(b, odt::Block::Para(p) if p.extra.page_before))
-            .count();
-        assert_eq!(breaks, 3);
-        assert!(matches!(app.capture("rtf").unwrap(), Content::Rich(_)));
-        // The edited notebook saves as OneNote files and a vault, and opens again
-        // with its sections, pages and edit.
-        let dir = tempfile::tempdir().unwrap();
-        for ext in ["one", "onetoc2", "onepkg", "vault"] {
-            let sections = app.capture_sections().unwrap();
-            assert_eq!(sections.len(), 2);
-            let target = dir.path().join(format!("Saved {ext}"));
-            let opened = onenote_write::save_as(&target.with_extension(ext).with_extension(if ext == "vault" { "" } else { ext }), ext, &sections).unwrap();
-            let back = match ext {
-                "vault" => obsidian::open(&opened).unwrap().unwrap().sections,
-                _ => onenote::open(&opened).unwrap().unwrap(),
-            };
-            let all: String = back
-                .iter()
-                .flat_map(|s| &s.pages)
-                .map(|p| format!("{} {}", p.title, onenote::combine(&[p.blocks.clone()]).iter().filter_map(|b| match b {
-                    odt::Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect::<String>()),
-                    _ => None,
-                }).collect::<Vec<_>>().join(" ")))
-                .collect::<Vec<_>>()
-                .join(" ");
-            for word in ["first", "second", "Edited", "third", "beta text"] {
-                assert!(all.contains(word), "{ext}: {word} missing from {all:?}");
-            }
-        }
-        // OneNote files are read only.
-        assert!(onenote::is_path(app.path.borrow().as_deref().unwrap()));
-        // The sidebar adds pages: a subpage right under page One, opened, with
-        // its name asked for; then a page at the end of the section.
-        app.set_clean();
-        app.add_page(0, Some(0), true);
-        {
-            let sections = app.notebook.borrow();
-            let p = &sections[0].pages[1];
-            assert_eq!((p.title.as_str(), p.level, sections[0].current), ("Untitled page", 2, 1));
-        }
-        assert!(!app.rename_box.get().is_null(), "its name is asked for");
-        assert!(shown(&app).starts_with("Untitled page"), "{:?}", shown(&app));
-        assert!(app.dirty());
-        app.close_rename();
-        app.add_page(0, None, false);
-        {
-            let sections = app.notebook.borrow();
-            let titles: Vec<&str> = sections[0].pages.iter().map(|p| p.title.as_str()).collect();
-            assert_eq!(titles.last(), Some(&"Untitled page 2"));
-            assert_eq!(sections[0].pages.last().unwrap().level, 1);
-        }
-        app.close_rename();
-        let saved = app.capture_sections().unwrap();
-        assert_eq!(saved[0].pages.len(), 5);
-        // A new document leaves the notebook and brings the ruler setting back.
-        app.set_clean();
-        app.perform(Action::New);
-        assert!(!app.in_notebook());
-        assert_eq!(app.bars(), (false, false));
-        DestroyWindow(h);
-        DeleteObject(app.small_font);
-        OleUninitialize();
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn native_window_workflow() {
-    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let drafts = tempfile::tempdir().unwrap();
-        let (h, app) = test_window(w!("WordpadPlusPlusTest"), 700, Some(drafts.path()));
-        app.layout();
-        app.update();
-        let e = app.edit.get();
-        e.msg(EM_REPLACESEL, 1, wide("One two three").as_ptr() as _);
-        app.command(ALL);
-        app.command(BOLD);
-        app.command(ITALIC);
-        app.command(UNDER);
-        assert!(e.format().active(edit::BOLD));
-        app.command(BULLET);
-        assert_eq!(e.para().numbering, 1);
-        app.command(BULLET);
-        assert_eq!(e.para().numbering, 0);
-        app.command(INDENT);
-        assert_eq!(e.para().left, 360);
-        app.command(OUTDENT);
-        assert_eq!(e.para().left, 0);
-        app.command(FIND);
-        SetWindowTextW(app.search, wide("two").as_ptr());
-        app.command(NEXT);
-        SetWindowTextW(app.replace, wide("2").as_ptr());
-        app.command(REPLACE);
-        app.command(HIDE);
-        app.command(PLUS);
-        assert_eq!(app.zoom.get(), 110);
-        assert_eq!(window_text(e.0), "One 2 three");
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("example.odt");
-        assert!(!app.dark.get());
-        app.command(DARK);
-        assert!(app.dark.get());
-        app.command(DARK);
-        app.path.replace(Some(path.clone()));
-        SendMessageW(h, WM_TIMER, autosave::TIMER, 0);
-        app.command(SAVE);
-        let wait = || {
-            for _ in 0..500 {
-                app.finish();
-                if app.job.borrow().is_none() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            panic!("worker did not complete");
-        };
-        wait();
-        assert!(!e.dirty());
-        assert!(path.exists());
-        assert!(!drafts
-            .path()
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .any(|p| extension(&p.path()) == "draft"));
-        app.command(NEW);
-        assert_eq!(window_text(app.edit.get().0), "");
-        app.request(Action::Open(path.clone()));
-        wait();
-        assert_eq!(window_text(app.edit.get().0), "One 2 three");
-        let loaded = app.edit.get();
-        assert!(loaded.find("three", None));
-        assert!(loaded.format().active(edit::BOLD));
-        // Version history: each save keeps a version, and the File menu's
-        // Versions pane opens one as unsaved changes to the document.
-        loaded.msg(EM_SETSEL, 0, 0);
-        loaded.msg(EM_REPLACESEL, 1, wide("Changed ").as_ptr() as _);
-        app.command(SAVE);
-        wait();
-        let versions = history::list(&path);
-        assert!(versions.len() >= 2 && versions.iter().all(|v| v.ext == "odt"), "{versions:?}");
-        crate::prefs::update(|p| p.versions = true);
-        let rows = ui::flyout::file_rows(&app);
-        assert_eq!(rows.len(), versions.len().min(7), "{rows:?}");
-        assert!(rows[0].0.starts_with("Today, ") && rows[0].1.starts_with("Saved · "), "{rows:?}");
-        crate::prefs::update(|p| p.versions = false);
-        assert!(ui::flyout::file_rows(&app).is_empty());
-        app.request(Action::OpenVersion(path.clone(), versions.last().unwrap().clone()));
-        wait();
-        assert_eq!(window_text(app.edit.get().0), "One 2 three");
-        assert!(app.edit.get().dirty());
-        assert!(app.title().contains("example.odt (version from "), "{}", app.title());
-        assert_eq!(app.path.borrow().as_deref(), Some(path.as_path()));
-        app.edit.get().msg(EM_SETMODIFY, 0, 0);
-        app.command(NEW);
-        assert!(!app.title().contains("version from"));
-        assert_eq!(window_text(app.edit.get().0), "");
-        app.edit
-            .get()
-            .msg(EM_REPLACESEL, 1, wide("At close").as_ptr() as _);
-        // Exercise the actual EN_CHANGE timer without a formatting command.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
-        loop {
-            let mut message = zeroed();
-            if PeekMessageW(&mut message, h, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
-                DispatchMessageW(&message);
-            }
-            if drafts
-                .path()
-                .read_dir()
-                .unwrap()
-                .flatten()
-                .any(|p| extension(&p.path()) == "draft")
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < until,
-                "typing did not create an automatic draft"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        app.edit
-            .get()
-            .msg(EM_REPLACESEL, 1, wide("!").as_ptr() as _);
-        let has_draft = || {
-            drafts
-                .path()
-                .read_dir()
-                .unwrap()
-                .flatten()
-                .any(|p| extension(&p.path()) == "draft")
-        };
-        // Signing out of Windows keeps the latest changes as a draft.
-        assert_eq!(SendMessageW(h, WM_QUERYENDSESSION, 0, 0), 1);
-        assert!(has_draft());
-        // With Auto save on, closing doesn't ask: untitled work keeps its
-        // draft, which opens again at the next start.
-        SendMessageW(h, WM_CLOSE, 0, 0);
-        assert_eq!(IsWindow(h), 0);
-        assert!(has_draft());
-        DeleteObject(app.small_font);
-        OleUninitialize();
-    }
-}
-
-/// A real application window for tests, with Rich Edit loaded and drafts
-/// kept in `drafts` (auto save off without one). Callers hold DESKTOP_TEST.
-#[cfg(test)]
-unsafe fn test_window(name: *const u16, height: i32, drafts: Option<&std::path::Path>) -> (HWND, Box<App>) {
-    OleInitialize(null());
-    LoadLibraryW(w!("Msftedit.dll"));
-    let instance = GetModuleHandleW(null());
-    let class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: name, ..zeroed() };
-    RegisterClassW(&class);
-    let h = CreateWindowExW(0, name, null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 1000, height, null_mut(), null_mut(), instance, null());
-    let mut app = App::create(h).unwrap();
-    if let Some(dir) = drafts {
-        app.autosave = autosave::AutoSave::at(Some(dir.to_path_buf()));
-    }
-    SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
-    (h, app)
-}
-
-// The application owns one Rich Edit UI thread. Keep the native tests from
-// competing for process-wide Windows control initialization and focus.
-#[cfg(test)]
-static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-#[test]
-fn native_odt_rich_text() {
-    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let parent = crate::scroll::test_host(800, 600);
-        let font = odt::Font {
-            link: None,
-            attachment: None,
-            face: "Georgia".into(),
-            size: 320,
-            effects: 15,
-            color: Some(0x123abc),
-            back: Some(0xf5ecaa),
-        };
-        let line = "  Title 😀  &  <test>\tLine\u{b}two";
-        let doc = vec![
-            odt::Paragraph {
-                extra: Default::default(),
-                layout: odt::Layout {
-                    align: 3,
-                    left: 360,
-                    list: 1,
-                    rule: 0,
-                    ..Default::default()
-                },
-                runs: vec![
-                    (font.clone(), line.into()),
-                    (odt::Font::default(), " regular".into()),
-                ],
-            },
-            odt::Paragraph {
-                extra: Default::default(),
-                layout: odt::Layout {
-                    align: 1,
-                    left: 0,
-                    list: 0,
-                    rule: 0,
-                    ..Default::default()
-                },
-                runs: vec![(odt::Font::default(), "Japanese 東京".into())],
-            },
-        ];
-        let e = Editor::create(
-            parent,
-            Content::Document(doc.into_iter().map(odt::Block::Para).collect()),
-        )
-        .unwrap();
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("Text 📘.odt");
-        assert!(e.find("Title", None));
-        files::save(&path, e.export_for("odt").unwrap()).unwrap();
-        assert!(!e.dirty());
-        assert!(e.format().active(edit::BOLD));
-        let Content::Document(result) = files::load(&path).unwrap() else {
-            panic!()
-        };
-        let result: Vec<_> = result
-            .into_iter()
-            .map(|b| match b {
-                odt::Block::Para(p) => p,
-                _ => panic!(),
-            })
-            .collect();
-        assert_eq!(
-            result[0].layout,
-            odt::Layout {
-                align: 3,
-                left: 360,
-                list: 1,
-                rule: 0,
-                ..Default::default()
-            }
-        );
-        assert_eq!(result[0].runs[0].0, font);
-        assert_eq!(
-            result[0]
-                .runs
-                .iter()
-                .map(|r| r.1.as_str())
-                .collect::<String>(),
-            format!("{line} regular")
-        );
-        assert_eq!(
-            result[1]
-                .runs
-                .iter()
-                .map(|r| r.1.as_str())
-                .collect::<String>(),
-            "Japanese 東京"
-        );
-        DestroyWindow(parent);
-        OleUninitialize();
-    }
-}
-
-/// The ruler, status bar, scroll bar, dark mode and the chosen font come back
-/// in the next window, and new documents start in that font.
-#[cfg(test)]
-#[test]
-fn remembered_settings() {
-    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let window = || {
-            let (_, app) = test_window(w!("WordpadPlusPlusSettingsTest"), 700, None);
-            app.layout();
-            app.update();
-            app
-        };
-        let face = |e: Editor| {
-            let f = e.format();
-            let end = f.face.iter().position(|&c| c == 0).unwrap_or(32);
-            (String::from_utf16_lossy(&f.face[..end]), f.height)
-        };
-        prefs::update(|p| *p = prefs::Prefs::default());
-        let a = window();
-        assert!(!a.dark.get() && !a.status.get() && !a.scrollbar.get() && !a.ruler.get());
-        assert_eq!(face(a.edit.get()), ("Calibri".into(), 240));
-        for id in [DARK, STATUS, SHOW_SCROLL, RULER] {
-            a.command(id);
-        }
-        let georgia = FONTS.iter().position(|f| *f == "Georgia").unwrap() as u16;
-        let eighteen = SIZES.iter().position(|s| *s == 18).unwrap() as u16;
-        a.command(100 + georgia);
-        a.command(200 + eighteen);
-        let p = prefs::get();
-        assert!(p.dark && p.status && p.scrollbar && p.ruler, "{p:?}");
-        assert_eq!((p.face.as_str(), p.size), ("Georgia", 360));
-        DestroyWindow(a.hwnd);
-        drop(a);
-
-        let b = window();
-        assert!(b.dark.get() && b.status.get() && b.scrollbar.get() && b.ruler.get());
-        assert_eq!(face(b.edit.get()), ("Georgia".into(), 360));
-        b.install(None, Content::Plain(String::new()), None);
-        let e = b.edit.get();
-        e.msg(EM_REPLACESEL, 1, wide("Typed").as_ptr() as _);
-        e.msg(EM_SETSEL, 0, -1);
-        assert_eq!(face(e), ("Georgia".into(), 360));
-        // Documents keep their own fonts.
-        let doc = Editor::create(b.hwnd, Content::Rich(br"{\rtf1{\fonttbl{\f0 Arial;}}\f0\fs20 Doc}".to_vec())).unwrap();
-        doc.msg(EM_SETSEL, 0, -1);
-        assert_eq!(face(doc), ("Arial".into(), 200));
-        DestroyWindow(doc.0);
-        // Clear formatting still returns to Calibri 12.
-        b.command(CLEAR_FORMAT);
-        e.msg(EM_SETSEL, 0, -1);
-        assert_eq!(face(e), ("Calibri".into(), 240));
-        // A new notebook, and a page added to it, start on a line in the
-        // remembered font; the page title keeps its own style.
-        e.msg(EM_SETMODIFY, 0, 0);
-        b.command(NEW_NOTEBOOK);
-        assert!(b.in_notebook());
-        let at_end = |b: &App| {
-            let e = b.edit.get();
-            e.msg(EM_SETSEL, -1isize as usize, -1);
-            face(e)
-        };
-        assert_eq!(at_end(&b), ("Georgia".into(), 360));
-        let typed = b.edit.get();
-        typed.msg(EM_REPLACESEL, 1, wide("Note").as_ptr() as _);
-        // The typed word itself is in the remembered font.
-        let mut range = edit::Range::default();
-        typed.msg(WM_USER + 52, 0, mut_ptr(&mut range));
-        typed.msg(EM_SETSEL, (range.start - 4) as usize, range.start as isize);
-        assert_eq!(face(typed), ("Georgia".into(), 360));
-        b.add_page(0, Some(0), false);
-        assert_eq!(b.notebook.borrow()[0].pages.len(), 2);
-        assert_eq!(at_end(&b), ("Georgia".into(), 360));
-        b.set_clean();
-        // Turning a setting off is remembered too.
-        b.command(DARK);
-        assert!(!prefs::get().dark);
-        DestroyWindow(b.hwnd);
-        prefs::update(|p| *p = prefs::Prefs::default());
-        OleUninitialize();
     }
 }

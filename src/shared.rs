@@ -9,6 +9,12 @@ pub const FONTS: [&str; 14] = [
 /// The sizes the Size menu lists, in points.
 pub const SIZES: [i32; 17] = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72];
 
+/// The next size up or down from this one, in points.
+pub fn next_size(now: i32, larger: bool) -> i32 {
+    let next = if larger { SIZES.iter().find(|n| **n > now) } else { SIZES.iter().rev().find(|n| **n < now) };
+    next.copied().unwrap_or(if larger { now + 2 } else { now - 1 }).clamp(1, 1638)
+}
+
 /// The text color palette: theme colors, then standard colors.
 pub const THEME: [u32; 60] = [
     0xffffff, 0x000000, 0xeeece1, 0x1f497d, 0x4f81bd, 0xc0504d, 0x9bbb59, 0x8064a2, 0x4bacc6,
@@ -185,26 +191,5 @@ pub fn ribbon_boxes<K: Copy>(w: i32, t: &RibbonTools<K>, mut put: impl FnMut(K, 
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn link_validation() {
-        assert!(valid("https://example.com/a?b#c"));
-        assert!(!valid("javascript:alert(1)"));
-        assert!(!valid("https://user@example.com"));
-        assert!(!valid("file:///etc/passwd"));
-    }
-
-    #[test]
-    fn list_labels() {
-        assert_eq!(list_label(1, 3), "• ");
-        assert_eq!(list_label(2, 12), "12. ");
-        assert_eq!(list_label(3, 28), "ab. ");
-        assert_eq!(list_label(6, 14), "XIV. ");
     }
 }

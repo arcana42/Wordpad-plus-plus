@@ -207,6 +207,16 @@ impl Picture {
     pub fn texture(&self) -> Option<gdk::Texture> {
         self.imp().texture.borrow().clone()
     }
+    /// The picture as shown on the page: dark mode shows dark ink lighter.
+    pub fn shown(&self, dark: bool) -> Option<gdk::Texture> {
+        let data = self.imp().picture.borrow().as_ref()?.data.clone();
+        let shown = crate::ink::for_dark(&data);
+        if !dark || std::sync::Arc::ptr_eq(&shown, &data) {
+            return self.texture();
+        }
+        #[allow(deprecated)]
+        super::canvas::decode(&shown).ok().map(|p| gdk::Texture::for_pixbuf(&p))
+    }
     /// Whether the picture is placed freely on the page.
     pub fn placed(&self) -> bool {
         self.imp().placed()

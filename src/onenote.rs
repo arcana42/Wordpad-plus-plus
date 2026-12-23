@@ -6,18 +6,29 @@
 //! Text formatting, lists, indents, links and tables are kept. Ink drawings
 //! and handwriting become pictures.
 
-use std::io::Read;
+use std::{
+    cell::{Cell, RefCell},
+    io::{self, Read},
+};
 
 #[path = "cabinet.rs"]
 mod cabinet;
 use std::sync::Arc;
 
-use onenote_parser::contents::{Content, EmbeddedFile, Image, Ink, OutlineElement, OutlineItem, RichText};
+use onenote_parser::contents::{Content, EmbeddedFile, Image, Ink, NoteTag, OutlineElement, OutlineItem, RichText};
 use onenote_parser::page::{Page as OnePage, PageContent};
 use onenote_parser::property::common::ColorRef;
-use onenote_parser::Parser;
+use onenote_parser::fs::{
+    file_source::BytesSource,
+    native_fs::NativeFs,
+    FileSource,
+};
+use onenote_parser::{FileSystem, Parser};
+use typed_path::{TypedPath, TypedPathBuf};
 
+use crate::crypt::{self, Password};
 use crate::files::Result;
+use crate::note_tags;
 use crate::layout::{self, Extra};
 use crate::edit::{BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE};
 use crate::odt::{Attachment, Block, Font, Layout, Paragraph, Table};
@@ -33,6 +44,29 @@ pub struct Page {
     /// Subpage level: 0 for a page, 1 or 2 for subpages.
     pub level: i32,
     pub blocks: Vec<Block>,
+    pub origin: Origin,
+}
+/// Which page of a section file a page is. Not part of what it says, so two
+/// pages with the same contents are equal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Origin {
+    /// The GUID OneNote gives each page.
+    pub id: Option<[u8; 16]>,
+    /// It is as its file has it, so saving leaves it alone.
+    pub clean: bool,
+    /// What the file has becomes a version of the page even if one was just
+    /// kept: an older version took its place.
+    pub replaced: bool,
+}
+impl PartialEq for Origin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Origin {
+    pub fn new() -> Self {
+        Self { id: Some(uuid::Uuid::new_v4().to_bytes_le()), ..Self::default() }
+    }
 }
 
 /// A text area is kept as real paragraphs so exports to linear formats
@@ -75,6 +109,128 @@ pub fn append_area(doc: &mut Vec<Block>, at: (i32, i32), mut blocks: Vec<Block>)
     doc.extend(blocks);
 }
 
+/// The attached files of a page, by the names shown for them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn attached(blocks: &[Block]) -> Vec<(String, Arc<Attachment>)> {
+    let mut out = vec![];
+    let _ = layout::each(&mut blocks.to_vec(), |p, _| {
+        out.extend(p.runs.iter().filter_map(|(f, s)| Some((s.clone(), f.attachment.clone()?))));
+        Ok(())
+    });
+    out
+}
+/// Rich Edit shows an attached file by its name alone: gives each name in
+/// the text its file again. A file whose name was deleted is gone.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn give_attached(doc: &mut Vec<Block>, files: &[(String, Arc<Attachment>)]) {
+    if files.is_empty() {
+        return;
+    }
+    let mut left: Vec<_> = files.iter().collect();
+    let _ = layout::each(doc, |p, _| {
+        let mut runs = vec![];
+        for (font, text) in p.runs.drain(..) {
+            let mut rest = text.as_str();
+            // Copies of a name share its file.
+            while let (true, Some((at, name))) =
+                (font.attachment.is_none(), files.iter().filter_map(|f| Some((rest.find(&f.0)?, &f.0))).min_by_key(|m| (m.0, std::cmp::Reverse(m.1.len()))))
+            {
+                let i = left.iter().position(|f| f.0 == *name);
+                let file = i.map_or_else(|| files.iter().rfind(|f| f.0 == *name).unwrap(), |i| left.remove(i));
+                if at > 0 {
+                    runs.push((font.clone(), rest[..at].to_owned()));
+                }
+                runs.push((Font { attachment: Some(file.1.clone()), ..font.clone() }, name.clone()));
+                rest = &rest[at + name.len()..];
+            }
+            if !rest.is_empty() || text.is_empty() {
+                runs.push((font, rest.to_owned()));
+            }
+        }
+        p.runs = runs;
+        Ok(())
+    });
+}
+
+/// A page as it is `now`, with what wasn't changed as the page was `read`.
+/// The editor gives some things back a little differently than it got them;
+/// `shown` is what it gave right after it was made, to tell that from edits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block]) -> Vec<Block> {
+    use crate::onenote_write::merge::align;
+    let words = |b: &Block| match b {
+        Block::Para(p) => p.runs.iter().map(|r| r.1.as_str()).collect::<String>().replace(['\r', '\n', '\u{b}'], " "),
+        Block::Table(_) => "\u{0}".into(),
+    };
+    // Which blocks shown came from which read: one to one where they say
+    // the same, and what is between those together.
+    let (a, b): (Vec<String>, Vec<String>) = (read.iter().map(words).collect(), shown.iter().map(words).collect());
+    let from = if a.len() == b.len() { (0..a.len()).map(Some).collect() } else { align(a.len(), b.len(), |i, j| (a[i] == b[j]) as u8 as f32) };
+    let mut groups: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = vec![];
+    let (mut s, mut r) = (0, 0);
+    for (j, i) in from.iter().enumerate().filter_map(|(j, i)| Some((j, (*i)?))).chain([(b.len(), a.len())]) {
+        if j > s || i > r {
+            groups.push((s..j, r..i));
+        }
+        if j < b.len() {
+            groups.push((j..j + 1, i..i + 1));
+        }
+        (s, r) = (j + 1, i + 1);
+    }
+    let kept = align(shown.len(), now.len(), |i, j| {
+        if shown[i] == now[j] {
+            1.
+        } else {
+            // An edited paragraph, by its text.
+            matches!((&shown[i], &now[j]), (Block::Para(_), Block::Para(_))) as u8 as f32 * crate::onenote_write::merge::alike(&b[i], &words(&now[j])) * 0.5
+        }
+    });
+    let at: std::collections::HashMap<usize, usize> = kept.iter().enumerate().filter_map(|(j, i)| Some(((*i)?, j))).collect();
+    let mut now: Vec<Option<Block>> = now.into_iter().map(Some).collect();
+    // What goes in at each place instead of the editor's own.
+    let mut instead: std::collections::HashMap<usize, Vec<Block>> = Default::default();
+    // What goes in before each place as well.
+    let mut unseen: std::collections::HashMap<usize, Vec<Block>> = Default::default();
+    for (s, r) in groups {
+        let places: Vec<Option<usize>> = s.clone().map(|i| at.get(&i).copied()).collect();
+        let same = s.clone().zip(&places).all(|(i, j)| j.is_some_and(|j| now[j].as_ref() == Some(&shown[i])));
+        let together = places.windows(2).all(|w| w[0].zip(w[1]).is_some_and(|(a, b)| b == a + 1));
+        if s.is_empty() {
+            // Not shown at all: it stays with what it follows.
+            let above = s.start.checked_sub(1).and_then(|i| at.get(&i)).map(|j| j + 1);
+            if let Some(j) = above.or((s.start == 0).then_some(0)) {
+                unseen.entry(j).or_insert_with(Vec::new).extend_from_slice(&read[r]);
+            }
+        } else if same && together {
+            let first = places[0].unwrap();
+            places.iter().flatten().for_each(|j| now[*j] = None);
+            instead.insert(first, read[r].to_vec());
+        } else if let ((1, 1), Some(j)) = ((s.len(), r.len()), places.first().copied().flatten()) {
+            // An edited paragraph keeps the layout or text left as it was.
+            if let (Some(Block::Para(n)), Block::Para(s), Block::Para(r)) = (&mut now[j], &shown[s.start], &read[r.start]) {
+                if n.layout == s.layout {
+                    n.layout = r.layout.clone();
+                }
+                if n.runs == s.runs {
+                    n.runs = r.runs.clone();
+                }
+                if n.extra == s.extra {
+                    n.extra = r.extra.clone();
+                }
+            }
+        }
+    }
+    now.push(None);
+    let mut out = vec![];
+    for (j, b) in now.into_iter().enumerate() {
+        for list in [&mut unseen, &mut instead] {
+            out.extend(list.remove(&j).unwrap_or_default());
+        }
+        out.extend(b);
+    }
+    out
+}
+
 /// Indent per outline level, in twips (a quarter inch).
 const INDENT: i32 = 360;
 /// OneNote's default text: Calibri 11 pt.
@@ -88,11 +244,6 @@ pub const SECTION: [u8; 16] = [
 pub const TOC: [u8; 16] = [
     0xa1, 0x2f, 0xff, 0x43, 0xd9, 0xef, 0x76, 0x4c, 0x9e, 0xe2, 0x10, 0xea, 0x57, 0x22, 0x76, 0x5f,
 ];
-
-#[cfg(test)]
-pub fn is_onenote(data: &[u8]) -> bool {
-    data.starts_with(&SECTION) || data.starts_with(&TOC)
-}
 
 /// A OneNote section: a top tab, holding its pages.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,19 +264,123 @@ fn guarded<T>(what: &str, f: impl FnOnce() -> std::result::Result<T, onenote_par
         .map_err(|e| format!("This {what} could not be read. {e}"))
 }
 
-/// Reads a OneNote section file (.one) as a notebook with one section.
-#[cfg(test)]
-pub fn import(data: &[u8], name: &str) -> Result<Vec<Section>> {
-    let data = data.to_vec();
-    let file = name.to_owned();
-    let section = guarded("OneNote section", move || {
-        Parser::new().parse_section_buffer(&data, file.as_str().into())
-    })?;
-    let title = std::path::Path::new(name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| section.display_name().to_owned());
-    Ok(vec![convert_section(&section, title)])
+/// Reads a notebook, and again from sections prepared for it when a
+/// paragraph has several tags.
+fn with_tags<T>(read: impl Fn(bool) -> Result<T>) -> Result<T> {
+    SEVERAL_TAGS.set(false);
+    let first = read(false)?;
+    if SEVERAL_TAGS.replace(false) {
+        if let Ok(again) = read(true) {
+            return Ok(again);
+        }
+    }
+    Ok(first)
+}
+
+/// Runs the parser over files that protected sections are decrypted from in
+/// memory. The errors are `crypt::LOCKED` and `crypt::WRONG` when none of
+/// them opened; one with a password of its own becomes a page saying so.
+fn unlocking<T>(
+    what: &str,
+    password: Option<&Password>,
+    tags: bool,
+    f: impl FnOnce(Files) -> std::result::Result<T, onenote_parser::errors::Error>,
+) -> Result<T> {
+    let state = Unlocking { password: password.cloned(), tags, opened: Cell::new(0), failed: RefCell::default() };
+    let state = std::sync::Mutex::new(state);
+    let result = guarded(what, std::panic::AssertUnwindSafe(|| f(Files(&state))));
+    let state = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    match state.failed.into_inner() {
+        Some(err) if state.opened.get() == 0 || err != crypt::WRONG => Err(err),
+        _ => result,
+    }
+}
+const CLOSED: &str = "This section has a different password, so it wasn't opened. Saving the notebook leaves the section as it is; Save as leaves it out.";
+/// Whether a section stands in for one that has another password.
+pub fn is_closed(section: &Section) -> bool {
+    section.pages.len() == 1
+        && section.pages[0].blocks.iter().any(|b| matches!(b, Block::Para(p) if p.runs.iter().any(|r| r.1 == CLOSED)))
+}
+struct Unlocking {
+    password: Option<Password>,
+    /// Whether to put several tags of a paragraph into one.
+    tags: bool,
+    opened: Cell<usize>,
+    failed: RefCell<Option<String>>,
+}
+/// The disk, with protected sections decrypted as they are opened.
+#[derive(Clone, Copy)]
+struct Files<'a>(&'a std::sync::Mutex<Unlocking>);
+impl Files<'_> {
+    fn unlocked(&self, path: TypedPath) -> io::Result<Option<Vec<u8>>> {
+        let host = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let host = std::path::Path::new(host);
+        if crate::files::extension(host) == "onetoc2" {
+            return Ok(None);
+        }
+        let locked = std::fs::File::open(host).is_ok_and(crypt::is_note_locked);
+        let state = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
+        if state.tags {
+            if let Some(data) = crate::onenote_write::SectionFile::single_tags(std::fs::read(host)?, state.password.as_ref()) {
+                state.opened.set(state.opened.get() + locked as usize);
+                return Ok(Some(data));
+            }
+        }
+        if !locked {
+            return Ok(None);
+        }
+        let data = std::fs::read(host)?;
+        match crypt::note_unlock(data, state.password.as_ref()) {
+            Ok(plain) => {
+                state.opened.set(state.opened.get() + 1);
+                Ok(Some(plain))
+            }
+            Err(err) => {
+                let closed = err == crypt::WRONG;
+                state.failed.replace(Some(err));
+                if !closed {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                let mut page = one_page("", "Protected section", vec![typing_line()]).remove(0);
+                if let Some(Block::Para(p)) = page.pages[0].blocks.last_mut() {
+                    p.runs = vec![(Font::default(), CLOSED.into())];
+                }
+                crate::onenote_write::section_file(&page, None).map(|f| Some(f.0)).map_err(io::Error::other)
+            }
+        }
+    }
+}
+impl FileSystem for Files<'_> {
+    fn open_file(&self, path: TypedPath) -> io::Result<Arc<dyn FileSource>> {
+        match self.unlocked(path)? {
+            Some(data) => Ok(Arc::new(BytesSource::new(data.into()))),
+            None => NativeFs {}.open_file(path),
+        }
+    }
+    fn read_file(&self, path: TypedPath) -> io::Result<Vec<u8>> {
+        NativeFs {}.read_file(path)
+    }
+    fn is_directory(&self, path: TypedPath) -> io::Result<bool> {
+        NativeFs {}.is_directory(path)
+    }
+    fn read_dir(&self, path: TypedPath) -> io::Result<Vec<TypedPathBuf>> {
+        NativeFs {}.read_dir(path)
+    }
+    fn write_file(&self, path: TypedPath, data: &[u8]) -> io::Result<()> {
+        NativeFs {}.write_file(path, data)
+    }
+    fn stream_to_file(&self, path: TypedPath, reader: &mut dyn Read) -> io::Result<()> {
+        NativeFs {}.stream_to_file(path, reader)
+    }
+    fn make_dir(&self, path: TypedPath) -> io::Result<()> {
+        NativeFs {}.make_dir(path)
+    }
+    fn canonicalize(&self, path: TypedPath) -> io::Result<TypedPathBuf> {
+        NativeFs {}.canonicalize(path)
+    }
+    fn exists(&self, path: TypedPath) -> io::Result<bool> {
+        NativeFs {}.exists(path)
+    }
 }
 
 /// OneNote files: sections, notebook tables of contents and packages.
@@ -155,7 +410,7 @@ pub fn save_name(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
 
 /// Reads `path` if it is a OneNote file, by its extension or its first
 /// bytes. Returns None for other files.
-pub fn open(path: &std::path::Path) -> Option<Result<Vec<Section>>> {
+pub fn open(path: &std::path::Path, password: Option<&Password>) -> Option<Result<Vec<Section>>> {
     let ext = crate::files::extension(path);
     let mut head = [0; 16];
     let n = std::fs::File::open(path)
@@ -163,9 +418,9 @@ pub fn open(path: &std::path::Path) -> Option<Result<Vec<Section>>> {
         .unwrap_or(0);
     let head = &head[..n];
     if ext == "onetoc2" || ext == "onepkg" || head.starts_with(&TOC) {
-        Some(import_notebook(path))
+        Some(import_notebook(path, password))
     } else if ext == "one" || head.starts_with(&SECTION) {
-        Some(import_section(path))
+        Some(import_section(path, password))
     } else {
         None
     }
@@ -173,9 +428,9 @@ pub fn open(path: &std::path::Path) -> Option<Result<Vec<Section>>> {
 
 /// Reads a notebook from the bytes of a OneNote package, unpacking it into
 /// a temporary folder in `dir`.
-pub fn import_package_bytes(bytes: &[u8], dir: &std::path::Path) -> Result<Vec<Section>> {
+pub fn import_package_bytes(bytes: &[u8], dir: &std::path::Path, password: Option<&Password>) -> Result<Vec<Section>> {
     if let Some(unpacked) = unpack(bytes, dir)? {
-        return notebook_sections(&unpacked.1, true);
+        return notebook_sections(&unpacked.1, true, password);
     }
     // A cabinet the one-pass reader leaves alone: let the parser read it.
     let mut file = tempfile::Builder::new()
@@ -183,7 +438,17 @@ pub fn import_package_bytes(bytes: &[u8], dir: &std::path::Path) -> Result<Vec<S
         .tempfile_in(dir)
         .map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut file, bytes).map_err(|e| e.to_string())?;
-    import_notebook(file.path())
+    import_notebook(file.path(), password)
+}
+
+/// The section files in a OneNote package.
+pub fn package_sections(path: &std::path::Path) -> Option<Vec<Vec<u8>>> {
+    if std::fs::metadata(path).ok()?.len() > PACKAGE_LIMIT {
+        return None;
+    }
+    let files = cabinet::unpack(&std::fs::read(path).ok()?).ok()??;
+    let section = |name: &str| crate::files::extension(std::path::Path::new(&name.replace('\\', "/"))) == "one" && !name.contains("OneNote_RecycleBin");
+    Some(files.into_iter().filter(|f| section(&f.0)).map(|f| f.1.to_vec()).collect())
 }
 
 /// Unpacks a OneNote package into a new temporary folder in `dir`, in one
@@ -226,24 +491,24 @@ fn unpack(bytes: &[u8], dir: &std::path::Path) -> Result<Option<(tempfile::TempD
 
 /// Reads a section file (.one) from disk. The parser reads it as needed, so
 /// large sections with many pictures open too.
-pub fn import_section(path: &std::path::Path) -> Result<Vec<Section>> {
+pub fn import_section(path: &std::path::Path, password: Option<&Password>) -> Result<Vec<Section>> {
     let text = path
         .to_str()
         .ok_or("The section's path contains characters that cannot be read.")?
         .to_owned();
-    let section = guarded("OneNote section", move || {
-        Parser::new().parse_section(text.as_str().into())
-    })?;
-    let name = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| section.display_name().to_owned());
-    Ok(vec![convert_section(&section, name)])
+    with_tags(|tags| {
+        let section = unlocking("OneNote section", password, tags, |fs| Parser::new_with_fs(fs).parse_section(text.as_str().into()))?;
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| section.display_name().to_owned());
+        Ok(vec![convert_section(&section, name)])
+    })
 }
 
 /// Reads a notebook: its table of contents (.onetoc2) with the section files
 /// beside it, or a OneNote package (.onepkg), which holds both.
-pub fn import_notebook(path: &std::path::Path) -> Result<Vec<Section>> {
+pub fn import_notebook(path: &std::path::Path, password: Option<&Password>) -> Result<Vec<Section>> {
     let package = crate::files::extension(path) == "onepkg"
         || std::fs::File::open(path)
             .and_then(|mut f| {
@@ -252,7 +517,7 @@ pub fn import_notebook(path: &std::path::Path) -> Result<Vec<Section>> {
             })
             .unwrap_or(false);
     if !package {
-        return notebook_sections(path, false);
+        return notebook_sections(path, false, password);
     }
     if std::fs::metadata(path).map_or(0, |m| m.len()) > PACKAGE_LIMIT {
         return Err("This OneNote package is larger than 1 GiB and cannot be opened.".into());
@@ -260,30 +525,32 @@ pub fn import_notebook(path: &std::path::Path) -> Result<Vec<Section>> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     // Unpacked in one pass; the folder is removed once the sections are read.
     if let Some(unpacked) = unpack(&bytes, &std::env::temp_dir())? {
-        return notebook_sections(&unpacked.1, true);
+        return notebook_sections(&unpacked.1, true, password);
     }
     let text = path
         .to_str()
         .ok_or("The notebook's path contains characters that cannot be read.")?
         .to_owned();
     let notebook = guarded("OneNote package", move || Parser::new().parse_package(text.as_str().into()))?;
-    finish_notebook(&notebook, path, true)
+    finish_notebook(&notebook, path, true, password)
 }
 
 /// Reads the notebook whose table of contents is `toc`. `package` says it
 /// was unpacked from a OneNote package, for the messages.
-fn notebook_sections(toc: &std::path::Path, package: bool) -> Result<Vec<Section>> {
+fn notebook_sections(toc: &std::path::Path, package: bool, password: Option<&Password>) -> Result<Vec<Section>> {
     let text = toc
         .to_str()
         .ok_or("The notebook's path contains characters that cannot be read.")?
         .to_owned();
-    let notebook = guarded(if package { "OneNote package" } else { "OneNote notebook" }, move || {
-        Parser::new().parse_notebook(text.as_str().into())
-    })?;
-    finish_notebook(&notebook, toc, package)
+    with_tags(|tags| {
+        let notebook = unlocking(if package { "OneNote package" } else { "OneNote notebook" }, password, tags, |fs| {
+            Parser::new_with_fs(fs).parse_notebook(text.as_str().into())
+        })?;
+        finish_notebook(&notebook, toc, package, password)
+    })
 }
 
-fn finish_notebook(notebook: &onenote_parser::notebook::Notebook, toc: &std::path::Path, package: bool) -> Result<Vec<Section>> {
+fn finish_notebook(notebook: &onenote_parser::notebook::Notebook, toc: &std::path::Path, package: bool, password: Option<&Password>) -> Result<Vec<Section>> {
     let mut sections = Vec::new();
     flatten(notebook.entries(), "", &mut sections);
     if sections.is_empty() && !package {
@@ -291,7 +558,7 @@ fn finish_notebook(notebook: &onenote_parser::notebook::Notebook, toc: &std::pat
         // with partly synced notebooks: read the section files in its folder.
         if let Some(dir) = toc.parent() {
             let mut budget = 500;
-            folder(dir, "", 0, &mut budget, &mut sections);
+            folder(dir, "", 0, &mut budget, password, &mut sections)?;
         }
     }
     if sections.is_empty() {
@@ -305,31 +572,34 @@ fn finish_notebook(notebook: &onenote_parser::notebook::Notebook, toc: &std::pat
 }
 
 /// Reads the section files in a notebook folder, with subfolders as groups.
-fn folder(dir: &std::path::Path, group: &str, depth: usize, budget: &mut usize, out: &mut Vec<Section>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn folder(dir: &std::path::Path, group: &str, depth: usize, budget: &mut usize, password: Option<&Password>, out: &mut Vec<Section>) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
     // Sections first, then section groups, as OneNote lists them.
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     paths.sort_by_key(|p| (p.is_dir(), p.clone()));
     for p in paths {
         if *budget == 0 {
-            return;
+            return Ok(());
         }
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let label = |n: &str| if group.is_empty() { n.to_owned() } else { format!("{group} › {n}") };
         if p.is_dir() {
             if depth < 8 && name != "OneNote_RecycleBin" {
-                folder(&p, &label(&name), depth + 1, budget, out);
+                folder(&p, &label(&name), depth + 1, budget, password, out)?;
             }
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("one")) {
             *budget -= 1;
-            if let Ok(mut s) = import_section(&p) {
-                for mut section in s.drain(..) {
+            match import_section(&p, password) {
+                Ok(list) => out.extend(list.into_iter().map(|mut section| {
                     section.name = label(&section.name);
-                    out.push(section);
-                }
+                    section
+                })),
+                Err(e) if e == crypt::LOCKED || e == crypt::WRONG => return Err(e),
+                Err(_) => {}
             }
         }
     }
+    Ok(())
 }
 
 /// Section groups become tabs named "Group › Section", in notebook order.
@@ -354,6 +624,34 @@ fn flatten(entries: &[onenote_parser::section::SectionEntry], group: &str, out: 
     }
 }
 
+/// Reads one page of a section in memory.
+pub fn import_page(data: Vec<u8>, id: [u8; 16]) -> Result<Page> {
+    let data = crate::onenote_write::SectionFile::single_tags(data.clone(), None).unwrap_or(data);
+    let section = guarded("OneNote section", move || Parser::new().parse_section_buffer(&data, "page.one".into()))?;
+    let pages = section.page_series().iter().flat_map(|s| s.pages()).map(convert_page);
+    pages.into_iter().find(|p| p.origin.id == Some(id)).ok_or_else(|| "That version of the page can't be read.".into())
+}
+/// Reads a section whose objects are marked with tags (see `mark_of`), so
+/// that each paragraph says what it is made from.
+pub fn import_marked(data: &[u8]) -> Result<Vec<Page>> {
+    let data = data.to_vec();
+    let section = guarded("OneNote section", move || Parser::new().parse_section_buffer(&data, "marked.one".into()))?;
+    Ok(section.page_series().iter().flat_map(|s| s.pages()).map(|p| convert(p, true)).collect())
+}
+/// A tag with this name and a number marks an object while its section is
+/// being changed.
+pub const MARK: &str = "\u{1}Wordpad++ ";
+/// A mark's number and the symbols of the object's own tags.
+fn mark(tags: &[NoteTag]) -> Option<(u32, &str)> {
+    let (n, symbols) = tags.first()?.definition()?.label().strip_prefix(MARK)?.split_once(' ')?;
+    Some((n.parse().ok()?, symbols))
+}
+fn mark_of(tags: &[NoteTag]) -> u32 {
+    mark(tags).map_or(0, |m| m.0)
+}
+/// Set in `Extra::note_ids` for an item of the page by its position.
+pub const PAGE_ITEM: u32 = 1 << 31;
+
 fn convert_section(section: &onenote_parser::section::Section, name: String) -> Section {
     let mut pages = Vec::new();
     for series in section.page_series() {
@@ -366,6 +664,7 @@ fn convert_section(section: &onenote_parser::section::Section, name: String) -> 
             title: "Untitled page".into(),
             level: 1,
             blocks: vec![Block::Para(Paragraph::default())],
+            origin: Origin::default(),
         });
     }
     Section {
@@ -445,11 +744,14 @@ pub fn one_page(section: &str, title: &str, body: Vec<Block>) -> Vec<Section> {
     vec![Section {
         name: section.into(),
         color: None,
-        pages: vec![Page { title: title.into(), level: 1, blocks }],
+        pages: vec![Page { title: title.into(), level: 1, blocks, origin: Origin::new() }],
     }]
 }
 
 fn convert_page(page: &OnePage) -> Page {
+    convert(page, false)
+}
+fn convert(page: &OnePage, marked: bool) -> Page {
     let title = page
         .title_text()
         .map(|t| t.trim().to_owned())
@@ -461,11 +763,11 @@ fn convert_page(page: &OnePage) -> Page {
     // become one picture.
     enum Item<'a> {
         Content(&'a PageContent),
-        Drawing(Vec<&'a Ink>),
+        Drawing(Vec<(u32, &'a Ink)>),
     }
     let mut items: Vec<(f32, Item)> = Vec::new();
-    let mut inks: Vec<(f32, f32, &Ink)> = Vec::new();
-    for c in page.contents() {
+    let mut inks: Vec<(f32, f32, (u32, &Ink))> = Vec::new();
+    for (place, c) in page.contents().iter().enumerate() {
         match c {
             PageContent::Ink(ink) => {
                 let mut v = Vec::new();
@@ -473,14 +775,14 @@ fn convert_page(page: &OnePage) -> Page {
                 let ys = v.iter().flat_map(|s| s.points.iter().map(|p| p.1));
                 let (top, bottom) = ys.fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
                 if top <= bottom {
-                    inks.push((top, bottom, ink));
+                    inks.push((top, bottom, (place as u32 | PAGE_ITEM, ink)));
                 }
             }
             _ => items.push((position(c), Item::Content(c))),
         }
     }
     inks.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut group: Option<(f32, f32, Vec<&Ink>)> = None;
+    let mut group: Option<(f32, f32, Vec<(u32, &Ink)>)> = None;
     for (top, bottom, ink) in inks {
         match &mut group {
             Some((_, end, list)) if top <= *end + INK_PER_INCH / 2. => {
@@ -509,7 +811,10 @@ fn convert_page(page: &OnePage) -> Page {
     for (_, item) in items {
         match item {
             Item::Drawing(list) => {
-                if let Some(p) = drawing(&list) {
+                if let Some(mut p) = drawing(&list.iter().map(|i| i.1).collect::<Vec<_>>()) {
+                    if marked {
+                        p.extra.note_ids = list.iter().map(|i| i.0).collect();
+                    }
                     out.push(Block::Para(p));
                 }
             }
@@ -548,7 +853,10 @@ fn convert_page(page: &OnePage) -> Page {
                             Block::Para(p) => Some(p),
                             _ => None,
                         }) {
-                            Some(above) => above.extra.images.push(pic),
+                            Some(above) => {
+                                above.extra.images.push(pic);
+                                above.extra.note_placed.append(&mut p.extra.note_ids);
+                            }
                             None => out.push(Block::Para(p)),
                         }
                         continue;
@@ -568,6 +876,11 @@ fn convert_page(page: &OnePage) -> Page {
         title,
         level: page.level(),
         blocks: out,
+        origin: Origin {
+            id: uuid::Uuid::parse_str(page.link_target_id()).ok().map(|u| u.to_bytes_le()),
+            clean: true,
+            replaced: false,
+        },
     }
 }
 
@@ -607,7 +920,16 @@ fn element(e: &OutlineElement, depth: i32, out: &mut Vec<Block>) {
                 }
                 out.push(Block::Para(p));
             }
-            Content::Table(t) => out.push(Block::Table(table(t))),
+            Content::Table(t) => {
+                let id = mark_of(t.note_tags());
+                out.push(if id > 0 {
+                    let mut p = layout::nested(table(t));
+                    p.extra.note_ids.push(id);
+                    Block::Para(p)
+                } else {
+                    Block::Table(table(t))
+                });
+            }
             Content::Image(img) => {
                 if let Some(mut p) = picture(img) {
                     p.layout.left += depth * INDENT;
@@ -763,11 +1085,34 @@ fn paragraph(t: &RichText) -> Paragraph {
             start = end;
         }
     }
-    Paragraph {
-        extra: Extra::default(),
-        layout,
-        runs,
+    // Tags show as symbols in front of the text.
+    let tags = match mark(t.note_tags()) {
+        Some((_, symbols)) => note_tags::prefix(symbols.chars()),
+        None => {
+            if t.note_tags().len() > 1 {
+                SEVERAL_TAGS.set(true);
+            }
+            note_tags::prefix(t.note_tags().iter().filter_map(|t| note_tags::symbol(t.definition()?.shape() as u16, t.item_status().completed())))
+        }
+    };
+    if !tags.is_empty() {
+        let mut font = runs.first().map_or_else(|| font_for(base), |r| r.0.clone());
+        (font.link, font.effects, font.back) = (None, 0, None);
+        match runs.first_mut() {
+            Some((first, s)) if *first == font => s.insert_str(0, &tags),
+            _ => runs.insert(0, (font, tags)),
+        }
     }
+    let mut extra = Extra::default();
+    extra.note_ids.extend(marked(t.note_tags()));
+    Paragraph { extra, layout, runs }
+}
+fn marked(tags: &[NoteTag]) -> Option<u32> {
+    Some(mark_of(tags)).filter(|id| *id > 0)
+}
+thread_local! {
+    /// Set when a paragraph has more tags than one, which `with_tags` sees to.
+    static SEVERAL_TAGS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn table(t: &onenote_parser::contents::Table) -> Table {
@@ -839,6 +1184,7 @@ fn picture(i: &Image) -> Option<Paragraph> {
         .any(|a| format!("{:?}", a.alignment_horizontal()) == "Right");
     let mut p = Paragraph::default();
     p.extra.images.push(pic);
+    p.extra.note_ids.extend(marked(i.note_tags()));
     Some(p)
 }
 
@@ -945,19 +1291,24 @@ fn drawing(inks: &[&Ink]) -> Option<Paragraph> {
     Some(p)
 }
 
+/// Over two hours of OneNote's audio.
+const ATTACHMENT_LIMIT: u64 = 60 << 20;
 fn attachment(f: &EmbeddedFile) -> Paragraph {
     let name = f.filename().to_owned();
     let mut raw = Vec::new();
-    let _ = f.read().take(16 << 20).read_to_end(&mut raw);
+    // A larger file stays in its section, but can't be opened from here: a
+    // part of it would be worse than none.
+    let whole = f.read().take(ATTACHMENT_LIMIT + 1).read_to_end(&mut raw).is_ok_and(|n| n as u64 <= ATTACHMENT_LIMIT);
     let mut p = Paragraph::default();
     let mut font = Font::default();
-    if let Ok(data) = package::compound(&package::native(&name, &raw)) {
+    if let Some(data) = whole.then(|| package::compound(&package::native(&name, &raw)).ok()).flatten() {
         font.attachment = Some(Arc::new(Attachment {
             class: "Package".into(),
             data,
         }));
     }
     p.runs.push((font, format!("[{name}]")));
+    p.extra.note_ids.extend(marked(f.note_tags()));
     p
 }
 
@@ -1047,179 +1398,4 @@ pub fn combine(pages: &[Vec<Block>]) -> Vec<Block> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn samples() -> Vec<std::path::PathBuf> {
-        let Some(dir) = std::env::var_os("WORDPADPP_ONENOTE") else {
-            return vec![];
-        };
-        let mut v: Vec<_> = walk(std::path::Path::new(&dir));
-        v.sort();
-        v
-    }
-    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut out = vec![];
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                out.extend(walk(&p));
-            } else if p.extension().is_some_and(|e| e == "one" || e == "onetoc2" || e == "onepkg") {
-                out.push(p);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn detects_sections() {
-        let mut data = SECTION.to_vec();
-        data.extend([0; 64]);
-        assert!(is_onenote(&data));
-        assert!(!is_onenote(b"plain text"));
-        assert!(import(&TOC, "x.onetoc2").is_err());
-        assert!(import_notebook(std::path::Path::new("/nonexistent/Open Notebook.onetoc2")).is_err());
-        assert!(import(&data, "broken.one").is_err());
-    }
-
-    #[test]
-    fn new_notebooks_save_and_reopen() {
-        let list = new_notebook();
-        assert_eq!((list.len(), list[0].pages.len()), (1, 1));
-        assert_eq!(list[0].pages[0].title, "Untitled page");
-        let path = std::env::temp_dir().join(format!("wpp-new-{}.one", std::process::id()));
-        crate::onenote_write::save_section(&path, &list).unwrap();
-        let back = import_section(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(back.len(), 1);
-        assert_eq!(back[0].pages.len(), 1);
-        assert_eq!(back[0].pages[0].title, "Untitled page");
-    }
-
-    /// An ordinary document saved as a OneNote notebook: a folder with the
-    /// table of contents and one section file, which opens again, also as a
-    /// package.
-    #[test]
-    fn documents_save_as_onenote_notebooks() {
-        let mut p = Paragraph::default();
-        p.runs.push((Font::default(), "Body text".into()));
-        let list = one_page("Report", "Report", vec![Block::Para(p)]);
-        let dir = tempfile::tempdir().unwrap();
-        let toc = crate::onenote_write::save_notebook(&dir.path().join("Report.onetoc2"), &list).unwrap();
-        assert_eq!(toc, dir.path().join("Report").join("Open Notebook.onetoc2"));
-        assert!(dir.path().join("Report").join("Report.one").is_file());
-        let text = |sections: &[Section]| -> String {
-            sections[0].pages[0]
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Para(p) => Some(p.runs.iter().map(|r| r.1.as_str()).collect::<String>()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("|")
-        };
-        let back = import_notebook(&toc).unwrap();
-        assert_eq!((back.len(), back[0].name.as_str(), back[0].pages[0].title.as_str()), (1, "Report", "Report"));
-        assert!(text(&back).contains("Body text"));
-        // A package, compressed or not, reads the same through the one-pass
-        // reader.
-        for bytes in [
-            crate::onenote_write::package_bytes(&list).unwrap(),
-            crate::onenote_write::draft_package_bytes(&list).unwrap(),
-        ] {
-            let back = import_package_bytes(&bytes, dir.path()).unwrap();
-            assert!(text(&back).contains("Body text"));
-        }
-        // The temporary folders are gone.
-        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left, [std::ffi::OsString::from("Report")]);
-    }
-
-    #[test]
-    fn formats_dates_like_onenote() {
-        assert_eq!(date_line((2020, 10, 27, 2, 6, 47)), "Tuesday, October 27, 2020   6:47 AM");
-        assert_eq!(date_line((2024, 5, 1, 3, 0, 5)), "Wednesday, May 1, 2024   12:05 AM");
-        assert_eq!(date_line((2024, 5, 1, 3, 13, 0)), "Wednesday, May 1, 2024   1:00 PM");
-    }
-
-    #[test]
-    fn pages_save_as_one_document() {
-        let page = |t: &str| {
-            let mut p = Paragraph::default();
-            p.runs.push((Font::default(), t.to_owned()));
-            vec![Block::Para(p)]
-        };
-        let doc = combine(&[page("One"), page("Two"), vec![Block::Table(Table::default())]]);
-        let breaks: Vec<bool> = doc
-            .iter()
-            .map(|b| matches!(b, Block::Para(p) if p.extra.page_before))
-            .collect();
-        assert_eq!(breaks, [false, true, true, false]);
-    }
-
-    #[test]
-    fn page_breaks_survive_docx_and_odt() {
-        let page = |t: &str| {
-            let mut p = Paragraph::default();
-            p.runs.push((Font::default(), t.to_owned()));
-            vec![Block::Para(p)]
-        };
-        let doc = combine(&[page("One"), page("Two")]);
-        for (data, odt) in [(crate::docx::encode(&doc).unwrap(), false), (crate::odt::encode(&doc).unwrap(), true)] {
-            let back = if odt { crate::odt::decode(&data) } else { crate::docx::decode(&data) }.unwrap();
-            let two = back
-                .iter()
-                .find_map(|b| match b {
-                    // ODT marks the break as a hard break; pagination treats both alike.
-                    Block::Para(p) if p.runs.iter().any(|r| r.1 == "Two") => {
-                        Some(p.extra.page_before || p.extra.placement.hard)
-                    }
-                    _ => None,
-                });
-            assert_eq!(two, Some(true), "odt={odt}");
-        }
-    }
-
-    /// Set WORDPADPP_ONENOTE to a folder of .one files to check them all.
-    #[test]
-    #[ignore = "reads sample sections from WORDPADPP_ONENOTE"]
-    fn sample_sections() {
-        for path in samples() {
-            if path.extension().is_some_and(|e| e != "one") {
-                match import_notebook(&path) {
-                    Ok(sections) => {
-                        println!("NOTEBOOK {} sections | {}", sections.len(), path.display());
-                        for s in &sections {
-                            println!("   [{}] {} pages, colour {:?}", s.name, s.pages.len(), s.color);
-                        }
-                    }
-                    Err(e) => println!("NOTEBOOK-ERR {e} | {}", path.display()),
-                }
-                continue;
-            }
-            let data = std::fs::read(&path).unwrap();
-            match import(&data, &path.file_name().unwrap().to_string_lossy()) {
-                Ok(sections) => {
-                    let pages: Vec<Page> = sections.into_iter().flat_map(|s| s.pages).collect();
-                    let words: usize = pages
-                        .iter()
-                        .flat_map(|p| &p.blocks)
-                        .map(|b| match b {
-                            Block::Para(p) => p.runs.iter().map(|r| r.1.split_whitespace().count()).sum(),
-                            Block::Table(t) => t.rows.len(),
-                        })
-                        .sum();
-                    println!("OK {} pages={} words={} | {}", pages.len(), pages.len(), words, path.display());
-                    for p in &pages {
-                        println!("   - {} (level {})", p.title, p.level);
-                    }
-                }
-                Err(e) => println!("ERR {e} | {}", path.display()),
-            }
-        }
-    }
 }

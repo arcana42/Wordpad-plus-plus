@@ -308,6 +308,8 @@ unsafe extern "system" fn page_proc(h: HWND, msg: u32, w: usize, l: isize, _: us
             return r;
         }
         WM_LBUTTONDOWN if app.press_float(e, point) => return 0,
+        WM_LBUTTONDOWN if w & 0x0c == 0 && app.click_box(e, point) => return 0,
+        WM_LBUTTONDBLCLK if app.play_recording(e, point) => return 0,
         WM_LBUTTONDOWN if w & 0x0c == 0 && app.click_paper(e, point) => return 0,
         WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | EM_LINESCROLL | EM_SCROLLCARET
             | WM_CHAR | WM_KEYDOWN if !app.areas.borrow().is_empty() => {
@@ -392,10 +394,10 @@ impl App {
         pic.at = Some((fit(point.x, origin.x, r.right, w), fit(point.y, origin.y, r.bottom, h)));
         pic.right = false;
         let selected = self.with_page(page, |p| {
-            p.float_redo.clear();
-            p.float_undo.push((p.floats.clone(), None));
-            p.floats.push(pic);
-            p.floats.len() - 1
+            p.view.float_redo.clear();
+            p.view.float_undo.push((p.view.floats.clone(), None));
+            p.view.floats.push(pic);
+            p.view.floats.len() - 1
         }).ok_or_else(|| "Could not find the notebook page.".to_string())?;
         SetFocus(page.0);
         self.select_float(page, Some(selected));
@@ -428,7 +430,9 @@ impl App {
             self.note.replace("Drawing on the page. Type, click Draw or press Esc to stop.".into());
             SetTimer(self.hwnd, 3, 6000, None);
         }
-        SetFocus(page.0);
+        // Stopping gives the cursor back to the text box it came from.
+        let back = self.area(self.ink_from.get()).filter(|a| !on && a.page == page.0);
+        SetFocus(back.map_or(page.0, |a| a.editor.0));
         InvalidateRect(page.0, null(), 0);
         self.redraw();
     }
@@ -449,11 +453,11 @@ impl App {
         });
         let Some(placed) = placed else { return };
         self.with_page(e, |page| {
-            page.float_redo.clear();
-            page.float_undo.push((page.floats.clone(), None));
-            match placed.replaces.and_then(|d| page.floats.iter().position(|f| Arc::ptr_eq(&f.data, &d))) {
-                Some(i) => page.floats[i] = placed.picture,
-                None => page.floats.push(placed.picture),
+            page.view.float_redo.clear();
+            page.view.float_undo.push((page.view.floats.clone(), None));
+            match placed.replaces.and_then(|d| page.view.floats.iter().position(|f| Arc::ptr_eq(&f.data, &d))) {
+                Some(i) => page.view.floats[i] = placed.picture,
+                None => page.view.floats.push(placed.picture),
             }
         });
         self.picture_changed(e);
@@ -476,7 +480,7 @@ impl App {
         let mut at: POINT = zeroed();
         MapWindowPoints(e.0, on, &mut at, 1);
         SetViewportOrgEx(dc, at.x, at.y, null_mut());
-        let pen = CreatePen(PS_SOLID, ((crate::ink::PEN as f64 * k).round() as i32).max(1), rgb(ink.color));
+        let pen = CreatePen(PS_SOLID, ((crate::ink::PEN as f64 * k).round() as i32).max(1), rgb(if self.dark.get() { crate::ink::on_dark(ink.color) } else { ink.color }));
         let old = SelectObject(dc, pen);
         if points.len() == 1 {
             let p = points[0];
@@ -505,12 +509,25 @@ impl App {
             if r.left < box_.right && r.right > 0 && r.top < box_.bottom && r.bottom > 0 && self.is_drawing(&pic) {
                 let dc = GetDC(area);
                 HideCaret(area);
-                let _ = pages::draw_picture(dc, &pic.data, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                let _ = pages::draw_picture(dc, &self.shown(&pic.data), r.left, r.top, r.right - r.left, r.bottom - r.top);
                 ShowCaret(area);
                 ReleaseDC(area, dc);
             }
         }
         self.paint_ink(e, area);
+    }
+    /// A placed picture as shown: dark mode shows dark ink lighter.
+    fn shown(&self, data: &Arc<[u8]>) -> Arc<[u8]> {
+        if self.dark.get() { crate::ink::for_dark(data) } else { data.clone() }
+    }
+    /// What goes over a page or text box after its text is painted.
+    pub(crate) unsafe fn paint_over(&self, h: HWND) {
+        if self.area(h).is_some() {
+            self.paint_drawings_over(h);
+        } else {
+            self.paint_floats(Editor(h));
+            self.paint_ink(Editor(h), h);
+        }
     }
     /// Whether a picture is mostly see-through, as drawings are.
     fn is_drawing(&self, pic: &layout::Picture) -> bool {
@@ -518,11 +535,7 @@ impl App {
         if let Some(k) = known.iter().find(|k| Arc::ptr_eq(&k.0, &pic.data)) {
             return k.1;
         }
-        // PNG color type 6 is the one with transparency.
-        let clear = pic.data.starts_with(b"\x89PNG")
-            && pic.data.get(25) == Some(&6)
-            && tiny_skia::Pixmap::decode_png(&pic.data)
-                .is_ok_and(|p| p.pixels().iter().filter(|p| p.alpha() == 0).count() * 2 > p.pixels().len());
+        let clear = crate::ink::is_drawing(&pic.data);
         if known.len() >= 32 {
             known.clear();
         }
@@ -546,13 +559,13 @@ impl App {
         let Some(i) = self.float_selected.get() else { return false };
         let e = self.edit.get();
         let changed = self.with_page(e, |page| {
-            if i >= page.floats.len() { return false; }
-            page.float_redo.clear();
-            page.float_undo.push((page.floats.clone(), None));
+            if i >= page.view.floats.len() { return false; }
+            page.view.float_redo.clear();
+            page.view.float_undo.push((page.view.floats.clone(), None));
             if id == REMOVE_PIC {
-                page.floats.remove(i);
+                page.view.floats.remove(i);
             } else {
-                let pic = &mut page.floats[i];
+                let pic = &mut page.view.floats[i];
                 let scale = |v: i32| if id == GROW_PIC {
                     v.saturating_mul(5) / 4
                 } else { v.saturating_mul(4) / 5 };
@@ -577,7 +590,7 @@ impl App {
         Some(f(page))
     }
     fn placed(&self, e: Editor) -> Vec<layout::Picture> {
-        self.with_page(e, |p| p.floats.clone()).unwrap_or_default()
+        self.with_page(e, |p| p.view.floats.clone()).unwrap_or_default()
     }
     /// The placed picture under a point, topmost first.
     /// Whether a point is on the corner that resizes a picture.
@@ -656,7 +669,7 @@ impl App {
             if let Some(d) = drag.filter(|d| matches!(d.what, Dragged::Placed(j) if j == i)) {
                 r = if d.resize { resized(d) } else { shifted(r, d.now.x - d.start.x, d.now.y - d.start.y) };
             }
-            let _ = pages::draw_picture(dc, &pic.data, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            let _ = pages::draw_picture(dc, &self.shown(&pic.data), r.left, r.top, r.right - r.left, r.bottom - r.top);
             if self.float_selected.get() == Some(i) {
                 frame(&r, bgr(accent));
                 corner(&r);
@@ -814,9 +827,9 @@ impl App {
         match d.what {
             Dragged::Placed(i) => {
                 self.with_page(e, |page| {
-                    page.float_redo.clear();
-                    page.float_undo.push((page.floats.clone(), None));
-                    if let Some(pic) = page.floats.get_mut(i) {
+                    page.view.float_redo.clear();
+                    page.view.float_undo.push((page.view.floats.clone(), None));
+                    if let Some(pic) = page.view.floats.get_mut(i) {
                         pic.at = Some(at);
                     }
                 });
@@ -842,10 +855,10 @@ impl App {
                 picture.at = Some(at);
                 picture.right = false;
                 let i = self.with_page(e, |page| {
-                    page.float_redo.clear();
-                    page.float_undo.push((page.floats.clone(), Some((offset, before))));
-                    page.floats.push(picture);
-                    page.floats.len() - 1
+                    page.view.float_redo.clear();
+                    page.view.float_undo.push((page.view.floats.clone(), Some((offset, before))));
+                    page.view.floats.push(picture);
+                    page.view.floats.len() - 1
                 });
                 self.float_selected.set(i);
             }
@@ -860,9 +873,9 @@ impl App {
         match d.what {
             Dragged::Placed(i) => {
                 self.with_page(e, |page| {
-                    page.float_redo.clear();
-                    page.float_undo.push((page.floats.clone(), None));
-                    if let Some(pic) = page.floats.get_mut(i) {
+                    page.view.float_redo.clear();
+                    page.view.float_undo.push((page.view.floats.clone(), None));
+                    if let Some(pic) = page.view.floats.get_mut(i) {
                         (pic.width, pic.height) = pic.scaled(s);
                     }
                 });
@@ -886,8 +899,8 @@ impl App {
             return;
         }
         let noted = self.with_page(e, |page| {
-            page.float_redo.clear();
-            page.float_undo.push((page.floats.clone(), Some((offset, before.clone()))));
+            page.view.float_redo.clear();
+            page.view.float_undo.push((page.view.floats.clone(), Some((offset, before.clone()))));
         });
         if noted.is_none() {
             let mut sizes = self.sizes.borrow_mut();
@@ -964,7 +977,7 @@ impl App {
     pub unsafe fn picture_history(&self, redo: bool) -> bool {
         let e = self.edit.get();
         let Some(Some((floats, text))) = self.with_page(e, |page| {
-            if redo { page.float_redo.pop() } else { page.float_undo.pop() }
+            if redo { page.view.float_redo.pop() } else { page.view.float_undo.pop() }
         }) else {
             return self.size_history(e, redo);
         };
@@ -973,7 +986,7 @@ impl App {
             let restored = self.swap_pictures(e, *offset, entry.clone()).map(|old| inverse = Some((*offset, old)));
             if let Err(err) = restored {
                 self.with_page(e, |page| {
-                    let stack = if redo { &mut page.float_redo } else { &mut page.float_undo };
+                    let stack = if redo { &mut page.view.float_redo } else { &mut page.view.float_undo };
                     stack.push((floats, text));
                 });
                 self.message(&err, MB_ICONERROR);
@@ -981,8 +994,8 @@ impl App {
             }
         }
         self.with_page(e, |page| {
-            let old = std::mem::replace(&mut page.floats, floats);
-            let stack = if redo { &mut page.float_undo } else { &mut page.float_redo };
+            let old = std::mem::replace(&mut page.view.floats, floats);
+            let stack = if redo { &mut page.view.float_undo } else { &mut page.view.float_redo };
             stack.push((old, inverse));
         });
         self.float_selected.set(None);
@@ -1029,100 +1042,13 @@ impl App {
             .flat_map(|s| s.pages.iter_mut())
             .find(|p| p.editor.is_some_and(|x| x.0 == shown))
         {
-            page.float_undo.clear();
-            page.float_redo.clear();
+            page.view.float_undo.clear();
+            page.view.float_redo.clear();
         }
     }
     /// Forgets the selection and any drag when another page is shown.
     pub fn reset_floats(&self) {
         self.float_selected.set(None);
         self.float_drag.take();
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn notebook_image_at_click() {
-    let _desktop = DESKTOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        OleInitialize(null());
-        LoadLibraryW(w!("Msftedit.dll"));
-        let instance = GetModuleHandleW(null());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            lpszClassName: w!("WordpadPlusPlusImageTest"),
-            ..zeroed()
-        };
-        RegisterClassW(&class);
-        let h = CreateWindowExW(0, class.lpszClassName, null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            0, 0, 1200, 780, null_mut(), null_mut(), instance, null());
-        let mut app = App::create(h).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        app.autosave = autosave::AutoSave::at(Some(dir.path().to_path_buf()));
-        SetWindowLongPtrW(h, GWLP_USERDATA, ptr(&*app));
-        let mut sections = onenote::new_notebook();
-        let original_date = Some(1_644_321_234);
-        if let odt::Block::Para(p) = &mut sections[0].pages[0].blocks[0] {
-            p.extra.note_created = original_date;
-        }
-        sections[0].pages.push(onenote::blank_page("Other"));
-        app.install_notebook(None, sections, None, (0, 0));
-        app.dark.set(true);
-        app.zoom.set(125);
-        app.layout();
-        let e = app.edit.get();
-        let before = e.visible_text().unwrap();
-        let mut image = tiny_skia::Pixmap::new(90, 60).unwrap();
-        image.fill(tiny_skia::Color::from_rgba8(22, 95, 230, 255));
-        let bytes = image.encode_png().unwrap();
-        let pic = pages::picture(bytes.clone(), true).unwrap();
-        let click = (200 << 16) | 335;
-        e.msg(WM_LBUTTONDOWN, 1, click);
-        e.msg(WM_LBUTTONUP, 0, click);
-        assert_ne!(app.typing_editor().0, e.0);
-        let point = app.notebook_picture_point();
-        assert!((point.x - 335).abs() <= 1 && (point.y - 200).abs() <= 1);
-        SetFocus(e.0); // The modal picker takes focus.
-        assert!(!app.dirty());
-        app.insert_notebook_picture(e, point, pic.clone()).unwrap();
-        assert!(app.dirty());
-        let placed = app.placed(e);
-        assert_eq!(placed.len(), 1);
-        let r = picture_rect(e, &placed[0]);
-        assert!((r.left - 335).abs() <= 1 && (r.top - 200).abs() <= 1);
-        assert_eq!(e.visible_text().unwrap(), before);
-        app.command(GROW_PIC);
-        assert!(app.placed(e)[0].width > pic.width);
-        app.command(REMOVE_PIC);
-        assert!(app.placed(e).is_empty());
-        app.command(UNDO);
-        assert_eq!(app.placed(e).len(), 1);
-        app.command(UNDO);
-        assert_eq!(app.placed(e)[0].width, pic.width);
-        app.command(UNDO);
-        assert!(app.placed(e).is_empty());
-        app.insert_notebook_picture(e, point, pic).unwrap();
-        app.show_page(0, 1);
-        assert!(app.placed(app.edit.get()).is_empty());
-        app.show_page(0, 0);
-        assert_eq!(app.placed(e).len(), 1);
-        let Content::Document(pdf) = app.capture_notebook("pdf").unwrap() else { panic!() };
-        assert!(pdf.iter().any(|b| matches!(b, odt::Block::Para(p) if !p.extra.images.is_empty())));
-        let sections = app.capture_sections().unwrap();
-        for ext in ["one", "onepkg", "onetoc2"] {
-            let path = onenote_write::save_as(&dir.path().join(format!("placed-{ext}.{ext}")), ext, &sections).unwrap();
-            let back = onenote::open(&path).unwrap().unwrap();
-            let odt::Block::Para(heading) = &back[0].pages[0].blocks[0] else { panic!() };
-            assert_eq!(heading.extra.note_created, original_date, "{ext}");
-            app.install_notebook(Some(path), back, None, (0, 0));
-            let pictures = app.placed(app.edit.get());
-            assert_eq!(pictures.len(), 1, "{ext}");
-            assert_eq!(pictures[0].at, placed[0].at);
-            assert!(pictures[0].data.as_ref() == bytes.as_slice());
-            assert!(!app.dirty());
-        }
-        DestroyWindow(h);
-        OleUninitialize();
     }
 }

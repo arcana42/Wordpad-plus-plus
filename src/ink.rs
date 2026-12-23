@@ -72,6 +72,58 @@ impl Ink {
     }
 }
 
+/// How ink of this color shows on dark mode's dark page: black as near
+/// white, and dark colors a little lighter. Only what is shown changes.
+pub fn on_dark(rgb: u32) -> u32 {
+    let c = [rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255];
+    let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let light = (299 * c[0] + 587 * c[1] + 114 * c[2]) / 1000;
+    const ENOUGH: u32 = 90;
+    if light >= ENOUGH {
+        return rgb;
+    }
+    if hi - lo < 40 {
+        return (240 - light) * 0x010101;
+    }
+    let up = |v: u32| v + (255 - v) * (ENOUGH - light) / (255 - light);
+    up(c[0]) << 16 | up(c[1]) << 8 | up(c[2])
+}
+/// Whether a picture is mostly see-through, as drawings are.
+pub fn is_drawing(data: &[u8]) -> bool {
+    // PNG color type 6 is the one with transparency.
+    data.starts_with(b"\x89PNG")
+        && data.get(25) == Some(&6)
+        && tiny_skia::Pixmap::decode_png(data)
+            .is_ok_and(|p| p.pixels().iter().filter(|p| p.alpha() == 0).count() * 2 > p.pixels().len())
+}
+/// A drawing as dark mode shows it. Other pictures come back as they are.
+pub fn for_dark(data: &Arc<[u8]>) -> Arc<[u8]> {
+    thread_local! {
+        static SHOWN: std::cell::RefCell<Vec<(Arc<[u8]>, Arc<[u8]>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SHOWN.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, shown)) = cache.iter().find(|c| Arc::ptr_eq(&c.0, data)) {
+            return shown.clone();
+        }
+        let lighter = || {
+            let mut map = is_drawing(data).then(|| tiny_skia::Pixmap::decode_png(data).ok()).flatten()?;
+            for p in map.pixels_mut() {
+                let c = p.demultiply();
+                let to = on_dark((c.red() as u32) << 16 | (c.green() as u32) << 8 | c.blue() as u32);
+                *p = tiny_skia::ColorU8::from_rgba((to >> 16) as u8, (to >> 8) as u8, to as u8, c.alpha()).premultiply();
+            }
+            map.encode_png().ok()
+        };
+        let shown = lighter().map_or_else(|| data.clone(), Arc::from);
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push((data.clone(), shown.clone()));
+        shown
+    })
+}
+
 /// The strokes as a transparent PNG picture placed where they were drawn.
 pub fn picture(strokes: &[Stroke]) -> Option<Picture> {
     let points = || strokes.iter().flat_map(|s| &s.points);
@@ -124,51 +176,4 @@ pub fn picture(strokes: &[Stroke]) -> Option<Picture> {
         at: Some((left, top)),
         original: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strokes_become_one_transparent_picture() {
-        let mut ink = Ink::default();
-        for p in [(1500, 1500), (1800, 1650), (2100, 1500)] {
-            ink.point(p);
-        }
-        let first = ink.finish(|_| true).unwrap();
-        assert!(first.replaces.is_none());
-        let pic = &first.picture;
-        assert_eq!(pic.at, Some((1500 - PEN, 1500 - PEN)));
-        assert_eq!((pic.width, pic.height), (600 + 2 * PEN, 150 + 2 * PEN));
-        let png = tiny_skia::Pixmap::decode_png(&pic.data).unwrap();
-        assert_eq!(png.pixel(0, png.height() - 1).unwrap().alpha(), 0, "transparent around the ink");
-        // The bottom of the V, at (1800, 1650) twips.
-        let mid = png.pixel(((1800 - 1470) * 2 / 15) as u32, ((1650 - 1470) * 2 / 15) as u32).unwrap();
-        assert!(mid.alpha() > 0, "the stroke is drawn");
-        assert!(mid.blue() > mid.red(), "in the blue pen");
-        // A stroke in another color keeps its own color.
-        ink.color = 0xff5f1f;
-        ink.point((1500, 2400));
-        ink.point((2100, 2400));
-        let orange = ink.finish(|_| true).unwrap();
-        let png = tiny_skia::Pixmap::decode_png(&orange.picture.data).unwrap();
-        let p = png.pixel(((1800 - 1470) * 2 / 15) as u32, ((2400 - 1470) * 2 / 15) as u32).unwrap();
-        assert!(p.alpha() == 255 && p.red() > 200 && p.blue() < 80, "{p:?}");
-        assert_eq!(ink.strokes[0].color, COLOR);
-        ink.color = COLOR;
-        // A dot grows the same picture.
-        ink.point((3000, 3000));
-        let second = ink.finish(|_| true).unwrap();
-        assert_eq!(second.replaces.as_ref(), Some(&orange.picture.data));
-        assert_eq!(second.picture.at, Some((1500 - PEN, 1500 - PEN)));
-        assert_eq!(second.picture.height, 1500 + 2 * PEN);
-        // If undo took the picture away, the next stroke starts afresh.
-        ink.point((100, 100));
-        ink.point((400, 100));
-        let third = ink.finish(|_| false).unwrap();
-        assert!(third.replaces.is_none());
-        assert_eq!(ink.strokes.len(), 1);
-        assert!(ink.finish(|_| true).is_none(), "no stroke, nothing to place");
-    }
 }

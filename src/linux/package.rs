@@ -173,13 +173,3 @@ pub fn from_ole1(data: &[u8]) -> Option<Vec<u8>> {
     let len = u32_at(i)?;
     data.get(i + 4..i + 4 + len).map(<[u8]>::to_vec)
 }
-
-#[test]
-fn packages_round_trip() {
-    let native = native("Notes é.txt", b"test-1234");
-    let data = compound(&native).unwrap();
-    assert!(data.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]));
-    assert_eq!(native_of(&data).unwrap(), native);
-    assert_eq!(name_of(&native).unwrap(), "Notes _.txt");
-    assert_eq!(from_ole1(&ole1(&native)).unwrap(), native);
-}

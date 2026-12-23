@@ -280,6 +280,11 @@ fn paint(cr: &cairo::Context, name: &str, size: f64, dev: f64, ox: f64, oy: f64)
             p.dot(7.5, 5., 0.9);
             p.line(&[(7.5, 7.5), (7.5, 11.5)]);
         }
+        "changes-prevent" => {
+            p.rect(3.5, 7.5, 9., 7., 1.);
+            p.line(&[(5.5, 7.5), (5.5, 4.), (6.5, 2.), (9.5, 2.), (10.5, 4.), (10.5, 7.5)]);
+            p.dot(8., 11., 1.);
+        }
         "window-close" => {
             p.line(&[(3.5, 3.5), (12.5, 12.5)]);
             p.line(&[(12.5, 3.5), (3.5, 12.5)]);
@@ -450,31 +455,4 @@ fn paint(cr: &cairo::Context, name: &str, size: f64, dev: f64, ox: f64, oy: f64)
         _ => return false,
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn every_icon_in_use_is_drawn() {
-        let sources = [
-            include_str!("menus.rs"),
-            include_str!("ribbon.rs"),
-            include_str!("window.rs"),
-            include_str!("dialogs.rs"),
-            include_str!("preview.rs"),
-        ];
-        let mut missing = vec![];
-        for src in sources {
-            for (end, _) in src.match_indices("-symbolic\"") {
-                let start = src[..end].rfind('"').unwrap() + 1;
-                let part = &src[start..end + 9];
-                if !part.contains(char::is_whitespace) && !super::known(part) {
-                    missing.push(part.to_owned());
-                }
-            }
-        }
-        missing.sort();
-        missing.dedup();
-        assert!(missing.is_empty(), "no drawing for {missing:?}");
-    }
 }

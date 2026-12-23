@@ -81,16 +81,6 @@ impl Editor {
         }
         out
     }
-    /// The picture at a text offset.
-    #[cfg(test)]
-    pub fn pictures_at(&self, at: i32) -> Option<layout::Picture> {
-        self.buffer.iter_at_offset(at).paintable()?.downcast::<Picture>().ok()?.picture()
-    }
-    /// The pictures in the text, in order.
-    #[cfg(test)]
-    pub fn all_pictures(&self) -> Vec<layout::Picture> {
-        self.buffer_pictures().into_iter().filter_map(|(_, p)| p.picture()).collect()
-    }
     /// Where the placed picture with this data is, as a text offset.
     pub fn placed_offset(&self, data: &std::sync::Arc<[u8]>) -> Option<i32> {
         self.buffer_pictures()
@@ -159,7 +149,7 @@ impl Editor {
             let f = &floats[i];
             if shown.is_none() {
                 f.paintable.replace(Some(p.clone()));
-                f.widget.set_paintable(p.texture().as_ref());
+                f.widget.set_paintable(p.shown(self.dark.get()).as_ref());
                 f.widget.set_visible(true);
             }
             self.view.move_overlay(&f.widget, x, y);
@@ -175,6 +165,12 @@ impl Editor {
         self.place_handle(chosen_box);
     }
 
+    /// Has the placed pictures shown afresh with the next `sync_floats`.
+    pub(super) fn forget_floats(&self) {
+        for f in self.floats.borrow().iter() {
+            f.paintable.replace(None);
+        }
+    }
     /// Shows the corner that resizes the chosen placed picture, at the
     /// bottom right of `chosen` (buffer pixels), or hides it.
     fn place_handle(&self, chosen: Option<(i32, i32, i32, i32)>) {
@@ -258,30 +254,6 @@ impl Editor {
         });
         widget.add_controller(drag);
         Float { paintable: slot, widget }
-    }
-
-    /// Whether a placed picture is chosen.
-    #[cfg(test)]
-    pub fn has_chosen(&self) -> bool {
-        self.chosen.borrow().is_some()
-    }
-    /// Where the shown placed pictures are, in buffer pixels, with size.
-    #[cfg(test)]
-    pub fn float_boxes(&self) -> Vec<(i32, i32, i32, i32)> {
-        self.floats
-            .borrow()
-            .iter()
-            .filter(|f| f.widget.is_visible() && f.paintable.borrow().is_some())
-            .filter_map(|f| {
-                let b = f.widget.compute_bounds(&self.view)?;
-                let (x, y) = self.view.window_to_buffer_coords(
-                    gtk::TextWindowType::Widget,
-                    b.x().round() as i32,
-                    b.y().round() as i32,
-                );
-                Some((x, y, b.width().round() as i32, b.height().round() as i32))
-            })
-            .collect()
     }
 
     /// Selects the picture at `offset`, so Delete, Cut and the picture

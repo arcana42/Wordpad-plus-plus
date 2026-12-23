@@ -3,6 +3,7 @@
 //! bar, laid out and colored like the Windows version.
 use super::{autosave, dialogs, menus, preview, ribbon, style};
 use crate::{
+    crypt::{self, Password},
     edit::{Editor, BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE},
     files::{self, extension, Content, Result},
     odt::Leading,
@@ -65,45 +66,33 @@ struct Drawing {
     /// The pen colors, while they are open.
     colors: Rc<RefCell<Option<gtk::Popover>>>,
     keys: gtk::EventControllerKey,
-    #[cfg_attr(not(test), allow(dead_code))]
+    press: gtk::GestureClick,
     ink: Rc<RefCell<crate::ink::Ink>>,
 }
 enum Task {
-    Read,
+    /// Reading a document, with its password once it has been asked for.
+    Read(Option<Password>),
     /// Reading a version of the document at `doc`.
-    ReadVersion { doc: PathBuf, version: crate::history::Version },
+    ReadVersion { doc: PathBuf, version: crate::history::Version, password: Option<Password> },
     Write(Option<Action>),
     Pdf,
 }
-/// A OneNote section: a tab along the top. Its pages are tabs on the left.
-struct NoteSection {
-    name: String,
-    color: Option<u32>,
-    pages: Vec<NotePage>,
-    /// The page last shown in this section.
-    current: usize,
+use crate::book::{self, Renamed, Renaming};
+type NoteSection = book::NoteSection<Editor, ()>;
+impl book::PageEditor for Editor {
+    fn changed(&self) -> bool {
+        self.dirty()
+    }
+    fn set_unchanged(&self) {
+        self.set_dirty(false);
+    }
 }
 /// Width of the page tabs on the left.
 const SIDEBAR: i32 = 210;
-/// What a rename is for: a section's tab, or a page's (section, page).
-#[derive(Clone, Copy)]
-enum Renaming {
-    Section(usize),
-    Page(usize, usize),
-}
-/// A OneNote page. Its editor is made when the page is first shown.
-struct NotePage {
-    title: String,
-    level: i32,
-    blocks: Vec<crate::odt::Block>,
-    editor: Option<Editor>,
-    /// The note file, for a page of an Obsidian vault.
-    note: Option<crate::obsidian::Note>,
-    /// The title line changed while the page was not open, so a vault saves
-    /// the note from its blocks.
-    retitled: bool,
-}
-
+/// The tags the list menu puts on paragraphs of a notebook; Ctrl+1 to 3, as
+/// in OneNote.
+const TAGS: [(char, &str); 3] =
+    [(crate::note_tags::TO_DO, "\u{2610}   To Do tag"), ('\u{2605}', "\u{2605}   Important tag"), ('\u{2753}', "\u{2753}   Question tag")];
 enum Outcome {
     Open(Content, Option<Vec<u8>>, String),
     Notebook(Vec<crate::onenote::Section>),
@@ -137,6 +126,8 @@ pub struct App {
     closing: Cell<bool>,
     recent: RefCell<recent::Recent>,
     autosave: autosave::AutoSave,
+    /// The open document's password. File → Encryption is on while it has one.
+    password: RefCell<Option<Password>>,
     timer: RefCell<Option<glib::SourceId>>,
     ribbon: ribbon::Ribbon,
     ruler: gtk::DrawingArea,
@@ -191,6 +182,8 @@ pub struct App {
     toc_folders: RefCell<std::collections::HashSet<String>>,
     /// Sections or pages were renamed since the notebook was saved.
     renamed: Cell<bool>,
+    /// The password was set or taken off since the notebook was saved.
+    rekeyed: Cell<bool>,
     /// The folder of an open Obsidian vault.
     vault: RefCell<Option<PathBuf>>,
     /// How far the window was widened to make room for the page tabs.
@@ -460,6 +453,7 @@ impl App {
             closing: Cell::new(false),
             recent: RefCell::new(recent::Recent::load()),
             autosave: autosave::AutoSave::new(),
+            password: RefCell::default(),
             timer: RefCell::default(),
             ribbon,
             ruler,
@@ -501,6 +495,7 @@ impl App {
             toc_open: Cell::new(false),
             toc_folders: RefCell::default(),
             renamed: Cell::new(false),
+            rekeyed: Cell::new(false),
             vault: RefCell::default(),
             widened: Cell::new(0),
             show_scroll: Cell::new(prefs.scrollbar),
@@ -678,6 +673,12 @@ impl App {
                         ),
                         same_layout && layout.list == n as u16,
                     ));
+                }
+                if self.in_notebook() {
+                    rows.push(Entry::Line);
+                    for (symbol, name) in TAGS {
+                        rows.push(item(name, Icon::None, run(Box::new(move |a| a.active().press_tag(symbol)))));
+                    }
                 }
             }
             "align" => {
@@ -1050,6 +1051,18 @@ impl App {
         Flyout::row(
             left,
             menus::row(
+                "Encryption",
+                Icon::Named("changes-prevent-symbolic"),
+                "",
+                self.password.borrow().is_some(),
+                run(Box::new(|a| a.toggle_encryption())),
+            ),
+            35,
+            None,
+        );
+        Flyout::row(
+            left,
+            menus::row(
                 "About Wordpad++",
                 Icon::Named("help-about-symbolic"),
                 "",
@@ -1088,6 +1101,12 @@ impl App {
                 _ => return glib::Propagation::Proceed,
             };
             if crate::prefs::get().versions {
+                if let Some(h) = a.page_history() {
+                    let Some(v) = h.versions.get(n) else { return glib::Propagation::Proceed };
+                    pw.popdown();
+                    a.show_page_version(&h, v);
+                    return glib::Propagation::Stop;
+                }
                 let doc = a.path.borrow().clone();
                 if let (Some(doc), Some(v)) = (doc, a.versions().get(n).cloned()) {
                     pw.popdown();
@@ -1351,14 +1370,67 @@ impl App {
             _ => vec![],
         }
     }
+    /// The versions of the page shown that its OneNote file holds.
+    fn page_history(&self) -> Option<crate::onenote_write::History> {
+        let path = self.path.borrow().clone().filter(|_| self.vault.borrow().is_none());
+        book::history(&self.notebook.borrow(), self.section.get(), path.as_deref(), self.password.borrow().as_ref())
+    }
+    /// Puts an older version of the page in its place, not yet saved. Changes
+    /// to the page are saved first, so they become a version too.
+    fn show_page_version(self: &Rc<Self>, history: &crate::onenote_write::History, version: &crate::onenote_write::merge::PageVersion) {
+        let shown = self.editor.borrow().clone();
+        if shown.dirty() {
+            let Some(path) = self.path.borrow().clone() else { return };
+            if let Err(err) = self.save_notebook_here(&path) {
+                return self.message(&err);
+            }
+            self.set_clean();
+        }
+        let page = match history.page(version) {
+            Ok(p) => p,
+            Err(err) => return self.message(&err),
+        };
+        let at = self.section.get();
+        let current = {
+            let mut sections = self.notebook.borrow_mut();
+            let Some(s) = sections.get_mut(at) else { return };
+            let i = s.current;
+            s.pages[i].replace(page);
+            i
+        };
+        let Some(e) = self.page_editor(at, current) else { return };
+        self.attach(e);
+        self.build_pages();
+        self.flash(&format!("Page from {}. Save to keep it.", crate::history::page_row(version).0));
+        self.update();
+    }
     /// The open document's version history, for the File menu.
     fn version_rows(self: &Rc<Self>, body: &gtk::Box) {
-        let versions = self.versions();
-        let empty = if self.in_notebook() || self.vault.borrow().is_some() {
-            Some("Notebooks and vaults have no version history.")
+        // Each version: when, what else to say, and what opens it.
+        type Open = Rc<dyn Fn(&Rc<App>)>;
+        let mut rows: Vec<(String, String, Open)> = vec![];
+        if let Some(h) = self.page_history().map(Rc::new) {
+            for v in h.versions.clone() {
+                let (when, by) = crate::history::page_row(&v);
+                let h = h.clone();
+                rows.push((when, by, Rc::new(move |a: &Rc<App>| a.show_page_version(&h, &v))));
+            }
+        }
+        let doc = self.path.borrow().clone().unwrap_or_default();
+        for v in self.versions() {
+            let doc = doc.clone();
+            let (when, detail) = (crate::history::when(&v), crate::history::detail(&v));
+            rows.push((when, detail, Rc::new(move |a: &Rc<App>| a.request(Action::OpenVersion(doc.clone(), v.clone())))));
+        }
+        let empty = if self.vault.borrow().is_some() {
+            Some("Vaults have no version history.")
+        } else if self.in_notebook() && self.path.borrow().is_none() {
+            Some("Save the notebook to start its pages' version history.")
+        } else if self.in_notebook() && rows.is_empty() {
+            Some("No versions of this page yet. Saving a changed page keeps the one before.")
         } else if self.path.borrow().is_none() {
             Some("Save the document to start its version history.")
-        } else if versions.is_empty() {
+        } else if rows.is_empty() {
             Some("No versions yet. Each save and auto save adds one.")
         } else {
             None
@@ -1376,12 +1448,8 @@ impl App {
             return;
         }
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let doc = self.path.borrow().clone().unwrap_or_default();
-        for (i, v) in versions.into_iter().enumerate() {
+        for (i, (when, detail, open)) in rows.into_iter().enumerate() {
             let me = self.weak();
-            let doc = doc.clone();
-            let when = crate::history::when(&v);
-            let detail = crate::history::detail(&v);
             Flyout::recent(
                 &list,
                 i,
@@ -1389,7 +1457,7 @@ impl App {
                 &detail,
                 Rc::new(move || {
                     if let Some(a) = me.upgrade() {
-                        a.request(Action::OpenVersion(doc.clone(), v.clone()));
+                        open(&a);
                     }
                 }),
             );
@@ -1682,11 +1750,22 @@ impl App {
         add("preview", None, Box::new(|a, _| a.preview()));
         add("page-setup", None, Box::new(|a, _| a.page_setup()));
         add("autosave", None, Box::new(|a, _| a.toggle_autosave()));
+        add("encryption", None, Box::new(|a, _| a.toggle_encryption()));
         add("close", None, Box::new(|a, _| a.request(Action::Close)));
         add("about", None, Box::new(|a, _| a.about()));
         add("file-menu", None, Box::new(|a, _| a.file_flyout()));
         add("view-menu", None, Box::new(|a, _| a.view_flyout()));
 
+        add(
+            "tag",
+            i,
+            Box::new(|a, v| {
+                let tag = v.and_then(|v| v.get::<i32>()).and_then(|n| TAGS.get(n as usize));
+                if let (true, Some((symbol, _))) = (a.in_notebook(), tag) {
+                    a.active().press_tag(*symbol);
+                }
+            }),
+        );
         add(
             "undo",
             None,
@@ -2065,6 +2144,9 @@ impl App {
             ("win.paste-text", &["<Primary><Shift>v"]),
             ("win.find", &["<Primary>f"]),
             ("win.replace", &["<Primary>h"]),
+            ("win.tag(0)", &["<Primary>1"]),
+            ("win.tag(1)", &["<Primary>2"]),
+            ("win.tag(2)", &["<Primary>3"]),
             ("win.bold", &["<Primary>b"]),
             ("win.italic", &["<Primary>i"]),
             ("win.underline", &["<Primary>u"]),
@@ -2310,6 +2392,7 @@ impl App {
             if let Some(d) = self.drawing.take() {
                 close_colors(&d.colors);
                 self.window.remove_controller(&d.keys);
+                self.window.remove_controller(&d.press);
                 d.area.set_visible(false);
             }
             self.editor.borrow().view.grab_focus();
@@ -2319,6 +2402,7 @@ impl App {
         if let Some(old) = self.drawing.take() {
             close_colors(&old.colors);
             self.window.remove_controller(&old.keys);
+            self.window.remove_controller(&old.press);
             old.area.set_visible(false);
         }
         let e = self.editor.borrow().clone();
@@ -2337,12 +2421,15 @@ impl App {
         {
             let ink = ink.clone();
             let e = e.clone();
+            let me = self.weak();
             area.set_draw_func(move |_, cr, _, _| {
                 let ink = ink.borrow();
                 if ink.current.is_empty() {
                     return;
                 }
-                let c = |s: u32| ((ink.color >> s) & 255) as f64 / 255.;
+                let dark = me.upgrade().is_some_and(|a| a.dark.get());
+                let color = if dark { crate::ink::on_dark(ink.color) } else { ink.color };
+                let c = |s: u32| ((color >> s) & 255) as f64 / 255.;
                 cr.set_source_rgb(c(16), c(8), c(0));
                 cr.set_line_width(crate::ink::PEN as f64 / 15. * e.zoom());
                 cr.set_line_cap(gtk::cairo::LineCap::Round);
@@ -2402,6 +2489,7 @@ impl App {
             // Typing puts the pen away and goes into the text.
             let command = mods.intersects(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::META_MASK);
             let types = key.to_unicode().is_some_and(|c| !c.is_control())
+                || key.name().is_some_and(|n| n.starts_with("dead_") || n == "Multi_key")
                 || matches!(key, Key::Return | Key::KP_Enter | Key::BackSpace | Key::Delete | Key::Tab);
             if types && !command {
                 a.toggle_ink();
@@ -2411,11 +2499,24 @@ impl App {
             }
             glib::Propagation::Proceed
         });
+        // The pen colors don't close by themselves: a press anywhere else in
+        // the window closes them, on the page or not.
+        let press = gtk::GestureClick::new();
+        press.set_button(0);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let open = colors.clone();
+        press.connect_pressed(move |g, _, _, _| {
+            let inside = open.borrow().as_ref().and_then(|p| p.surface()) == g.current_event().and_then(|e| e.surface());
+            if !inside {
+                close_colors(&open);
+            }
+        });
+        self.window.add_controller(press.clone());
         // The page takes the focus back after a stroke, so listen for the window.
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         self.window.add_controller(keys.clone());
         area.grab_focus();
-        self.drawing.replace(Some(Drawing { view: e.view.clone(), area, colors, keys, ink }));
+        self.drawing.replace(Some(Drawing { view: e.view.clone(), area, colors, keys, press, ink }));
         self.flash("Drawing on the page. Type, click Draw or press Esc to stop.");
         self.update_ribbon();
     }
@@ -2634,43 +2735,12 @@ impl App {
     }
     fn step_size(&self, grow: bool) {
         let e = self.active();
-        let current = e.format().0.size / 20;
-        let next = if grow {
-            SIZES
-                .iter()
-                .copied()
-                .find(|n| *n > current)
-                .unwrap_or(current + 2)
-        } else {
-            SIZES
-                .iter()
-                .rev()
-                .copied()
-                .find(|n| *n < current)
-                .unwrap_or(current - 1)
-        };
-        e.set_size(next.clamp(1, 1638) as f64);
+        e.set_size(crate::shared::next_size(e.format().0.size / 20, grow) as f64);
         self.update_ribbon();
     }
 
     fn name(&self) -> String {
-        if let Some(p) = self.autosave.recovered.borrow().as_ref() {
-            return format!(
-                "Recovered copy of {}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            );
-        }
-        let name = self
-            .path
-            .borrow()
-            .as_deref()
-            .and_then(crate::onenote::display_name)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into());
-        match self.version.borrow().as_ref() {
-            Some(date) => format!("{name} (version from {date})"),
-            None => name,
-        }
+        book::shown_name(self.path.borrow().as_deref(), self.autosave.recovered.borrow().as_deref(), self.version.borrow().as_deref())
     }
     fn update(&self) {
         let e = self.editor.borrow().clone();
@@ -3053,7 +3123,7 @@ impl App {
         source: Option<Arc<preserve::Source>>,
     ) {
         self.busy.set(Some(match task {
-            Task::Read | Task::ReadVersion { .. } => "Opening…",
+            Task::Read(_) | Task::ReadVersion { .. } => "Opening…",
             Task::Pdf => "Exporting…",
             Task::Write(_) => "Saving…",
         }));
@@ -3062,11 +3132,15 @@ impl App {
         self.update_ribbon();
         let target = path.clone();
         let ext = self.format_of(&path);
+        let password = match &task {
+            Task::Read(password) | Task::ReadVersion { password, .. } => password.clone(),
+            _ => self.password.borrow().clone(),
+        };
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || -> Result<Outcome> {
                 match data {
-                    None => super::open::open_any(&target).map(|o| match o {
+                    None => super::open::open_any(&target, password.as_ref()).map(|o| match o {
                         super::open::Opened::File(c, b, k) => Outcome::Open(c, b, k),
                         super::open::Opened::Notebook(pages) => Outcome::Notebook(pages),
                         super::open::Opened::Vault(vault) => Outcome::Vault(vault),
@@ -3077,13 +3151,13 @@ impl App {
                                 let Some(bytes) = source.save(doc) else {
                                     return Ok(Outcome::ConfirmRebuild(content));
                                 };
-                                super::open::write_package(&target, &ext, &bytes)?;
-                                crate::history::record_save(&target);
+                                crate::files::write_package(&target, &ext, &bytes, password.as_ref())?;
+                                crate::history::record_save(&target, password.as_ref());
                                 return Ok(Outcome::Saved { preserved: true });
                             }
                         }
-                        super::open::save(&target, &ext, content)?;
-                        crate::history::record_save(&target);
+                        crate::files::save_as(&target, &ext, content, password.as_ref())?;
+                        crate::history::record_save(&target, password.as_ref());
                         Ok(Outcome::Saved { preserved: false })
                     }
                 }
@@ -3101,15 +3175,54 @@ impl App {
         self.editor.borrow().view.set_sensitive(true);
         let mut then = None;
         match result {
-            Err(err) => self.message(&err),
-            Ok(Outcome::Open(content, bytes, kind)) => match task {
-                Task::ReadVersion { doc, version } => self.install_version(doc, version, content, bytes, kind),
-                _ => {
-                    self.kind.replace(kind);
-                    self.install(Some(path), content, bytes)
+            Err(err) if err == crypt::LOCKED || err == crypt::WRONG => {
+                // Ask for the password and try again, until it is canceled.
+                let me = Rc::downgrade(self);
+                let name = path.clone();
+                let again = move |task: Task| {
+                    if let Some(app) = me.upgrade() {
+                        app.launch(path, task, None, None);
+                    }
+                };
+                match task {
+                    Task::Read(_) => {
+                        self.unlock_password(&name, &err, move |p| again(Task::Read(Some(p))));
+                    }
+                    Task::ReadVersion { doc, version, password } => {
+                        // The document's own password was tried first.
+                        let first = password == *self.password.borrow();
+                        self.unlock_password(&doc.clone(), if first { crypt::LOCKED } else { &err }, move |p| {
+                            again(Task::ReadVersion { doc, version, password: Some(p) })
+                        });
+                    }
+                    _ => {}
                 }
-            },
-            Ok(Outcome::Notebook(sections)) => self.install_notebook(Some(path), sections, None, (0, 0)),
+            }
+            Err(err) => self.message(&err),
+            Ok(Outcome::Open(content, bytes, kind)) => {
+                let before = self.editor.borrow().view.clone();
+                let password = match task {
+                    Task::ReadVersion { doc, version, password } => {
+                        self.install_version(doc, version, content, bytes, kind);
+                        password
+                    }
+                    Task::Read(password) => {
+                        self.kind.replace(kind);
+                        self.install(Some(path), content, bytes);
+                        password
+                    }
+                    _ => None,
+                };
+                if self.editor.borrow().view != before {
+                    self.password.replace(password);
+                }
+            }
+            Ok(Outcome::Notebook(sections)) => {
+                self.install_notebook(Some(path), sections, None, (0, 0));
+                if let (true, Task::Read(password)) = (self.in_notebook(), task) {
+                    self.password.replace(password);
+                }
+            }
             Ok(Outcome::Vault(v)) => {
                 let root = v.root.clone();
                 self.install_notebook(Some(v.root), v.sections, Some(v.notes), v.focus);
@@ -3162,8 +3275,9 @@ impl App {
                     self.set_clean();
                     then = action;
                 }
+                Task::Pdf if self.password.borrow().is_some() => self.flash("PDF exported, encrypted"),
                 Task::Pdf => self.flash("PDF exported"),
-                Task::Read | Task::ReadVersion { .. } => {}
+                Task::Read(_) | Task::ReadVersion { .. } => {}
             },
         }
         self.active().view.grab_focus();
@@ -3171,6 +3285,40 @@ impl App {
         if let Some(action) = then {
             self.perform(action);
         }
+    }
+    fn unlock_password(self: &Rc<Self>, path: &Path, why: &str, open: impl FnOnce(Password) + 'static) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        dialogs::password(self.window.upcast_ref(), false, &format!("{name}\n{why}"), move |p| {
+            if let Some(p) = p {
+                open(p)
+            }
+        });
+    }
+    /// File → Encryption: asks for a password, or takes it off again. The
+    /// file changes with the next save.
+    fn toggle_encryption(self: &Rc<Self>) {
+        if self.password.take().is_some() {
+            return self.encryption_changed("Encryption is off. The next save has no password.");
+        }
+        let kind = self.path.borrow().as_deref().map(|p| if self.vault.borrow().is_some() { "vault".into() } else if crate::onenote::is_path(p) { extension(p) } else { self.format_of(p) }).filter(|e| !crypt::supports(e));
+        let about = match &kind {
+            Some(ext) => format!("{}\n\n{}", crypt::refusal(ext), crypt::FORGET),
+            None => crypt::FORGET.into(),
+        };
+        let me = Rc::downgrade(self);
+        dialogs::password(self.window.upcast_ref(), true, &about, move |p| {
+            if let (Some(app), Some(p)) = (me.upgrade(), p) {
+                app.password.replace(Some(p));
+                app.encryption_changed("Encryption is on. Save to encrypt the file.");
+            }
+        });
+    }
+    fn encryption_changed(self: &Rc<Self>, note: &str) {
+        self.rekeyed.set(true);
+        self.editor.borrow().set_dirty(true);
+        self.schedule_draft();
+        self.flash(note);
+        self.update();
     }
     /// Shows an earlier version in place of the document at `doc`, as
     /// unsaved changes: saving puts that version back (and is itself kept as
@@ -3210,6 +3358,7 @@ impl App {
             Err(err) => return self.message(&err),
         };
         self.version.take();
+        self.password.take();
         self.leave_notebook();
         self.attach(e.clone());
         self.find_bar.set_reveal_child(false);
@@ -3274,13 +3423,12 @@ impl App {
                 .any(|p| p.editor.as_ref().is_some_and(Editor::dirty))
     }
     fn set_clean(&self) {
+        for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
+            p.set_unchanged();
+        }
         self.editor.borrow().set_dirty(false);
         self.renamed.set(false);
-        for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
-            if let Some(e) = &p.editor {
-                e.set_dirty(false);
-            }
-        }
+        self.rekeyed.set(false);
     }
 
     // ----- Saving notebooks ---------------------------------------------------
@@ -3289,100 +3437,31 @@ impl App {
     /// The name to save the document under, without an extension. A
     /// recovered copy is named after the file it came from.
     fn save_name(&self) -> String {
-        let named = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone());
-        named
-            .as_deref()
-            .and_then(crate::onenote::save_name)
-            .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned())
+        book::save_name(self.path.borrow().as_deref(), self.autosave.recovered.borrow().as_deref())
     }
     /// The notebook's sections as they are now. An ordinary document is one
     /// section with one page, both named after the document.
-    fn capture_sections(&self) -> Vec<crate::onenote::Section> {
+    fn capture_sections(&self) -> Result<Vec<crate::onenote::Section>> {
         if !self.in_notebook() {
             let name = self.save_name();
-            return crate::onenote::one_page(&name, &name, self.editor.borrow().document());
+            return Ok(crate::onenote::one_page(&name, &name, self.editor.borrow().document()));
         }
-        self.notebook
-            .borrow()
-            .iter()
-            .map(|s| crate::onenote::Section {
-                name: s.name.clone(),
-                color: s.color,
-                pages: s
-                    .pages
-                    .iter()
-                    .map(|p| crate::onenote::Page {
-                        title: p.title.clone(),
-                        level: p.level,
-                        blocks: p.editor.as_ref().map_or_else(|| p.blocks.clone(), Editor::document),
-                    })
-                    .collect(),
-            })
-            .collect()
+        book::capture(&self.notebook.borrow(), |_, e| Ok(e.document()))
     }
     /// Writes the vault's changed notes back to their files.
     fn save_vault_notes(self: &Rc<Self>) -> bool {
         let Some(root) = self.vault.borrow().clone() else { return false };
-        // Renamed tabs first move their folders and note files.
-        let moved = {
-            let mut sections = self.notebook.borrow_mut();
-            let mut list: Vec<(String, Vec<(String, &mut crate::obsidian::Note)>)> = sections
-                .iter_mut()
-                .map(|s| {
-                    let pages = s
-                        .pages
-                        .iter_mut()
-                        .filter_map(|p| Some((p.title.clone(), p.note.as_mut()?)))
-                        .collect();
-                    (s.name.clone(), pages)
-                })
-                .collect();
-            crate::obsidian::apply_renames(&root, &mut list)
-        };
-        let moved = match moved {
-            Ok(n) => n,
+        let done = book::save_notes(&mut self.notebook.borrow_mut(), &root, |_, e| Ok(e.document()));
+        let said = match done {
+            Ok(said) => said,
             Err(err) => {
                 self.message(&err);
                 return false;
             }
         };
-        let mut saved = 0;
-        for s in self.notebook.borrow_mut().iter_mut() {
-            for p in s.pages.iter_mut() {
-                // A page renamed but never opened is written from its blocks.
-                if let (None, Some(note), true) = (&p.editor, &p.note, p.retitled) {
-                    let written = crate::obsidian::write_note(&p.blocks, note, &root)
-                        .and_then(|text| crate::files::write_bytes(&note.path, text.as_bytes()));
-                    if let Err(err) = written {
-                        self.message(&format!("{}: {err}", note.path.display()));
-                        return false;
-                    }
-                    p.retitled = false;
-                    saved += 1;
-                    continue;
-                }
-                let (Some(e), Some(note)) = (&p.editor, &p.note) else { continue };
-                if !e.dirty() {
-                    continue;
-                }
-                let written = crate::obsidian::write_note(&e.document(), note, &root)
-                    .and_then(|text| crate::files::write_bytes(&note.path, text.as_bytes()));
-                if let Err(err) = written {
-                    self.message(&format!("{}: {err}", note.path.display()));
-                    return false;
-                }
-                e.set_dirty(false);
-                saved += 1;
-            }
-        }
         self.renamed.set(false);
         self.reset_draft(Some(&root));
-        self.flash(&match saved {
-            0 if moved > 0 => "Renamed in the vault.".to_owned(),
-            0 => "No notes changed.".to_owned(),
-            1 => "Saved 1 note.".to_owned(),
-            n => format!("Saved {n} notes."),
-        });
+        self.flash(&format!("{said}."));
         self.update();
         true
     }
@@ -3390,32 +3469,46 @@ impl App {
     fn save_notebook_to(self: &Rc<Self>, path: PathBuf, after: Option<Action>) {
         let ext = extension(&path);
         let document = !self.in_notebook();
-        let sections = self.capture_sections();
+        let sections = match self.capture_sections() {
+            Ok(s) => s,
+            Err(e) => return self.message(&e),
+        };
         let target = if ext == "vault" { path.with_extension("") } else { path.clone() };
-        match crate::onenote_write::save_as(&target, &ext, &sections) {
-            Ok(opened) => {
-                self.set_clean();
-                self.recent.borrow_mut().remember(&opened);
-                if (ext == "vault" || document) && after.is_none() {
-                    // Open the new vault, so its notes save where they now
-                    // are, or the document's new notebook, with its tabs.
-                    self.vault.replace(None);
-                    self.launch(opened, Task::Read, None, None);
-                    return;
-                } else {
-                    self.vault.replace(None);
-                    self.kind.replace("one".into());
-                    self.reset_draft(Some(&opened));
-                    self.path.replace(Some(opened));
-                    self.flash("Saved.");
-                    self.update();
-                }
-                if let Some(a) = after {
-                    self.perform(a);
-                }
-            }
-            Err(e) => self.message(&e),
+        // A recovered copy goes on from the file it was made from.
+        let from = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone()).filter(|_| !document);
+        let opened = match crate::onenote_write::save_copy(&target, &ext, &sections, from.as_deref(), self.password.borrow().as_ref()) {
+            Ok(opened) => opened,
+            Err(e) => return self.message(&e),
+        };
+        self.vault.replace(None);
+        book::saved(&mut self.notebook.borrow_mut());
+        self.notebook.borrow_mut().iter_mut().for_each(|s| s.closed = false);
+        if (ext == "vault" || document) && after.is_none() {
+            // Open the new vault, so its notes save where they now are, or
+            // the document's new notebook, with its tabs.
+            self.set_clean();
+            self.recent.borrow_mut().remember(&opened);
+            let password = self.password.borrow().clone();
+            return self.launch(opened, Task::Read(password), None, None);
         }
+        self.notebook_saved(opened, after);
+    }
+    fn notebook_saved(self: &Rc<Self>, path: PathBuf, after: Option<Action>) {
+        self.set_clean();
+        self.recent.borrow_mut().remember(&path);
+        self.kind.replace("one".into());
+        self.reset_draft(Some(&path));
+        self.path.replace(Some(path));
+        self.flash("Saved.");
+        self.update();
+        if let Some(a) = after {
+            self.perform(a);
+        }
+    }
+    /// Saves a OneNote notebook to the files it was opened from.
+    fn save_notebook_here(&self, path: &Path) -> Result<()> {
+        let now = self.capture_sections()?;
+        book::save_in_place(&mut self.notebook.borrow_mut(), now, path, self.password.borrow().as_ref(), self.rekeyed.get())
     }
 
     // ----- OneNote notebooks -------------------------------------------------
@@ -3433,33 +3526,9 @@ impl App {
         focus: (usize, usize),
     ) {
         self.version.take();
-        let mut notes = notes.map(|n| n.into_iter().map(|s| s.into_iter()).collect::<Vec<_>>());
-        let mut list: Vec<NoteSection> = sections
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| NoteSection {
-                name: s.name,
-                color: s.color,
-                current: if i == focus.0 { focus.1 } else { 0 },
-                pages: s
-                    .pages
-                    .into_iter()
-                    .map(|p| NotePage {
-                        title: p.title,
-                        level: p.level,
-                        blocks: p.blocks,
-                        editor: None,
-                        note: notes.as_mut().and_then(|n| n.get_mut(i)?.next()),
-                        retitled: false,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let focus = if list.get(focus.0).is_some_and(|s| focus.1 < s.pages.len()) { focus } else { (0, 0) };
-        if let Some(s) = list.get_mut(focus.0) {
-            s.current = focus.1;
-        }
-        let Some(first) = list.get_mut(focus.0).and_then(|s| s.pages.get_mut(focus.1)) else { return };
+        self.password.take();
+        let Some((mut list, focus)) = book::open(sections, notes, focus) else { return };
+        let first = &mut list[focus.0].pages[focus.1];
         let e = match Editor::notebook_page(first.blocks.clone()) {
             Ok(e) => e,
             Err(err) => return self.message(&err),
@@ -3877,31 +3946,8 @@ impl App {
     /// and its name is asked for.
     fn add_page(self: &Rc<Self>, si: usize, after: Option<usize>, sub: bool) {
         let root = self.vault.borrow().clone();
-        let at = {
-            let mut sections = self.notebook.borrow_mut();
-            let Some(s) = sections.get_mut(si) else { return };
-            let levels: Vec<i32> = s.pages.iter().map(|p| p.level).collect();
-            let titles: Vec<&str> = s.pages.iter().map(|p| p.title.as_str()).collect();
-            // In a vault the page is a new note beside the section's others.
-            let folder = s.pages.iter().find_map(|p| p.note.as_ref()?.path.parent());
-            let new = crate::tabs::new_page(&levels, &titles, after, sub, root.as_deref().map(|r| (r, folder)));
-            let at = new.at;
-            s.pages.insert(
-                at,
-                NotePage {
-                    title: new.title,
-                    level: new.level,
-                    blocks: new.blocks,
-                    editor: None,
-                    note: new.note,
-                    retitled: true,
-                },
-            );
-            if s.current >= at && s.pages.len() > 1 {
-                s.current += 1;
-            }
-            at
-        };
+        let added = book::add_page(&mut self.notebook.borrow_mut(), si, after, sub, root.as_deref());
+        let Some(at) = added else { return };
         self.renamed.set(true);
         self.go_to(si, at);
         self.build_pages();
@@ -3981,51 +4027,18 @@ impl App {
     /// line with it. The names are saved with the notebook.
     fn apply_rename(self: &Rc<Self>, what: Renaming, typed: &str) {
         let Some(name) = crate::tabs::clean_name(typed) else { return };
-        match what {
-            Renaming::Section(i) => {
-                // A vault's own folder is not renamed from inside it.
-                let root = self.vault.borrow().clone();
-                let is_root = root.is_some_and(|root| {
-                    self.notebook.borrow().get(i).is_some_and(|s| {
-                        s.pages.iter().filter_map(|p| p.note.as_ref()).any(|n| n.path.parent() == Some(root.as_path()))
-                    })
-                });
-                if is_root {
-                    self.message("This section is the vault's own folder. Rename the vault's folder in your file manager.");
-                    return;
-                }
-                let changed = {
-                    let mut sections = self.notebook.borrow_mut();
-                    let mut names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
-                    let changed = crate::tabs::rename_section(&mut names, i, &name);
-                    if changed.is_some() {
-                        for (s, n) in sections.iter_mut().zip(names) {
-                            s.name = n;
-                        }
-                    }
-                    changed
-                };
-                let Some((old, new)) = changed else { return };
-                crate::tabs::move_open_folders(&mut self.toc_folders.borrow_mut(), &old, &new);
-                self.build_tabs();
+        let root = self.vault.borrow().clone();
+        let done = book::rename(&mut self.notebook.borrow_mut(), what, &name, root.as_deref(), &mut self.toc_folders.borrow_mut());
+        match done {
+            Renamed::Nothing => return,
+            Renamed::VaultFolder => {
+                return self.message("This section is the vault's own folder. Rename the vault's folder in your file manager.");
             }
-            Renaming::Page(si, pi) => {
-                let (old, editor) = {
-                    let mut sections = self.notebook.borrow_mut();
-                    let Some(p) = sections.get_mut(si).and_then(|s| s.pages.get_mut(pi)) else { return };
-                    if p.title == name {
-                        return;
-                    }
-                    let old = std::mem::replace(&mut p.title, name.clone());
-                    if p.editor.is_none() && crate::tabs::retitle(&mut p.blocks, &old, &name) {
-                        p.retitled = true;
-                    }
-                    (old, p.editor.clone())
-                };
-                if let Some(e) = editor {
-                    e.retitle(&old, &name);
-                }
+            Renamed::Section => self.build_tabs(),
+            Renamed::Page(old, Some(e)) => {
+                e.retitle(&old, &name);
             }
+            Renamed::Page(..) => {}
         }
         self.renamed.set(true);
         self.build_pages();
@@ -4148,14 +4161,20 @@ impl App {
         };
         match current {
             // A vault saves its changed notes where they are.
-            Some(_) if !as_new && !pdf && self.vault.borrow().is_some() => {
+            Some(_) if !as_new && !pdf && self.vault.borrow().is_some() && self.password.borrow().is_none() => {
                 if self.save_vault_notes() {
                     if let Some(a) = after.take() {
                         self.perform(a);
                     }
                 }
             }
-            // OneNote files are read only: choose a new file.
+            // A OneNote notebook saves to its own files.
+            Some(path) if !as_new && !pdf && self.in_notebook() && crate::onenote::is_path(&path) => {
+                match self.save_notebook_here(&path) {
+                    Ok(()) => self.notebook_saved(path, after.take()),
+                    Err(err) => self.message(&err),
+                }
+            }
             Some(path) if !as_new && !pdf && super::open::known(&self.format_of(&path)) => {
                 go(path)
             }
@@ -4163,6 +4182,14 @@ impl App {
         }
     }
     fn save_to(self: &Rc<Self>, path: PathBuf, pdf: bool, after: Option<Action>) {
+        if self.password.borrow().is_some() {
+            // Never saved readable by mistake.
+            let ext = extension(&path);
+            let ext = if crate::onenote_write::is_notebook_format(&ext) { ext } else { self.format_of(&path) };
+            if !crypt::supports(&ext) {
+                return self.message(&crypt::refusal(&ext));
+            }
+        }
         if !pdf && crate::onenote_write::is_notebook_format(&extension(&path)) {
             return self.save_notebook_to(path, after);
         }
@@ -4235,7 +4262,7 @@ impl App {
     /// Auto save keeps changes before New, Open or Close without asking. A
     /// document with a file is saved to it, and the file's previous contents
     /// stay in its version history. One that can't be saved without a
-    /// question (untitled, read only, an earlier version, or RTF that would
+    /// question (untitled, an earlier version, or RTF that would
     /// lose layout) keeps its recovery copy, which opens again next time.
     fn keep_changes(self: &Rc<Self>, action: Action) {
         if self.saves_quietly() {
@@ -4250,8 +4277,8 @@ impl App {
     }
     fn saves_quietly(&self) -> bool {
         let Some(path) = self.path.borrow().clone() else { return false };
-        !crate::onenote::is_path(&path)
-            && self.version.borrow().is_none()
+        self.version.borrow().is_none()
+            && (self.password.borrow().is_none() || crypt::supports(&self.format_of(&path)))
             && !(self.format_of(&path) == "rtf" && self.editor.borrow().has_layout())
     }
     /// Writes the recovery copy and leaves it for the next start, then goes on.
@@ -4310,11 +4337,11 @@ impl App {
             }
             Action::Open(path) => {
                 if !self.resume_draft(Some(&path)) {
-                    self.launch(path, Task::Read, None, None);
+                    self.launch(path, Task::Read(None), None, None);
                 }
             }
             Action::OpenVersion(doc, version) => {
-                self.launch(version.file.clone(), Task::ReadVersion { doc, version }, None, None);
+                self.launch(version.file.clone(), Task::ReadVersion { doc, version, password: self.password.borrow().clone() }, None, None);
             }
             Action::Close => {
                 if !self.dirty() {
@@ -4402,11 +4429,12 @@ impl App {
         if self.in_notebook() {
             return Ok(autosave::Snapshot {
                 path: path.or_else(|| self.autosave.recovered.borrow().clone()),
-                stamp: autosave::Stamp::default(),
+                stamp: self.autosave.stamp.get(),
                 selection: (0, 0),
                 data: Content::Plain(String::new()),
                 source: None,
-                notebook: Some(self.capture_sections()),
+                notebook: Some(self.capture_sections()?),
+                password: self.password.borrow().clone(),
             });
         }
         let e = self.editor.borrow();
@@ -4426,6 +4454,7 @@ impl App {
             data,
             source: self.source.borrow().clone(),
             notebook: None,
+            password: self.password.borrow().clone(),
         })
     }
     fn checkpoint(&self, closing: bool) -> Result<()> {
@@ -4446,18 +4475,7 @@ impl App {
             return state.clear();
         }
         state.pending.set(false);
-        let snapshot = self.snapshot()?;
-        let path = state.ensure_slot()?;
-        if closing {
-            snapshot.write(&path)
-        } else {
-            let worker = std::thread::Builder::new()
-                .name("draft".into())
-                .spawn(move || snapshot.write(&path))
-                .map_err(|e| e.to_string())?;
-            state.worker.replace(Some(worker));
-            Ok(())
-        }
+        state.keep(self.snapshot()?, closing)
     }
     fn draft_tick(self: &Rc<Self>) -> glib::ControlFlow {
         if !self.autosave.enabled.get() {
@@ -4483,16 +4501,57 @@ impl App {
         let Some((slot, draft)) = self.autosave.available(requested)? else {
             return Ok(false);
         };
-        // A notebook comes back with its tabs, as a recovered copy: saving
-        // it asks where.
-        if let Some(sections) = draft.notebook {
-            self.install_notebook(None, sections, None, (0, 0));
+        if draft.locked.is_some() {
+            self.unlock_draft(slot, draft, crypt::LOCKED.into());
+            return Ok(true);
+        }
+        self.show_draft(slot, draft)
+    }
+    /// Asks for the password of an encrypted document's draft. If that is
+    /// canceled the draft stays, and nothing opens.
+    fn unlock_draft(self: &Rc<Self>, slot: autosave::Slot, mut draft: autosave::Restored, why: String) {
+        let me = Rc::downgrade(self);
+        let name = draft.original.clone().unwrap_or_else(|| "Untitled document".into());
+        self.unlock_password(&name, &why, move |p| {
+            let Some(app) = me.upgrade() else { return };
+            match draft.unlock(&slot, &p) {
+                Err(err) if err == crypt::WRONG => app.unlock_draft(slot, draft, err),
+                other => match other.and_then(|_| app.show_draft(slot, draft)) {
+                    Ok(_) => {
+                        app.password.replace(Some(p));
+                    }
+                    Err(err) => app.draft_failed(&err),
+                },
+            }
+        });
+    }
+    fn draft_failed(&self, err: &str) {
+        dialogs::message(
+            self.window.upcast_ref(),
+            "Could not restore the previous draft. Its recovery file was kept.",
+            Some(err),
+        );
+    }
+    fn show_draft(self: &Rc<Self>, slot: autosave::Slot, draft: autosave::Restored) -> Result<bool> {
+        // A notebook comes back with its tabs. If its files changed since, it
+        // is a recovered copy, and saving it asks where.
+        if let Some(mut sections) = draft.notebook {
+            // Which pages changed isn't in the draft.
+            sections.iter_mut().flat_map(|s| &mut s.pages).for_each(|p| p.origin.clean = false);
+            let original = draft.original.as_deref().filter(|p| {
+                crate::onenote::is_path(p) && draft.stamp != autosave::Stamp::default() && autosave::stamp(Some(p)) == draft.stamp
+                    && crate::onenote_write::fits(p, &sections)
+            });
+            let original = original.map(Path::to_path_buf);
+            self.install_notebook(original.clone(), sections, None, (0, 0));
             if !self.in_notebook() {
                 return Err("Unable to load the saved session.".into());
             }
             self.autosave.slot.replace(Some(slot));
+            // The password may have changed too: save every section.
+            self.rekeyed.set(true);
             self.editor.borrow().set_dirty(true);
-            self.autosave.recovered.replace(draft.original);
+            self.autosave.recovered.replace(draft.original.filter(|_| original.is_none()));
             self.update();
             return Ok(true);
         }
@@ -4540,6 +4599,7 @@ impl App {
         Ok(true)
     }
     fn install_editor(self: &Rc<Self>, e: Editor, path: Option<PathBuf>, bytes: Option<Vec<u8>>) {
+        self.password.take();
         self.leave_notebook();
         self.attach(e.clone());
         self.source.replace(bytes.map(|bytes| {
@@ -4563,11 +4623,7 @@ impl App {
         match self.restore(absolute.as_deref()) {
             Ok(restored) => restored,
             Err(err) => {
-                dialogs::message(
-                    self.window.upcast_ref(),
-                    "Could not restore the previous draft. Its recovery file was kept.",
-                    Some(&err),
-                );
+                self.draft_failed(&err);
                 false
             }
         }
@@ -4834,6 +4890,15 @@ fn read_size() -> Option<(i32, i32)> {
 }
 
 /// Confirm before opening a link in the browser.
+/// Plays a recording in the program for its kind.
+pub fn play(widget: &impl IsA<gtk::Widget>, name: &str, data: &[u8]) {
+    let parent = widget.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+    let Ok(file) = crate::onenote_write::play_file(name, data) else { return };
+    let uri = gio::File::for_path(file).uri();
+    if let (Err(err), Some(parent)) = (gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>), parent) {
+        dialogs::message(&parent, "No program on this computer plays this recording.", Some(err.message()));
+    }
+}
 pub fn open_link(widget: &impl IsA<gtk::Widget>, url: String) {
     let Some(parent) = widget.root().and_then(|r| r.downcast::<gtk::Window>().ok()) else {
         return;
@@ -4865,6 +4930,7 @@ pub fn open_window(application: &gtk::Application, file: Option<PathBuf>) -> Rc<
         if let Some(app) = keep.take() {
             app.stop_timer();
             let _ = app.autosave.join();
+            crate::onenote_write::forget_played();
         }
     });
     match file {
@@ -4875,351 +4941,4 @@ pub fn open_window(application: &gtk::Application, file: Option<PathBuf>) -> Rc<
     }
     app.window.present();
     app
-}
-
-/// View settings and the chosen font come back in the next window: toggle
-/// each one through its menu action, pick a font and size from the ribbon
-/// lists, then open a new window and a new document.
-#[cfg(test)]
-pub(super) fn remembered_settings(application: &gtk::Application) {
-    let pump = || {
-        let ctx = glib::MainContext::default();
-        for _ in 0..20 {
-            while ctx.iteration(false) {}
-        }
-    };
-    let click = |a: &Rc<App>, menu: &str, label: &str| {
-        let row = a
-            .menu_rows(menu)
-            .into_iter()
-            .find_map(|e| match e {
-                Entry::Item(r) if r.label == label => Some(r),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no {label} in {menu}"));
-        (row.run)();
-    };
-    crate::prefs::update(|p| *p = crate::prefs::Prefs::default());
-    let a = App::new(application);
-    pump();
-    let font = a.active().format().0;
-    assert_eq!((font.face.as_str(), font.size), ("Calibri", 240));
-    assert!(!a.dark.get() && !a.window.has_css_class("wordpad-dark"));
-    assert!(!a.status_bar.get_visible() && !a.ruler.get_visible());
-    assert_eq!(a.holder.policy().1, gtk::PolicyType::External);
-    for name in ["win.dark", "win.status-bar", "win.ruler", "win.scrollbar"] {
-        WidgetExt::activate_action(&a.window, name, None).unwrap();
-    }
-    click(&a, "font", "Georgia");
-    click(&a, "size", "18");
-    pump();
-    let p = crate::prefs::get();
-    assert!(p.dark && p.status && p.ruler && p.scrollbar, "{p:?}");
-    assert_eq!((p.face.as_str(), p.size), ("Georgia", 360));
-    a.window.destroy();
-
-    // The next window starts with them, and so do new documents and plain text.
-    let b = App::new(application);
-    pump();
-    assert!(b.dark.get() && b.window.has_css_class("wordpad-dark"));
-    assert!(b.status_bar.get_visible() && b.ruler.get_visible());
-    assert_eq!(b.holder.policy().1, gtk::PolicyType::Always);
-    let check = |e: &Editor| {
-        let f = e.format().0;
-        assert_eq!((f.face.as_str(), f.size), ("Georgia", 360));
-    };
-    check(&b.active());
-    b.perform(Action::New);
-    pump();
-    check(&b.active());
-    b.active().buffer.insert_at_cursor("Typed\n\nmore");
-    pump();
-    // The ribbon shows the font being typed in.
-    assert_eq!(b.ribbon.font.text(), "Georgia");
-    assert_eq!(b.ribbon.size.text(), "18");
-    let Content::Document(doc) = b.active().export_for("odt").unwrap() else {
-        panic!("expected a document")
-    };
-    for block in &doc {
-        if let crate::odt::Block::Para(p) = block {
-            for (f, _) in &p.runs {
-                assert_eq!((f.face.as_str(), f.size), ("Georgia", 360), "{doc:?}");
-            }
-        }
-    }
-    let plain = Editor::new(Content::Plain("one\n\ntwo".into())).unwrap();
-    check(&plain);
-    // Clear formatting still returns to Calibri 12.
-    let e = b.active();
-    e.buffer.select_range(&e.buffer.start_iter(), &e.buffer.end_iter());
-    e.clear_format();
-    let f = e.format().0;
-    assert_eq!((f.face.as_str(), f.size), ("Calibri", 240));
-    // A new notebook, and a page added to it, start on a line in the
-    // remembered font.
-    b.active().set_dirty(false);
-    b.perform(Action::NewNotebook);
-    pump();
-    assert!(!b.notebook.borrow().is_empty());
-    let at_end = |b: &Rc<App>| {
-        let e = b.active();
-        e.buffer.place_cursor(&e.buffer.end_iter());
-        e.format().0
-    };
-    let f = at_end(&b);
-    assert_eq!((f.face.as_str(), f.size), ("Georgia", 360));
-    b.add_page(0, Some(0), false);
-    pump();
-    let f = at_end(&b);
-    assert_eq!((f.face.as_str(), f.size), ("Georgia", 360));
-    // Turning a setting off is remembered too.
-    WidgetExt::activate_action(&b.window, "win.dark", None).unwrap();
-    assert!(!crate::prefs::get().dark);
-    b.window.destroy();
-    crate::prefs::update(|p| *p = crate::prefs::Prefs::default());
-}
-
-/// A .log file opens as text and saves back as text without asking; each
-/// save keeps a version, and the File menu's Versions pane opens one as
-/// unsaved changes to the document.
-#[cfg(test)]
-pub(super) fn utf8_files_and_versions(application: &gtk::Application) {
-    let ctx = glib::MainContext::default();
-    let wait = |a: &Rc<App>| {
-        for _ in 0..500 {
-            while ctx.iteration(false) {}
-            if a.busy.get().is_none() {
-                for _ in 0..5 {
-                    while ctx.iteration(false) {}
-                }
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("the job did not finish");
-    };
-    let dir = tempfile::TempDir::new().unwrap();
-    let log = dir.path().join("server.log");
-    std::fs::write(&log, "09:41 started\n").unwrap();
-    let a = App::new(application);
-    wait(&a);
-    a.perform(Action::Open(log.clone()));
-    wait(&a);
-    assert_eq!(a.active().buffer.text(&a.active().buffer.start_iter(), &a.active().buffer.end_iter(), false), "09:41 started\n");
-    let e = a.active();
-    e.buffer.place_cursor(&e.buffer.end_iter());
-    e.buffer.insert_at_cursor("09:42 ready\n");
-    a.save_as(false, false, None, None);
-    wait(&a);
-    assert!(!a.dirty(), "saving a text file back to itself must not ask");
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "09:41 started\n09:42 ready\n");
-    let versions = a.versions();
-    assert_eq!(versions.len(), 1);
-    assert_eq!((versions[0].ext.as_str(), versions[0].auto), ("log", false));
-
-    // The pane lists the versions when Versions is chosen.
-    crate::prefs::update(|p| p.versions = true);
-    let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    a.file_pane(&pane, "recent");
-    let mut labels = vec![];
-    let mut stack: Vec<gtk::Widget> = vec![pane.clone().upcast()];
-    while let Some(w) = stack.pop() {
-        if let Some(l) = w.downcast_ref::<gtk::Label>() {
-            labels.push(l.text().to_string());
-        }
-        let mut c = w.first_child();
-        while let Some(child) = c {
-            c = child.next_sibling();
-            stack.push(child);
-        }
-    }
-    assert!(labels.iter().any(|l| l.starts_with("Today, ")), "{labels:?}");
-    assert!(labels.iter().any(|l| l.starts_with("Saved · ")), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "Versions") && labels.iter().any(|l| l == "Recent"));
-    crate::prefs::update(|p| p.versions = false);
-
-    // An earlier version, written by hand, opens as unsaved changes.
-    let root = crate::history::root().unwrap();
-    crate::history::record_in(&root, &log, "log", b"older\n", false, 1_000).unwrap();
-    let oldest = a.versions().last().unwrap().clone();
-    assert_eq!(oldest.time, 1_000);
-    a.perform(Action::OpenVersion(log.clone(), oldest));
-    wait(&a);
-    let e = a.active();
-    assert_eq!(e.buffer.text(&e.buffer.start_iter(), &e.buffer.end_iter(), false), "older\n");
-    assert!(a.dirty());
-    assert!(a.name().starts_with("server.log (version from "), "{}", a.name());
-    assert_eq!(a.path.borrow().as_deref(), Some(log.as_path()));
-    // Saving puts it back, and that save is a version too.
-    a.save_as(false, false, None, None);
-    wait(&a);
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "older\n");
-    assert_eq!(a.name(), "server.log");
-    assert_eq!(a.versions().len(), 3);
-
-    // Right-click opens the emoji picker; a picked emoji replaces the
-    // selection and can be undone.
-    let e = a.active();
-    e.buffer.select_range(&e.buffer.start_iter(), &e.buffer.iter_at_offset(5));
-    let chooser = a.context_menu(&e, 10., 10.);
-    while ctx.iteration(false) {}
-    assert!(chooser.get_visible());
-    assert_eq!(chooser.parent().as_ref(), Some(e.view.upcast_ref::<gtk::Widget>()));
-    let mut stack: Vec<gtk::Widget> = vec![chooser.clone().upcast()];
-    let mut clip = false;
-    while let Some(w) = stack.pop() {
-        if let Some(b) = w.downcast_ref::<gtk::Button>() {
-            clip |= b.label().as_deref() == Some("Screen Clipping");
-        }
-        let mut c = w.first_child();
-        while let Some(child) = c {
-            c = child.next_sibling();
-            stack.push(child);
-        }
-    }
-    assert!(clip, "the chooser ends with a Screen Clipping button");
-    chooser.emit_by_name::<()>("emoji-picked", &[&"🎉"]);
-    while ctx.iteration(false) {}
-    assert_eq!(e.buffer.text(&e.buffer.start_iter(), &e.buffer.end_iter(), false), "🎉\n");
-    assert!(a.dirty());
-    chooser.popdown();
-    for _ in 0..5 {
-        while ctx.iteration(false) {}
-    }
-    assert!(chooser.parent().is_none(), "the picker is removed when it closes");
-    e.undo();
-    assert_eq!(e.buffer.text(&e.buffer.start_iter(), &e.buffer.end_iter(), false), "older\n");
-    e.set_dirty(false);
-    a.window.destroy();
-
-    // With Auto save on, New, Open and Close keep changes without asking.
-    let drafts = dir.path().join("Drafts");
-    autosave::TEST_DIR.with(|d| *d.borrow_mut() = Some(drafts.clone()));
-    let b = App::new(application);
-    autosave::TEST_DIR.with(|d| d.borrow_mut().take());
-    wait(&b);
-    assert!(b.autosave.enabled.get());
-    b.perform(Action::Open(log.clone()));
-    wait(&b);
-    let e = b.active();
-    e.buffer.place_cursor(&e.buffer.end_iter());
-    e.buffer.insert_at_cursor("kept\n");
-    // A file is saved to, with a version of what it held.
-    let before = b.versions().len();
-    b.request(Action::New);
-    wait(&b);
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "older\nkept\n");
-    assert!(b.path.borrow().is_none() && !b.dirty());
-    assert_eq!(crate::history::list(&log).len(), before + 1);
-    // Untitled work keeps its recovery copy for the next start.
-    b.active().buffer.insert_at_cursor("Untitled work");
-    b.request(Action::New);
-    wait(&b);
-    assert!(!b.dirty());
-    let (_, draft) = autosave::AutoSave::at(Some(drafts.clone())).available(None).unwrap().expect("a draft waits");
-    let text = match &draft.content {
-        Content::Rich(rtf) => String::from_utf8_lossy(rtf).into_owned(),
-        other => format!("{other:?}"),
-    };
-    assert!(text.contains("Untitled work"), "{text}");
-    b.window.destroy();
-}
-
-/// Draw in a notebook draws right on the page: strokes join one placed
-/// picture, and undo takes the last one away.
-#[cfg(test)]
-pub(super) fn drawing_on_the_page(application: &gtk::Application) {
-    use crate::odt::{Block, Paragraph};
-    let ctx = glib::MainContext::default();
-    let pump = || {
-        for _ in 0..5 {
-            while ctx.iteration(false) {}
-        }
-    };
-    let a = App::new(application);
-    pump();
-    let mut para = Paragraph::default();
-    para.runs.push((Default::default(), "Notes".into()));
-    let sections = vec![crate::onenote::Section {
-        name: "Work".into(),
-        color: None,
-        pages: vec![crate::onenote::Page { title: "One".into(), level: 1, blocks: vec![Block::Para(para)] }],
-    }];
-    a.install_notebook(None, sections, None, (0, 0));
-    pump();
-    // The Draw button draws at once and offers the pen colors.
-    a.command("draw", a.window.upcast_ref());
-    pump();
-    assert!(a.inking());
-    assert!(a.drawing.borrow().as_ref().unwrap().colors.borrow().is_some());
-    a.draw_with(0xff5f1f);
-    pump();
-    assert!(a.inking());
-    assert_eq!(a.drawing.borrow().as_ref().unwrap().ink.borrow().color, 0xff5f1f);
-    a.draw_with(crate::ink::COLOR);
-    assert!(a.inking(), "another pen color carries on drawing");
-    let e = a.editor.borrow().clone();
-    let ink = a.drawing.borrow().as_ref().unwrap().ink.clone();
-    for p in [(1500, 1500), (1800, 1650), (2100, 1500)] {
-        ink.borrow_mut().point(p);
-    }
-    finish_stroke(&e, &ink);
-    pump();
-    let first = ink.borrow().last.clone().unwrap();
-    let at = e.placed_offset(&first).expect("the drawing is placed on the page");
-    let pic = e.pictures_at(at);
-    assert_eq!(pic.and_then(|p| p.at), Some((1500 - crate::ink::PEN, 1500 - crate::ink::PEN)));
-    a.draw_with(0xff5f1f);
-    ink.borrow_mut().point((2400, 2400));
-    finish_stroke(&e, &ink);
-    let colors: Vec<u32> = ink.borrow().strokes.iter().map(|s| s.color).collect();
-    assert_eq!(colors, [crate::ink::COLOR, 0xff5f1f], "each stroke keeps its pen color");
-    pump();
-    assert!(e.placed_offset(&first).is_none(), "the second stroke joins the drawing");
-    let grown = ink.borrow().last.clone().unwrap();
-    assert_eq!(e.placed_offset(&grown), Some(at));
-    e.undo();
-    pump();
-    assert!(e.placed_offset(&first).is_some(), "undo takes the last stroke away");
-    WidgetExt::activate_action(&a.window, "win.draw", None).unwrap();
-    assert!(!a.inking());
-    // A Screen Clipping takes up three quarters of the page's width.
-    let stroke = crate::ink::Stroke { color: 0, points: vec![(0, 0), (3000, 1500)] };
-    let png = crate::ink::picture(&[stroke]).unwrap().data.to_vec();
-    let before = e.all_pictures().len();
-    a.insert_picture_data(png, true);
-    pump();
-    let all = e.all_pictures();
-    assert_eq!(all.len(), before + 1);
-    let clip = all.iter().find(|p| p.width > 3000).expect("the clipping is placed");
-    assert!((clip.width - e.picture_space() * 3 / 4).abs() < 30, "{} of {}", clip.width, e.picture_space());
-    // Its corner resizes it, keeping its shape, as one step to undo; and the
-    // chosen picture is copied as a picture too.
-    let clip = clip.clone();
-    let at = e.placed_offset(&clip.data).unwrap();
-    e.resize_picture(at, 0.5);
-    pump();
-    let half = e.pictures_at(at).unwrap();
-    assert_eq!((half.width, half.height), clip.scaled(0.5));
-    assert_eq!(half.at, clip.at, "it stays in place");
-    assert!(e.has_chosen());
-    e.view.emit_copy_clipboard();
-    let formats = e.view.clipboard().formats();
-    assert!(formats.contains_type(gtk::gdk::Texture::static_type()), "{formats}");
-    e.undo();
-    pump();
-    assert_eq!(e.pictures_at(at).unwrap().width, clip.width);
-    // A picture in the text is resized the same way.
-    let mut inline = clip.clone();
-    inline.at = None;
-    e.buffer.place_cursor(&e.buffer.start_iter());
-    assert!(e.insert_picture(inline.clone()));
-    pump();
-    let at = (0..e.buffer.char_count()).find(|&i| e.pictures_at(i).is_some_and(|p| p.at.is_none())).unwrap();
-    e.resize_picture(at, 0.25);
-    pump();
-    let small = e.pictures_at(at).unwrap();
-    assert_eq!((small.width, small.height, small.at), (inline.scaled(0.25).0, inline.scaled(0.25).1, None));
-    e.set_dirty(false);
-    a.window.destroy();
 }

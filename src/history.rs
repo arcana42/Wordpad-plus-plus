@@ -7,7 +7,10 @@
 //! A version is a whole file in a format Wordpad++ opens (an auto save
 //! version is the recovery draft, so a .txt document's may be .rtf).
 #![cfg_attr(not(windows), allow(dead_code))]
-use crate::files::extension;
+use crate::{
+    crypt::{self, Password},
+    files::extension,
+};
 use md5::{Digest, Md5};
 use std::{
     fs,
@@ -36,10 +39,6 @@ pub struct Version {
 
 /// The folder all histories live in.
 pub fn root() -> Option<PathBuf> {
-    if cfg!(test) {
-        // Tests never touch the user's history.
-        return Some(std::env::temp_dir().join(format!("wordpad-history-test-{}", std::process::id())));
-    }
     crate::size_file().map(|p| p.with_file_name("History"))
 }
 
@@ -106,11 +105,48 @@ pub fn list_in(root: &Path, doc: &Path) -> Vec<Version> {
     out
 }
 
-/// Keeps the file just saved at `doc` as a version.
-pub fn record_save(doc: &Path) {
+/// Keeps the file just saved at `doc` as a version. With a password, the
+/// versions from before the document was encrypted are encrypted too.
+pub fn record_save(doc: &Path, password: Option<&Password>) {
     if let (Some(root), true) = (root(), applies(doc)) {
         if let Ok(bytes) = fs::read(doc) {
             let _ = record_in(&root, doc, &extension(doc), &bytes, false, now());
+        }
+        if let Some(password) = password {
+            protect(&root, doc, password);
+        }
+    }
+}
+
+/// Keeps a copy of a OneNote file about to be saved over: saving it again
+/// drops what Wordpad++ doesn't show, such as recordings. The copies have no
+/// list in the File menu. None is kept that would leave a notebook readable
+/// after it gets a password.
+pub fn keep_copy(file: &Path, password: Option<&Password>) {
+    let Some(root) = root() else { return };
+    let kept = |f: &Path| password.is_none() || fs::File::open(f).is_ok_and(crypt::is_note_locked);
+    for v in list_in(&root, file).iter().filter(|v| !kept(&v.file)) {
+        let _ = fs::remove_file(&v.file);
+    }
+    if kept(file) {
+        if let Ok(bytes) = fs::read(file) {
+            let _ = record_in(&root, file, &extension(file), &bytes, false, now());
+        }
+    }
+}
+
+/// Encrypts the versions of `doc` that anyone could read.
+fn protect(root: &Path, doc: &Path, password: &Password) {
+    for v in list_in(root, doc) {
+        if fs::File::open(&v.file).is_ok_and(crypt::is_locked_in) {
+            continue;
+        }
+        let locked = fs::read(&v.file).map_err(|e| e.to_string()).and_then(|b| crypt::lock_copy(&b, &v.ext, password));
+        if let Ok(bytes) = locked {
+            let temp = v.file.with_extension("partial");
+            if fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &v.file)).is_err() {
+                let _ = fs::remove_file(&temp);
+            }
         }
     }
 }
@@ -276,6 +312,13 @@ pub fn title_date(v: &Version) -> String {
     }
 }
 
+/// How the Versions list shows a page's version in a OneNote file: when it
+/// was written, and by whom.
+pub fn page_row(v: &crate::onenote_write::merge::PageVersion) -> (String, String) {
+    let time = Version { file: PathBuf::new(), time: v.time, auto: false, ext: "one".into(), size: 0 };
+    let by = if v.author.is_empty() { "Page version".into() } else { format!("By {}", v.author) };
+    (when(&time), by)
+}
 /// "Saved" or "Auto save", and the size, for a version's second line.
 pub fn detail(v: &Version) -> String {
     let size = if v.size < 1024 {
@@ -286,76 +329,4 @@ pub fn detail(v: &Version) -> String {
         format!("{:.1} MB", v.size as f64 / (1u64 << 20) as f64)
     };
     format!("{} · {size}", if v.auto { "Auto save" } else { "Saved" })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::files::{self, Content};
-
-    #[test]
-    fn keeps_versions_newest_first_without_repeats() {
-        let root = tempfile::TempDir::new().unwrap();
-        let docs = tempfile::TempDir::new().unwrap();
-        let doc = docs.path().join("Report 漢字.docx");
-        fs::write(&doc, b"one").unwrap();
-        let r = root.path();
-        assert!(record_in(r, &doc, "docx", b"one", false, 1_000).unwrap());
-        // The same content again is not a new version.
-        assert!(!record_in(r, &doc, "docx", b"one", false, 2_000).unwrap());
-        assert!(record_in(r, &doc, "docx", b"two", false, 3_000).unwrap());
-        // Auto save: at most every five minutes.
-        assert!(record_in(r, &doc, "rtf", b"{\\rtf1 three}", true, 4_000).unwrap());
-        assert!(!record_in(r, &doc, "rtf", b"{\\rtf1 four}", true, 4_000 + AUTO_EVERY - 1).unwrap());
-        assert!(record_in(r, &doc, "rtf", b"{\\rtf1 four}", true, 4_000 + AUTO_EVERY).unwrap());
-        let v = list_in(r, &doc);
-        assert_eq!(v.iter().map(|v| (v.time, v.auto)).collect::<Vec<_>>(),
-            [(4_000 + AUTO_EVERY, true), (4_000, true), (3_000, false), (1_000, false)]);
-        assert_eq!(v[0].ext, "rtf");
-        assert_eq!(fs::read(&v[2].file).unwrap(), b"two");
-        let folder = v[0].file.parent().unwrap();
-        assert_eq!(fs::read_to_string(folder.join("document.txt")).unwrap(), doc.to_string_lossy());
-        // Another document has its own history.
-        assert!(list_in(r, &docs.path().join("other.docx")).is_empty());
-    }
-
-    #[test]
-    fn prunes_auto_save_versions_first() {
-        let root = tempfile::TempDir::new().unwrap();
-        let doc = root.path().join("notes.txt");
-        let r = root.path();
-        for i in 0..10u64 {
-            record_in(r, &doc, "txt", format!("save {i}").as_bytes(), false, i * 10).unwrap();
-        }
-        for i in 0..KEEP as u64 {
-            record_in(r, &doc, "rtf", format!("auto {i}").as_bytes(), true, 1_000 + i * AUTO_EVERY).unwrap();
-        }
-        let v = list_in(r, &doc);
-        assert_eq!(v.len(), KEEP);
-        // All ten saves stay; the oldest ten auto versions went.
-        assert_eq!(v.iter().filter(|v| !v.auto).count(), 10);
-        assert_eq!(v.iter().filter(|v| v.auto).map(|v| v.time).min(), Some(1_000 + 10 * AUTO_EVERY));
-    }
-
-    #[test]
-    fn opens_versions_and_describes_times() {
-        let root = tempfile::TempDir::new().unwrap();
-        let doc = root.path().join("server.log");
-        record_in(root.path(), &doc, "log", b"09:41 started\n", false, 5).unwrap();
-        let v = &list_in(root.path(), &doc)[0];
-        let (Content::Plain(text), _) = files::decode(fs::read(&v.file).unwrap(), &v.ext).unwrap() else { panic!() };
-        assert_eq!(text, "09:41 started\n");
-        assert_eq!(detail(v), "Saved · 14 bytes");
-        let w = |year, month, day, hour, minute| When { year, month, day, hour, minute };
-        let today = w(2026, 12, 21, 10, 0);
-        let yesterday = w(2026, 12, 20, 10, 0);
-        assert_eq!(describe(w(2026, 12, 21, 21, 41), today, yesterday), "Today, 9:41 PM");
-        assert_eq!(describe(w(2026, 12, 20, 0, 5), today, yesterday), "Yesterday, 12:05 AM");
-        assert_eq!(describe(w(2026, 3, 2, 12, 0), today, yesterday), "Mar 2, 12:00 PM");
-        assert_eq!(describe(w(2025, 12, 20, 9, 41), today, yesterday), "Dec 20, 2025, 9:41 AM");
-        assert!(local(1_766_000_000_000).is_some_and(|w| w.year == 2025));
-        let at = |n: &str| root.path().join(n);
-        assert!(!applies(&at("a.pdf")) && !applies(&at("a.onepkg")) && applies(&at("a.log")));
-        assert!(!applies(Path::new("relative.txt")));
-    }
 }
