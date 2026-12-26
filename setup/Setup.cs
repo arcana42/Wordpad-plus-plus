@@ -8,6 +8,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -22,6 +23,8 @@ using Microsoft.Win32;
 sealed class Setup : Form {
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
     static extern int MsiQueryProductState(string code);
+    [DllImport("msi.dll", CharSet=CharSet.Unicode)]
+    static extern int MsiEnumRelatedProducts(string upgradeCode, uint reserved, uint index, StringBuilder code);
     [DllImport("shell32.dll")]
     static extern void SHChangeNotify(int eventId, uint flags, IntPtr a, IntPtr b);
     static Stream Resource(string name) { return typeof(Setup).Assembly.GetManifestResourceStream(name); }
@@ -35,6 +38,8 @@ sealed class Setup : Form {
     readonly CheckBox run = new CheckBox(), defaults = new CheckBox();
     readonly RadioButton repair = new RadioButton(), remove = new RadioButton();
     readonly bool installed;
+    // The folder of an earlier version, which Windows Installer replaces.
+    readonly string earlier;
     readonly float scale;
     int step;
     bool busy, removed, restart;
@@ -74,9 +79,27 @@ sealed class Setup : Form {
         Paint += (s,e) => e.Graphics.DrawLine(Pens.LightGray,0,S(358),Width,S(358));
         directory.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","Wordpad++");
         installed = MsiQueryProductState(Identity.Product)==5;
-        if (installed) directory.Text=(string)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Arcana42\WordpadPlusPlus","Core",directory.Text) ?? directory.Text;
+        if (installed) directory.Text=Registered() ?? directory.Text;
+        else {
+            earlier=Earlier();
+            directory.Text=earlier ?? directory.Text;
+        }
         start.Checked=docs.Checked=notes.Checked=run.Checked=repair.Checked=true;
         ShowPage(0);
+    }
+    static string Registered() {
+        return Registry.GetValue(@"HKEY_CURRENT_USER\Software\Arcana42\WordpadPlusPlus","Core",null) as string;
+    }
+    // Another version that is installed, by the upgrade code all versions
+    // share, with its program in the folder it was registered with.
+    static string Earlier() {
+        var code=new StringBuilder(39);
+        for (uint i=0; MsiEnumRelatedProducts(Identity.Upgrade,0,i,code)==0; ++i) {
+            string path=Registered();
+            if (MsiQueryProductState(code.ToString())==5 && !String.IsNullOrEmpty(path) && File.Exists(Path.Combine(path,"Wordpad++.exe")))
+                return path.TrimEnd('\\','/');
+        }
+        return null;
     }
     int S(int v) { return (int)Math.Round(scale*v); }
     T Put<T>(Control host,T control,int x,int y,int w,int h) where T:Control {
@@ -165,7 +188,8 @@ sealed class Setup : Form {
             Say("Click I Agree to accept the license and continue.",24,312,539,32);
         } else if (p==2) {
             Banner("Choose Install Location","Choose a folder for Wordpad++.");
-            Say("Setup will install Wordpad++ in the folder below. To use a different folder, click Browse.",26,106,534,56);
+            Say(earlier==null?"Setup will install Wordpad++ in the folder below. To use a different folder, click Browse.":
+                "Setup will update the Wordpad++ in the folder below. To use a different folder, click Browse.",26,106,534,56);
             Say("Destination folder",26,174,428,25,9.5f,true);
             Put(page,directory,27,203,425,26);
             var browse=Put(page,new Button(),459,200,105,30);
@@ -227,12 +251,14 @@ sealed class Setup : Form {
         if(notes.Checked) list.Add("Notes");
         return String.Join(",",list);
     }
-    static string Destination(string input) {
+    static string Destination(string input,string earlier) {
         string path=input.Trim().TrimEnd('\\','/');
         if (path.Length<4 || path.Length>224 || path[1]!=':' || path[2]!='\\' ||
             path.IndexOfAny(Path.GetInvalidPathChars())>=0 || path.Contains("\"") ||
             !String.Equals(Path.GetFullPath(path),path,StringComparison.OrdinalIgnoreCase))
             throw new IOException("Choose a full local folder path, such as C:\\Apps\\Wordpad++.");
+        // An upgrade goes where the earlier version is.
+        if (String.Equals(path,earlier,StringComparison.OrdinalIgnoreCase)) return path;
         if (File.Exists(path) || (Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path).Any()))
             throw new IOException("Choose an empty folder or a new folder for Wordpad++.");
         return path;
@@ -251,7 +277,7 @@ sealed class Setup : Form {
             Close(); return;
         }
         if (step==2) {
-            try { directory.Text=Destination(directory.Text); }
+            try { directory.Text=Destination(directory.Text,earlier); }
             catch (Exception ex) { MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning); return; }
         }
         if (!installed && step<3) { ShowPage(step+1); return; }

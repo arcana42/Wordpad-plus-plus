@@ -28,6 +28,25 @@ fn error(e: impl std::fmt::Display) -> String {
 pub struct Stamp {
     pub time: u64,
     pub size: u64,
+    /// Stands for the contents, of a document that is one file; 0 if unknown.
+    pub sum: u64,
+}
+impl Stamp {
+    /// Whether the document is as it was. The contents tell, where they are
+    /// known: a file can be replaced by one with the same size and time, or
+    /// get another time without a change.
+    pub fn is(self, was: Self) -> bool {
+        if self.sum != 0 && was.sum != 0 {
+            return (self.size, self.sum) == (was.size, was.sum);
+        }
+        (self.time, self.size) == (was.time, was.size)
+    }
+}
+/// The largest file whose contents are looked at.
+const SUMMED: u64 = 512 * 1024 * 1024;
+fn sum(data: &[u8]) -> u64 {
+    let digest: [u8; 16] = <md5::Md5 as md5::Digest>::digest(data).into();
+    u64::from_le_bytes(digest[..8].try_into().unwrap()).max(1)
 }
 /// When the document on disk was last written, and its size.
 pub fn stamp(path: Option<&Path>) -> Stamp {
@@ -44,10 +63,41 @@ pub fn stamp(path: Option<&Path>) -> Stamp {
         }
     }
     let mut all = file_stamp(path);
-    if let Some(dir) = path.filter(|p| extension(p) == "onetoc2").and_then(Path::parent) {
-        sections(dir, 0, &mut all);
+    let Some(path) = path else { return all };
+    match crate::onenote::format(path) {
+        Some("onetoc2") => {
+            if let Some(dir) = path.parent() {
+                sections(dir, 0, &mut all);
+            }
+        }
+        // The pages of a notebook know what they were (`Origin::seen`).
+        Some(_) => {}
+        None if all.size <= SUMMED && path.is_file() => all.sum = fs::read(path).map_or(0, |b| sum(&b)),
+        None => {}
     }
     all
+}
+/// Reads a file, with its stamp.
+pub fn read_stamped(path: &Path) -> std::io::Result<(Vec<u8>, Stamp)> {
+    let was = file_stamp(Some(path));
+    let data = fs::read(path)?;
+    let sum = sum(&data);
+    Ok((data, Stamp { sum, ..was }))
+}
+/// Whether another program has written, moved or deleted the document since
+/// it was `was`.
+pub fn changed_since(path: &Path, was: Stamp) -> bool {
+    was != Stamp::default() && !stamp(Some(path)).is(was)
+}
+/// What to say and ask about a document changed that way, before it is saved
+/// over.
+pub fn ask_about(path: &Path) -> (String, &'static str) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if path.exists() {
+        (format!("Another program has changed {name} since you opened it."), "Replace it with your version? The other version stays in File > Versions.")
+    } else {
+        (format!("{name} is no longer there: it was moved or deleted since you opened it."), "Save it there again?")
+    }
 }
 fn file_stamp(path: Option<&Path>) -> Stamp {
     let Some(meta) = path.and_then(|p| p.metadata().ok()) else {
@@ -56,7 +106,7 @@ fn file_stamp(path: Option<&Path>) -> Stamp {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        Stamp { time: meta.last_write_time(), size: meta.file_size() }
+        Stamp { time: meta.last_write_time(), size: meta.file_size(), sum: 0 }
     }
     #[cfg(not(windows))]
     {
@@ -64,6 +114,7 @@ fn file_stamp(path: Option<&Path>) -> Stamp {
         Stamp {
             time: (meta.mtime() as u64).wrapping_mul(1_000_000_000) + meta.mtime_nsec() as u64,
             size: meta.size(),
+            sum: 0,
         }
     }
 }
@@ -134,6 +185,34 @@ impl Drop for Slot {
     }
 }
 
+/// Keeps other Wordpad++ windows from writing the document at `path` until it
+/// is dropped, so that two that save at once don't miss each other's changes.
+/// None if that can't be had soon; saving goes on without it.
+pub fn turn(path: &Path) -> Option<File> {
+    let dir = crate::size_file()?.with_file_name("Saving");
+    fs::create_dir_all(&dir).ok()?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    #[cfg(not(windows))]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = dir.join(crate::history::key(path));
+    for _ in 0..400 {
+        if let Ok(lease) = options.open(&file) {
+            #[cfg(windows)]
+            return Some(lease);
+            #[cfg(not(windows))]
+            // LOCK_EX | LOCK_NB
+            if unsafe { flock(std::os::unix::io::AsRawFd::as_raw_fd(&lease), 2 | 4) } == 0 {
+                return Some(lease);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+
 pub struct Snapshot {
     pub path: Option<PathBuf>,
     pub stamp: Stamp,
@@ -156,6 +235,9 @@ pub struct Restored {
     pub notebook: Option<Vec<crate::onenote::Section>>,
     /// An encrypted draft, until `unlock` opens it.
     pub locked: Option<Vec<u8>>,
+    pages: Vec<PageNote>,
+    /// What it was unlocked with.
+    password: Option<Password>,
 }
 impl Snapshot {
     pub fn write(self, target: &Path) -> Result<()> {
@@ -229,6 +311,14 @@ impl Snapshot {
         )
         .map_err(error)?;
         zip.write_all(&bytes).map_err(error)?;
+        // What earlier versions don't look for.
+        zip.start_file(MORE, opts).map_err(error)?;
+        let mut more = original.sum.to_le_bytes().to_vec();
+        for p in self.notebook.iter().flatten().flat_map(|s| &s.pages) {
+            more.push(p.origin.clean as u8 | (p.origin.seen.is_some() as u8) << 1 | (p.origin.replaced as u8) << 2);
+            more.extend(p.origin.seen.unwrap_or_default());
+        }
+        zip.write_all(&more).map_err(error)?;
         zip.finish().map_err(error)?;
         tmp.as_file().sync_all().map_err(error)?;
         tmp.persist(target).map_err(error)?;
@@ -238,6 +328,24 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+/// The part of a draft with the sum of the document it is of and, for a
+/// notebook, which pages changed and what the file held for each.
+const MORE: &str = "more-v1";
+fn page_notes(more: &[u8]) -> Vec<PageNote> {
+    let note = |b: &[u8]| PageNote {
+        clean: b[0] & 1 != 0,
+        replaced: b[0] & 4 != 0,
+        seen: (b[0] & 2 != 0).then(|| b[1..].try_into().unwrap()),
+    };
+    more.get(8..).unwrap_or_default().chunks_exact(17).map(note).collect()
+}
+#[derive(Clone, Copy)]
+struct PageNote {
+    clean: bool,
+    replaced: bool,
+    seen: Option<crate::onenote::Seen>,
 }
 
 pub fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restored>> {
@@ -251,9 +359,14 @@ pub fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restore
     if meta.len() < 24 || meta.len() > 65560 || meta.len() % 2 != 0 {
         return Err("Invalid recovery header.".into());
     }
+    let mut more = Vec::new();
+    if let Ok(part) = zip.by_name(MORE) {
+        part.take(MAX).read_to_end(&mut more).map_err(error)?;
+    }
     let stamp = Stamp {
         time: u64::from_le_bytes(meta[0..8].try_into().unwrap()),
         size: u64::from_le_bytes(meta[8..16].try_into().unwrap()),
+        sum: more.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap())),
     };
     let selection = (
         i32::from_le_bytes(meta[16..20].try_into().unwrap()).max(0),
@@ -292,6 +405,8 @@ pub fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restore
         package: None,
         notebook: None,
         locked: None,
+        pages: page_notes(&more),
+        password: None,
     };
     if crate::crypt::is_locked(&bytes) {
         draft.locked = Some(bytes);
@@ -301,12 +416,40 @@ pub fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restore
     Ok(Some(draft))
 }
 impl Restored {
+    /// Whether the document is still as it was when the draft was made.
+    pub fn is_current(&self) -> bool {
+        self.stamp != Stamp::default() && stamp(self.original.as_deref()).is(self.stamp)
+    }
+    /// The notebook, and its file if the changes can go on being saved there.
+    /// Otherwise it is a recovered copy, and saving it asks where.
+    pub fn take_notebook(&mut self) -> Option<(Vec<crate::onenote::Section>, Option<PathBuf>)> {
+        let mut sections = self.notebook.take()?;
+        let there = |p: &&PathBuf| crate::onenote::format(p).is_some() && crate::onenote_write::fits(p, &sections);
+        let original = self.original.as_ref().filter(there).filter(|_| self.is_current()).cloned();
+        let count = sections.iter().map(|s| s.pages.len()).sum::<usize>();
+        let known = self.pages.len() == count;
+        if let (Some(p), false) = (&original, known) {
+            // An older draft doesn't say what the file held: it is the same
+            // file still.
+            crate::onenote_write::SeenPages::of(p, self.password.as_ref()).give(&mut sections);
+        }
+        for (i, p) in sections.iter_mut().flat_map(|s| &mut s.pages).enumerate() {
+            p.origin.clean = false;
+            if let Some(note) = self.pages.get(i).filter(|_| known) {
+                p.origin.seen = note.seen;
+                p.origin.replaced = note.replaced;
+                p.origin.clean = note.clean && original.is_some();
+            }
+        }
+        Some((sections, original))
+    }
     /// Opens an encrypted draft with the document's password.
     pub fn unlock(&mut self, slot: &Slot, password: &Password) -> Result<()> {
         let Some(bytes) = &self.locked else { return Ok(()) };
         let plain = crate::crypt::unlock(bytes.clone(), Some(password))?;
         self.fill(plain, slot, Some(password))?;
         self.locked = None;
+        self.password = Some(password.clone());
         Ok(())
     }
     fn fill(&mut self, bytes: Vec<u8>, slot: &Slot, password: Option<&Password>) -> Result<()> {

@@ -53,13 +53,15 @@ impl App {
         let ext = path.as_deref().map(extension).unwrap_or_default();
         // A notebook is kept whole, with its sections and pages.
         if self.in_notebook() {
+            let mut sections = self.capture_sections()?;
+            crate::book::without_previews(&self.notebook.borrow(), &mut sections);
             return Ok(Snapshot {
                 path: path.or_else(|| self.autosave.recovered.borrow().clone()),
                 stamp: self.autosave.stamp.get(),
                 selection: (0, 0),
                 data: Content::Plain(String::new()),
                 source: None,
-                notebook: Some(self.capture_sections()?),
+                notebook: Some(sections),
                 password: self.password.borrow().clone(),
             });
         }
@@ -105,7 +107,7 @@ impl App {
             KillTimer(self.hwnd, TIMER);
             return previous;
         }
-        if !self.dirty() {
+        if !self.has_edits() {
             KillTimer(self.hwnd, TIMER);
             return state.clear();
         }
@@ -159,14 +161,7 @@ impl App {
         }
         // A notebook comes back with its tabs. If its files changed since, it
         // is a recovered copy, and saving it asks where.
-        if let Some(mut sections) = draft.notebook {
-            // Which pages changed isn't in the draft.
-            sections.iter_mut().flat_map(|s| &mut s.pages).for_each(|p| p.origin.clean = false);
-            let original = draft.original.as_deref().filter(|p| {
-                onenote::is_path(p) && draft.stamp != Stamp::default() && stamp(Some(p)) == draft.stamp
-                    && onenote_write::fits(p, &sections)
-            });
-            let original = original.map(Path::to_path_buf);
+        if let Some((sections, original)) = draft.take_notebook() {
             self.install_notebook(original.clone(), sections, None, (0, 0));
             if !self.in_notebook() {
                 return Err("Unable to load the saved session.".into());
@@ -180,7 +175,7 @@ impl App {
             self.update();
             return Ok(true);
         }
-        let unchanged = draft.stamp.time != 0 && stamp(draft.original.as_deref()) == draft.stamp;
+        let unchanged = draft.is_current();
         let path = if unchanged {
             draft.original.clone()
         } else {

@@ -1,0 +1,9 @@
+[package]
+name = "sanitize-filename"
+version = "0.6.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "The part of sanitize-filename that onenote_parser uses, without its regular expression engine"
+publish = false
+
+[workspace]

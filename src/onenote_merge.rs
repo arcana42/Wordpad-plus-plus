@@ -8,6 +8,7 @@
 //! keeps its page history.
 use super::*;
 use crate::crypt::{self, Lists};
+use crate::onenote::Seen;
 use std::collections::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -387,6 +388,93 @@ impl SectionFile {
             }
         }
         Some(out)
+    }
+
+    /// Stands for what a page says: its objects, without who changed them
+    /// and when, and without the IDs they have. A program that writes the
+    /// same page again gives it other ones.
+    fn seen(&self, page: PageId, files: &HashMap<Guid, (usize, u32)>) -> Option<Seen> {
+        const NOT_SAID: [u32; 8] = [
+            prop::LAST_MODIFIED_TIME,
+            prop::LAST_MODIFIED_TIME_STAMP,
+            prop::CREATION_TIME_STAMP,
+            prop::TOPOLOGY_CREATION_TIME_STAMP,
+            prop::AUTHOR_MOST_RECENT,
+            prop::AUTHOR_ORIGINAL,
+            prop::VERSION_HISTORY_CONTEXTS,
+            HAS_VERSIONS,
+        ];
+        use std::fmt::Write;
+        struct Digest(md5::Md5);
+        impl Write for Digest {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                md5::Digest::update(&mut self.0, s.as_bytes());
+                Ok(())
+            }
+        }
+        /// An object is named by when it is first come to.
+        struct Order(HashMap<ExGuid, usize>, Vec<ExGuid>);
+        impl Order {
+            fn of(&mut self, id: ExGuid) -> usize {
+                let next = self.0.len();
+                *self.0.entry(id).or_insert_with(|| {
+                    self.1.push(id);
+                    next
+                })
+            }
+            fn props(&mut self, props: &[(u32, Value)], to: &mut Digest) -> std::fmt::Result {
+                for (id, v) in props.iter().filter(|p| !NOT_SAID.contains(&p.0)) {
+                    write!(to, "{id:x}=")?;
+                    match v {
+                        Value::Object(o) => write!(to, "#{}", self.of(*o))?,
+                        Value::Objects(l) => l.iter().try_for_each(|o| write!(to, "#{}", self.of(*o)))?,
+                        Value::Sets(_, l) => {
+                            for p in l {
+                                to.write_str("[")?;
+                                self.props(p, to)?;
+                            }
+                        }
+                        Value::Set(p) => self.props(p, to)?,
+                        v => write!(to, "{v:?}")?,
+                    }
+                    to.write_str(";")?;
+                }
+                Ok(())
+            }
+        }
+        let state = self.look(page.0, ExGuid::NIL)?;
+        let (objects, roots) = &*state;
+        let mut digest = Digest(Default::default());
+        let mut order = Order(HashMap::new(), vec![]);
+        order.of(*roots.get(&1)?);
+        let mut at = 0;
+        while let Some(id) = order.1.get(at).copied() {
+            at += 1;
+            let Some(o) = objects.get(&id) else { continue };
+            write!(digest, "{}:", o.jcid).ok()?;
+            if let Some((name, ext)) = &o.file {
+                // A stored file is what is in it, and others are their name.
+                match stored_as(name).and_then(|id| files.get(&id)) {
+                    Some(file) => write!(digest, "{file:?}{ext}").ok()?,
+                    None => write!(digest, "{name}{ext}").ok()?,
+                }
+            }
+            order.props(&o.props, &mut digest).ok()?;
+        }
+        let (_, title, level) = self.listed(page.0);
+        write!(digest, "{title:?}{level}").ok()?;
+        Some(md5::Digest::finalize(digest.0).into())
+    }
+    /// The size and checksum of each stored file.
+    fn stored_files(&self) -> HashMap<Guid, (usize, u32)> {
+        let sum = |f: &Raw| {
+            let Target::Data(Some(b)) = &f.target else { return None };
+            let data = self.bytes(b);
+            let len = crypt::u64_at(data, 16)? as usize;
+            let file = data.get(36..36usize.checked_add(len)?)?;
+            Some((f.body.as_slice().try_into().ok()?, (len, crc32fast::hash(file))))
+        };
+        self.files.iter().filter_map(sum).collect()
     }
 
     // ----- Page versions ---------------------------------------------------
@@ -866,9 +954,10 @@ impl SectionFile {
         file.write(None).ok()
     }
     /// Changes a page to say what `now` does. `was` is what it says, read
-    /// from this section. What didn't change stays as it is, with all that
+    /// from this section. With `always` that becomes a version of the page
+    /// even if one was just kept. What didn't change stays as it is, with all that
     /// Wordpad++ doesn't show. None if the page can't be changed in part.
-    fn change(&mut self, id: PageId, was: &(Page, Vec<ExGuid>), now: &Page) -> Option<()> {
+    fn change(&mut self, id: PageId, was: &(Page, Vec<ExGuid>), now: &Page, always: bool) -> Option<()> {
         let (objects, mut roots) = self.current(id.0, ExGuid::NIL)?;
         let page = *objects.get(roots.get(&1)?)?.children(prop::CONTENT_CHILD_NODES).first()?;
         let mut m = Merge { w: PageWriter::new(), objects, names: &was.1, page, changed: false };
@@ -891,11 +980,11 @@ impl SectionFile {
         let when = m.w.now;
         m.touch(page, author, when);
         let Merge { mut w, mut objects, .. } = m;
-        self.commit(id.0, &mut objects, &mut roots, &mut w, now.origin.replaced)
+        self.commit(id.0, &mut objects, &mut roots, &mut w, always)
     }
     /// Gives a page new contents altogether. What it held stays as a
     /// version of it.
-    fn rewrite(&mut self, id: PageId, now: &Page) -> Option<()> {
+    fn rewrite(&mut self, id: PageId, now: &Page, always: bool) -> Option<()> {
         let written = write_page(now);
         let mut revisions = written.space.revisions.into_iter();
         let new = revisions.next()?;
@@ -913,19 +1002,77 @@ impl SectionFile {
         roots.insert(2, meta.oid);
         objects.insert(meta.oid, meta);
         self.add_files(written.files);
-        self.commit(id.0, &mut objects, &mut roots, &mut PageWriter::new(), now.origin.replaced)
+        self.commit(id.0, &mut objects, &mut roots, &mut PageWriter::new(), always)
     }
 }
 
-/// The sections a notebook was opened from, to save it from.
-pub struct Sources(Vec<SectionFile>);
-impl Sources {
-    pub fn new(files: Vec<SectionFile>) -> Self {
-        Self(files)
+/// What the pages of a section file say.
+struct Held {
+    pages: Vec<(Guid, Seen)>,
+    /// Stands for the whole file.
+    file: Seen,
+    /// The pages can't be told apart, so the file counts for each of them.
+    whole: bool,
+}
+impl Held {
+    fn of(data: &[u8], file: Option<&SectionFile>) -> Self {
+        let pages = file.and_then(|f| {
+            let files = f.stored_files();
+            f.index()?.into_iter().map(|(id, p)| Some((id, f.seen(p, &files)?))).collect::<Option<Vec<_>>>()
+        });
+        Self { whole: pages.is_none(), pages: pages.unwrap_or_default(), file: <md5::Md5 as md5::Digest>::digest(data).into() }
     }
-    /// The files a notebook has now; those that can't be read are left out.
+    fn get(&self, id: Guid) -> Option<Seen> {
+        if self.whole {
+            return Some(self.file);
+        }
+        self.pages.iter().find(|p| p.0 == id).map(|p| p.1)
+    }
+}
+/// What the pages of a notebook's files say when it is opened.
+pub struct SeenPages {
+    held: Vec<(std::path::PathBuf, Held)>,
+    /// The folder of a notebook that has its sections in files.
+    folder: Option<std::path::PathBuf>,
+}
+impl SeenPages {
     pub fn of(path: &Path, password: Option<&Password>) -> Self {
-        fn folder(dir: &Path, depth: usize, out: &mut Vec<Vec<u8>>) {
+        let held = section_files(path)
+            .into_iter()
+            .map(|(p, data)| {
+                let file = SectionFile::read(data.clone(), password).ok();
+                (p, Held::of(&data, file.as_ref()))
+            })
+            .collect();
+        let folder = path.parent().filter(|_| crate::onenote::format(path) == Some("onetoc2"));
+        Self { held, folder: folder.map(Path::to_path_buf) }
+    }
+    /// Gives each page of the notebook, just read, what its file says.
+    pub fn give(&self, sections: &mut [Section]) {
+        let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
+        let paths = self.folder.as_ref().map(|dir| section_paths(&names).into_iter().map(|p| path_in(dir, &p)).collect::<Vec<_>>());
+        for (i, s) in sections.iter_mut().enumerate() {
+            let named = paths.as_ref().and_then(|p| self.held.iter().find(|h| h.0 == p[i]));
+            let count = |h: &Held| s.pages.iter().filter(|p| p.origin.id.is_some_and(|id| h.pages.iter().any(|x| x.0 == id))).count();
+            let most = || {
+                let at = home(self.held.len(), |i| count(&self.held[i].1))?;
+                self.held.get(at)
+            };
+            let Some((_, held)) = named.or_else(most) else { continue };
+            for p in &mut s.pages {
+                p.origin.seen = p.origin.id.and_then(|id| held.get(id));
+            }
+        }
+    }
+}
+/// Which of these section files a section's pages are in: the one that has
+/// most of them, or the only one.
+fn home(files: usize, count: impl Fn(usize) -> usize) -> Option<usize> {
+    (0..files).filter(|i| files == 1 || count(*i) > 0).max_by_key(|i| (count(*i), std::cmp::Reverse(*i)))
+}
+/// The section files of a notebook, with where they are.
+fn section_files(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        fn folder(dir: &Path, depth: usize, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
             let mut paths: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
             paths.sort();
             for p in paths {
@@ -934,56 +1081,128 @@ impl Sources {
                         folder(&p, depth + 1, out);
                     }
                 } else if crate::files::extension(&p) == "one" {
-                    out.extend(std::fs::read(&p));
+                    out.extend(std::fs::read(&p).map(|b| (p, b)));
                 }
             }
         }
         let mut files = vec![];
-        match crate::files::extension(path).as_str() {
-            "one" => files.extend(std::fs::read(path)),
-            "onetoc2" => {
+        match crate::onenote::format(path) {
+            Some("one") => files.extend(std::fs::read(path).map(|b| (path.to_path_buf(), b))),
+            Some("onetoc2") => {
                 if let Some(dir) = path.parent() {
                     folder(dir, 0, &mut files);
                 }
             }
-            "onepkg" => files = crate::onenote::package_sections(path).unwrap_or_default(),
+            Some("onepkg") => files.extend(crate::onenote::package_sections(path).unwrap_or_default().into_iter().map(|b| (path.to_path_buf(), b))),
             _ => {}
         }
-        Self(files.into_iter().filter_map(|f| SectionFile::read(f, password).ok()).collect())
+        files
+}
+
+/// The sections a notebook was opened from, to save it from.
+pub struct Sources {
+    files: Vec<SectionFile>,
+    held: Vec<Held>,
+    /// Stand for the files that can't be read.
+    unread: Vec<Seen>,
+    /// What the pages just written say.
+    written: RefCell<Vec<(Guid, Option<Seen>)>>,
+}
+impl Sources {
+    /// The files a notebook has now.
+    pub fn of(path: &Path, password: Option<&Password>) -> Self {
+        Self::read(section_files(path).into_iter().map(|f| f.1).collect(), password)
+    }
+    /// These section files.
+    pub fn read(all: Vec<Vec<u8>>, password: Option<&Password>) -> Self {
+        let (mut files, mut held, mut unread) = (vec![], vec![], vec![]);
+        for data in all {
+            let digest = Held::of(&data, None).file;
+            match SectionFile::read(data, password) {
+                Ok(f) => {
+                    held.push(Held { file: digest, ..Held::of(&[], Some(&f)) });
+                    files.push(f);
+                }
+                Err(_) => unread.push(digest),
+            }
+        }
+        Self { files, held, unread, written: RefCell::default() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+    /// What the pages written from these say in their new files.
+    pub fn written(self) -> Vec<(Guid, Option<Seen>)> {
+        self.written.into_inner()
+    }
+    /// Notes what the pages written to a section's file say: those that
+    /// changed, or `all`. The others can say something else by now than what
+    /// the editor shows, which saving a change to them has to tell.
+    pub fn wrote(&self, data: &[u8], section: &Section, all: bool, password: Option<&Password>) {
+        let file = SectionFile::read(data.to_vec(), password).ok();
+        let held = Held::of(data, file.as_ref());
+        let pages = section.pages.iter().filter(|p| all || !p.origin.clean).filter_map(|p| p.origin.id);
+        self.written.borrow_mut().extend(pages.map(|id| (id, held.get(id))));
+    }
+    /// Whether the files hold what the editor read and no more, so that
+    /// writing the section from what the editor has loses nothing of theirs.
+    pub fn as_read(&self, section: &Section, known: &[Guid]) -> bool {
+        let same = section.pages.iter().all(|p| {
+            let Some(id) = p.origin.id else { return true };
+            let now = self.held.iter().find_map(|h| h.get(id));
+            !p.origin.replaced && (now.is_none() || now == p.origin.seen) && (self.unread.is_empty() || p.origin.seen.is_none_or(|s| now == Some(s) || self.unread.contains(&s)))
+        });
+        same && self.held.iter().flat_map(|h| &h.pages).all(|p| known.contains(&p.0) || section.pages.iter().any(|q| q.origin.id == Some(p.0)))
+    }
+    /// Whether a section has none of these pages.
+    pub fn has_others(&self, pages: &HashSet<Guid>) -> bool {
+        self.files.iter().any(|f| f.index().is_none_or(|i| !i.iter().any(|p| pages.contains(&p.0))))
     }
 
     /// A section file holding these pages, made from the files they came
     /// from: only what changed is written anew. `known` lists the pages the
     /// notebook had when it was opened, so that ones added to its file since
-    /// are kept; None leaves them out.
-    pub fn section(&self, section: &Section, known: Option<&[Guid]>, password: Option<&Password>) -> Result<Vec<u8>> {
+    /// are kept; None leaves them out, for a copy. A page that both the
+    /// editor and another window or program changed isn't written over: that
+    /// is an error, or for a copy a version of the page.
+    pub fn section(&self, section: &Section, known: Option<&[Guid]>, password: Option<&Password>) -> std::result::Result<Vec<u8>, NotSaved> {
         let mut indexes = vec![];
-        for f in &self.0 {
+        for f in &self.files {
             indexes.push(f.index().ok_or(NOT_READ)?);
         }
         // The section goes on from the file most of its pages are in.
         let count = |i: &Vec<(Guid, PageId)>| section.pages.iter().filter(|p| p.origin.id.is_some_and(|id| i.iter().any(|x| x.0 == id))).count();
-        let home = (0..self.0.len()).filter(|i| self.0.len() == 1 || count(&indexes[*i]) > 0).max_by_key(|i| (count(&indexes[*i]), std::cmp::Reverse(*i)));
+        let home = home(self.files.len(), |i| count(&indexes[i]));
         let mut file = match home {
-            Some(i) => self.0[i].clone(),
+            Some(i) => self.files[i].clone(),
             None => SectionFile::empty(section.color)?,
         };
         let mut index = home.map(|i| std::mem::take(&mut indexes[i])).unwrap_or_default();
         let mut taken = HashSet::new();
         let mut list: Vec<Option<ExGuid>> = vec![];
         let mut edits = vec![];
+        let mut changed = vec![];
         for page in &section.pages {
             let mut found = None;
+            let mut holds = None;
             if let Some(id) = page.origin.id.filter(|id| taken.insert(*id)) {
                 found = index.iter().find(|x| x.0 == id).map(|x| x.1);
+                holds = home.filter(|_| found.is_some()).and_then(|i| self.held[i].get(id));
                 if found.is_none() {
                     // It is in another section.
-                    for (from, i) in self.0.iter().zip(&indexes) {
+                    for ((from, i), held) in self.files.iter().zip(&indexes).zip(&self.held) {
                         if let Some(p) = i.iter().find(|x| x.0 == id) {
                             found = file.add_page_of(from, p.1).map(PageId);
+                            holds = held.get(id);
                             break;
                         }
                     }
+                }
+                if found.is_none() && page.origin.clean && home.is_some() && known.is_some_and(|k| k.contains(&id)) {
+                    // Another program deleted it, and nothing was changed in
+                    // it here: it stays deleted.
+                    continue;
                 }
             } else if page.origin.id.is_some() {
                 // A second copy of a page is a page of its own.
@@ -994,22 +1213,30 @@ impl Sources {
             }
             match found {
                 Some(id) => {
-                    if !page.origin.clean {
-                        edits.push((id, page));
+                    let other = holds != page.origin.seen;
+                    if known.is_some() && other && !page.origin.clean {
+                        changed.push(ChangedPage { id: page.origin.id.unwrap_or_default(), title: page.title.clone(), now: holds });
+                    }
+                    // A copy says what the editor shows.
+                    if !page.origin.clean || (known.is_none() && other) {
+                        edits.push((id, page, page.origin.replaced || other));
                     }
                     list.push(Some(id.0));
                 }
                 None => list.push(Some(file.add_written(write_page(page)))),
             }
         }
+        if !changed.is_empty() {
+            return Err(NotSaved::Changed(changed));
+        }
         if !edits.is_empty() {
             let ids: Vec<PageId> = edits.iter().map(|e| e.0).collect();
             // Pages that can't be told apart from their text are replaced,
             // and what they held stays as a version of the page.
             let was = file.marked_each(&ids);
-            for ((id, page), was) in edits.iter().zip(&was) {
-                if was.as_ref().and_then(|was| file.change(*id, was, page)).is_none() {
-                    file.rewrite(*id, page).ok_or(NOT_READ)?;
+            for ((id, page, always), was) in edits.iter().zip(&was) {
+                if was.as_ref().and_then(|was| file.change(*id, was, page, *always)).is_none() {
+                    file.rewrite(*id, page, *always).ok_or(NOT_READ)?;
                 }
             }
         }
@@ -1030,7 +1257,7 @@ impl Sources {
         let before = file.pages().ok_or(NOT_READ)?;
         file.arrange(&arranged).ok_or(NOT_READ)?;
         file.spaces.retain(|s| pages.contains(&s.gosid) || !before.iter().any(|p| p.0 == s.gosid));
-        file.write(password)
+        Ok(file.write(password)?)
     }
 }
 
@@ -1228,12 +1455,12 @@ impl History {
     /// The page with this GUID in section `at` of the notebook at `path`,
     /// whose sections have these names there.
     pub fn of(path: &Path, names: &[&str], at: usize, id: Guid, password: Option<&Password>) -> Option<Self> {
-        let files = if crate::files::extension(path) == "onetoc2" {
+        let files = if crate::onenote::format(path) == Some("onetoc2") {
             let (groups, name) = section_paths(names).into_iter().nth(at)?;
             let file = groups.iter().fold(path.parent()?.to_path_buf(), |d, g| d.join(g)).join(name);
-            Sources::of(&file, password).0
+            Sources::of(&file, password).files
         } else {
-            Sources::of(path, password).0
+            Sources::of(path, password).files
         };
         files.into_iter().find_map(|file| {
             let page = file.index()?.into_iter().find(|p| p.0 == id)?.1;

@@ -925,7 +925,10 @@ impl App {
         let Some(picker) = Picker::open(self, at) else { return };
         SHOWN.with(|s| s.set((true, None)));
         let chosen = choose(&picker);
-        SHOWN.with(|s| s.set((false, Some(std::time::Instant::now()))));
+        // The click that closed it doesn't open it again. After choosing an
+        // emoji the next right-click is a new one, however soon it comes.
+        let closed = chosen.is_none().then(std::time::Instant::now);
+        SHOWN.with(|s| s.set((false, closed)));
         drop(picker);
         if IsWindow(self.hwnd) == 0 {
             return;

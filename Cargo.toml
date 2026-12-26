@@ -9,7 +9,8 @@ crc32fast = "1"
 flate2 = { version="1", default-features=false, features=["zlib-rs"] }
 roxmltree = "0.21"
 tempfile = "=3.14.0"
-zip = { version = "6", default-features = false, features = ["deflate"] }
+# Not "deflate", which adds a second compressor.
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 cfb = "0.10"
 onenote_parser = { version = "2.1", features = ["onepkg"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
@@ -29,7 +30,10 @@ sha2 = "0.10"
 getrandom = "0.2"
 typed-path = "0.12"
 zeroize = "1"
-jxl-oxide = { version = "0.12", default-features = false }
+# Code pages of RTF files, for the reader Linux and macOS use.
+encoding_rs = "0.8"
+# moxcms converts the colors of pictures with an ICC profile.
+jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"] }
 
 [target.'cfg(windows)'.dependencies]
 # The emoji picker's data; Linux and macOS use the GTK emoji chooser.
@@ -46,7 +50,52 @@ gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
 pangocairo = "0.20"
 cairo-rs = { version = "0.20", features = ["png"] }
 
+# onenote_parser cleans file names with this crate, which brings a whole
+# regular expression engine. The copy here does the same without it.
+[patch.crates-io]
+sanitize-filename = { path = "vendor/sanitize-filename" }
+
 [profile.release]
+# Built for size, except for the pictures, compression and encryption below.
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package]
+aes = { opt-level = 3 }
+aes-gcm = { opt-level = 3 }
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+ghash = { opt-level = 3 }
+hmac = { opt-level = 3 }
+jxl-bitstream = { opt-level = 3 }
+jxl-coding = { opt-level = 3 }
+jxl-color = { opt-level = 3 }
+jxl-frame = { opt-level = 3 }
+jxl-grid = { opt-level = 3 }
+jxl-image = { opt-level = 3 }
+jxl-jbr = { opt-level = 3 }
+jxl-modular = { opt-level = 3 }
+jxl-oxide = { opt-level = 3 }
+jxl-oxide-common = { opt-level = 3 }
+jxl-render = { opt-level = 3 }
+jxl-threadpool = { opt-level = 3 }
+jxl-vardct = { opt-level = 3 }
+lzxd = { opt-level = 3 }
+md-5 = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+moxcms = { opt-level = 3 }
+pbkdf2 = { opt-level = 3 }
+png = { opt-level = 3 }
+polyval = { opt-level = 3 }
+pxfm = { opt-level = 3 }
+sha1 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }

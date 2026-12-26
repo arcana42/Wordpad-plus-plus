@@ -127,17 +127,10 @@ pub enum Block {
 }
 pub type Text = Vec<Block>;
 
-// Use the 32-pixel PNG from our bundled multi-resolution application icon.
+// The 32-pixel picture of the application icon, on its own: the whole icon is
+// in the program's resources already.
 pub(crate) fn attachment_icon() -> &'static [u8] {
-    let bytes = include_bytes!("wordpad.ico");
-    let entry = bytes[6..]
-        .chunks_exact(16)
-        .take(bytes[4] as usize)
-        .find(|e| e[0] == 32)
-        .unwrap();
-    let start = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
-    let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-    &bytes[start..start + len]
+    include_bytes!("attachment.png")
 }
 pub(crate) fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -250,7 +243,11 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
             let id = pics.len();
             let side = if picture.right { "right" } else { "left" };
             write!(styles,r#"<style:style style:name="Fig{id}" style:family="graphic"><style:graphic-properties style:wrap="parallel" style:horizontal-pos="{side}" style:horizontal-rel="paragraph" style:vertical-pos="from-top" style:vertical-rel="paragraph" fo:margin="4pt"/></style:style>"#).unwrap();
-            write!(body,r#"<draw:frame draw:style-name="Fig{id}" draw:name="Image{id}" text:anchor-type="paragraph" svg:width="{}pt" svg:height="{}pt" svg:y="{}pt"><draw:image xlink:href="Pictures/image{id}.{}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#,picture.width as f64/20.,picture.height as f64/20.,picture.y as f64/20.,picture.stored_ext()).unwrap();
+            write!(body,r#"<draw:frame draw:style-name="Fig{id}" draw:name="Image{id}" text:anchor-type="paragraph" svg:width="{}pt" svg:height="{}pt" svg:y="{}pt">"#,picture.width as f64/20.,picture.height as f64/20.,picture.y as f64/20.).unwrap();
+            for (ext, ..) in picture.stored_as() {
+                write!(body,r#"<draw:image xlink:href="Pictures/image{id}.{ext}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>"#).unwrap();
+            }
+            body.push_str("</draw:frame>");
         }
         for (f, value) in &p.runs {
             if let Some(object) = &f.attachment {
@@ -451,7 +448,9 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         }
     }
     for (i, p) in pics.iter().enumerate() {
-        write!(manifest_media,r#"<manifest:file-entry manifest:full-path="Pictures/image{}.{}" manifest:media-type="{}"/>"#,i+1,p.stored_ext(),p.stored_mime()).unwrap();
+        for (ext, mime, _) in p.stored_as() {
+            write!(manifest_media,r#"<manifest:file-entry manifest:full-path="Pictures/image{}.{ext}" manifest:media-type="{mime}"/>"#,i+1).unwrap();
+        }
     }
     for (i, fmt) in ["1", "a", "A", "i", "I"].iter().enumerate() {
         write!(styles,r#"<text:list-style style:name="L{}"><text:list-level-style-number text:level="1" style:num-format="{fmt}" style:num-suffix="."><style:list-level-properties text:space-before="0.25in" text:min-label-width="0.25in"/></text:list-level-style-number></text:list-style>"#,i+2).unwrap();
@@ -521,13 +520,11 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         zip.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
     }
     for (i, p) in pics.iter().enumerate() {
-        zip.start_file(
-            format!("Pictures/image{}.{}", i + 1, p.stored_ext()),
-            SimpleFileOptions::default(),
-        )
-        .map_err(|e| e.to_string())?;
-        // JPEG XL pictures keep their original file.
-        zip.write_all(p.stored()).map_err(|e| e.to_string())?;
+        for (ext, _, data) in p.stored_as() {
+            zip.start_file(format!("Pictures/image{}.{ext}", i + 1), SimpleFileOptions::default())
+                .map_err(|e| e.to_string())?;
+            zip.write_all(data).map_err(|e| e.to_string())?;
+        }
     }
     if !attachments.is_empty() {
         zip.start_file("ObjectReplacements/file.png", SimpleFileOptions::default())

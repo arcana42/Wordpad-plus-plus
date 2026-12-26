@@ -239,6 +239,8 @@ unsafe extern "system" fn area_proc(h: HWND, msg: u32, w: usize, l: isize, _: us
             (*app).paint_drawings_over(h);
         }
         return result;
+    } else {
+        super::anchors::copying(Editor(h), msg, w);
     }
     DefSubclassProc(h, msg, w, l)
 }
@@ -248,6 +250,7 @@ unsafe extern "system" fn page_proc(h: HWND, msg: u32, w: usize, l: isize, _: us
         RemoveWindowSubclass(h, Some(page_proc), SUBCLASS);
         return DefSubclassProc(h, msg, w, l);
     }
+    super::anchors::copying(Editor(h), msg, w);
     let app = GetWindowLongPtrW(GetParent(h), GWLP_USERDATA) as *const App;
     if app.is_null() {
         return DefSubclassProc(h, msg, w, l);

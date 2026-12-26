@@ -57,7 +57,12 @@ pub struct Origin {
     /// What the file has becomes a version of the page even if one was just
     /// kept: an older version took its place.
     pub replaced: bool,
+    /// What the file held for the page when it was read or last saved, to
+    /// tell whether another window or program has changed it since.
+    pub seen: Option<Seen>,
 }
+/// Stands for what a page in a file says (see `onenote_write::Pages`).
+pub type Seen = [u8; 16];
 impl PartialEq for Origin {
     fn eq(&self, _: &Self) -> bool {
         true
@@ -119,32 +124,126 @@ pub fn attached(blocks: &[Block]) -> Vec<(String, Arc<Attachment>)> {
     });
     out
 }
-/// Rich Edit shows an attached file by its name alone: gives each name in
-/// the text its file again. A file whose name was deleted is gone.
+/// The names of attached files in the text of a page, and for each which of
+/// the files (see `attached`) it is; None for words that only say the same.
 #[cfg_attr(not(windows), allow(dead_code))]
+pub fn label_files(blocks: &[Block]) -> Vec<Option<usize>> {
+    let files = attached(blocks);
+    let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    let (mut out, mut next) = (vec![], 0);
+    let _ = layout::each(&mut blocks.to_vec(), |p, _| {
+        // The byte each file's name starts at.
+        let (mut text, mut own) = (String::new(), vec![]);
+        for (f, s) in &p.runs {
+            if f.attachment.is_some() {
+                own.push((text.len(), next));
+                next += 1;
+            }
+            text.push_str(s);
+        }
+        out.extend(labels(&text, &names).into_iter().map(|(at, _)| own.iter().find(|o| o.0 == at).map(|o| o.1)));
+        Ok(())
+    });
+    out
+}
+/// Where the names of attached files are in a text: the byte each starts at,
+/// and which name it is.
+pub fn labels(text: &str, names: &[&str]) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut from = 0;
+    // The first name from here, the longest of those that start there.
+    while let Some((at, i)) = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !n.is_empty())
+        .filter_map(|(i, n)| Some((text[from..].find(n)? + from, i)))
+        .min_by_key(|&(at, i)| (at, std::cmp::Reverse(names[i].len())))
+    {
+        out.push((at, i));
+        from = at + names[i].len();
+    }
+    out
+}
+/// Rich Edit shows an attached file by its name alone: gives each name in
+/// the text its file again, however the name is formatted now. A file whose
+/// name was deleted is gone. Files with the same name go in the order they
+/// had.
+#[allow(dead_code)]
 pub fn give_attached(doc: &mut Vec<Block>, files: &[(String, Arc<Attachment>)]) {
+    give_attached_in(doc, files, None)
+}
+/// The same, where `order` says which file each name in the text is for;
+/// None leaves it as the words it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn give_attached_in(doc: &mut Vec<Block>, files: &[(String, Arc<Attachment>)], order: Option<&[Option<usize>]>) {
     if files.is_empty() {
         return;
     }
+    let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    // A file the editor holds as an object stands between texts.
+    let text_of = |p: &Paragraph| p.runs.iter().map(|(f, s)| if f.attachment.is_some() { "\0" } else { s.as_str() }).collect::<String>();
+    let mut count = 0;
+    let _ = layout::each(doc, |p, _| {
+        count += labels(&text_of(p), &names).len();
+        Ok(())
+    });
+    let mut order = order.filter(|o| o.len() == count).map(|o| o.iter().copied());
     let mut left: Vec<_> = files.iter().collect();
     let _ = layout::each(doc, |p, _| {
-        let mut runs = vec![];
-        for (font, text) in p.runs.drain(..) {
-            let mut rest = text.as_str();
-            // Copies of a name share its file.
-            while let (true, Some((at, name))) =
-                (font.attachment.is_none(), files.iter().filter_map(|f| Some((rest.find(&f.0)?, &f.0))).min_by_key(|m| (m.0, std::cmp::Reverse(m.1.len()))))
-            {
-                let i = left.iter().position(|f| f.0 == *name);
-                let file = i.map_or_else(|| files.iter().rfind(|f| f.0 == *name).unwrap(), |i| left.remove(i));
-                if at > 0 {
-                    runs.push((font.clone(), rest[..at].to_owned()));
-                }
-                runs.push((Font { attachment: Some(file.1.clone()), ..font.clone() }, name.clone()));
-                rest = &rest[at + name.len()..];
+        let text = text_of(p);
+        // Each name with its file, but for those that are only words.
+        let found: Vec<(usize, usize, Option<usize>)> = labels(&text, &names)
+            .into_iter()
+            .filter_map(|(at, i)| match order.as_mut().and_then(|o| o.next()) {
+                Some(None) => None,
+                Some(file) => Some((at, i, file)),
+                None => Some((at, i, None)),
+            })
+            .collect();
+        if found.is_empty() {
+            return Ok(());
+        }
+        let mut runs: Vec<(Font, String)> = vec![];
+        let mut found = found.into_iter().peekable();
+        // How far the text is done, and where the run ends in it.
+        let (mut at, mut end) = (0, 0);
+        for (font, s) in p.runs.drain(..) {
+            if font.attachment.is_some() {
+                runs.push((font, s));
+                end += 1;
+                at = end;
+                continue;
             }
-            if !rest.is_empty() || text.is_empty() {
-                runs.push((font, rest.to_owned()));
+            end += s.len();
+            // What is outside of names stays; each name is one run, in the
+            // font it starts with.
+            while at < end {
+                match found.peek() {
+                    Some(&(start, i, file)) if start < end => {
+                        if start > at {
+                            runs.push((font.clone(), text[at..start].to_owned()));
+                        }
+                        let name = names[i];
+                        // Copies of a name share its file.
+                        let file = match file {
+                            Some(i) => &files[i],
+                            None => match left.iter().position(|f| f.0 == name) {
+                                Some(i) => left.remove(i),
+                                None => files.iter().rfind(|f| f.0 == name).unwrap(),
+                            },
+                        };
+                        runs.push((Font { attachment: Some(file.1.clone()), ..font.clone() }, name.to_owned()));
+                        found.next();
+                        at = start + name.len();
+                    }
+                    _ => {
+                        runs.push((font.clone(), text[at..end].to_owned()));
+                        at = end;
+                    }
+                }
+            }
+            if s.is_empty() {
+                runs.push((font, s));
             }
         }
         p.runs = runs;
@@ -155,8 +254,9 @@ pub fn give_attached(doc: &mut Vec<Block>, files: &[(String, Arc<Attachment>)]) 
 /// A page as it is `now`, with what wasn't changed as the page was `read`.
 /// The editor gives some things back a little differently than it got them;
 /// `shown` is what it gave right after it was made, to tell that from edits.
+/// With `inside`, that goes for the rest of an edited paragraph too.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block]) -> Vec<Block> {
+pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block], inside: bool) -> Vec<Block> {
     use crate::onenote_write::merge::align;
     let words = |b: &Block| match b {
         Block::Para(p) => p.runs.iter().map(|r| r.1.as_str()).collect::<String>().replace(['\r', '\n', '\u{b}'], " "),
@@ -177,7 +277,7 @@ pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block]) -> Vec<Block> 
         }
         (s, r) = (j + 1, i + 1);
     }
-    let kept = align(shown.len(), now.len(), |i, j| {
+    let mut kept = align(shown.len(), now.len(), |i, j| {
         if shown[i] == now[j] {
             1.
         } else {
@@ -185,6 +285,19 @@ pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block]) -> Vec<Block> 
             matches!((&shown[i], &now[j]), (Block::Para(_), Block::Para(_))) as u8 as f32 * crate::onenote_write::merge::alike(&b[i], &words(&now[j])) * 0.5
         }
     });
+    // A paragraph with other words altogether is still the one that was there
+    // when as many are between two that are known.
+    let (mut i, mut j) = (0, 0);
+    while inside && j < now.len() {
+        let next = (j..now.len()).find(|&k| kept[k].is_some()).unwrap_or(now.len());
+        let last = kept.get(next).copied().flatten().unwrap_or(shown.len());
+        if next - j == last - i {
+            for n in 0..next - j {
+                kept[j + n] = matches!((&shown[i + n], &now[j + n]), (Block::Para(_), Block::Para(_))).then_some(i + n);
+            }
+        }
+        (i, j) = (last + 1, next + 1);
+    }
     let at: std::collections::HashMap<usize, usize> = kept.iter().enumerate().filter_map(|(j, i)| Some(((*i)?, j))).collect();
     let mut now: Vec<Option<Block>> = now.into_iter().map(Some).collect();
     // What goes in at each place instead of the editor's own.
@@ -213,6 +326,8 @@ pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block]) -> Vec<Block> 
                 }
                 if n.runs == s.runs {
                     n.runs = r.runs.clone();
+                } else if inside {
+                    n.runs = edited_runs(&n.runs, &s.runs, &r.runs);
                 }
                 if n.extra == s.extra {
                     n.extra = r.extra.clone();
@@ -227,6 +342,42 @@ pub fn unedited(now: Vec<Block>, shown: &[Block], read: &[Block]) -> Vec<Block> 
             out.extend(list.remove(&j).unwrap_or_default());
         }
         out.extend(b);
+    }
+    out
+}
+
+/// The runs of an edited paragraph, with those read around the part that
+/// changed between `shown` and `now`.
+fn edited_runs(now: &[(Font, String)], shown: &[(Font, String)], read: &[(Font, String)]) -> Vec<(Font, String)> {
+    fn chars(runs: &[(Font, String)]) -> Vec<(char, &Font)> {
+        runs.iter().flat_map(|(f, t)| t.chars().map(move |c| (c, f))).collect()
+    }
+    let (n, s, r) = (chars(now), chars(shown), chars(read));
+    if s.len().saturating_mul(r.len()) > 4_000_000 {
+        return now.to_vec();
+    }
+    let start = n.iter().zip(&s).take_while(|(a, b)| a == b).count();
+    let most = n.len().min(s.len()) - start;
+    let end = n.iter().rev().zip(s.iter().rev()).take(most).take_while(|(a, b)| a == b).count();
+    // Where each character shown is in what was read, which can have more.
+    let from = crate::onenote_write::merge::align(r.len(), s.len(), |i, j| (r[i].0 == s[j].0) as u8 as f32);
+    let last = s.len() - end;
+    // What was taken out goes, and nothing beside it that wasn't shown.
+    let gone = || from[start..last].iter().flatten().copied();
+    let after = || from[..start].iter().rev().find_map(|i| *i).map_or(0, |i| i + 1);
+    let a = gone().next().unwrap_or_else(after);
+    let b = gone().last().map_or(a, |i| i + 1);
+    // New text that looks like what it replaces, or is beside, looks like
+    // that as it was read.
+    let near = (start..last).chain(start.checked_sub(1)).chain([last]).filter(|&j| j < s.len());
+    let looks: Vec<(&Font, &Font)> = near.filter_map(|j| Some((s[j].1, r[from[j]?].1))).collect();
+    let new: Vec<(char, &Font)> = n[start..n.len() - end].iter().map(|(c, f)| (*c, looks.iter().find(|l| l.0 == *f).map_or(*f, |l| l.1))).collect();
+    let mut out: Vec<(Font, String)> = vec![];
+    for (c, f) in r[..a].iter().chain(&new).chain(&r[b..]) {
+        match out.last_mut() {
+            Some((font, t)) if font == *f => t.push(*c),
+            _ => out.push(((*f).clone(), c.to_string())),
+        }
     }
     out
 }
@@ -388,6 +539,24 @@ pub fn is_path(path: &std::path::Path) -> bool {
     matches!(crate::files::extension(path).as_str(), "one" | "onetoc2" | "onepkg")
 }
 
+/// Which kind of OneNote file it is, by its extension or, when it has
+/// another, by its first bytes as `open` does: saving it keeps to that.
+pub fn format(path: &std::path::Path) -> Option<&'static str> {
+    match crate::files::extension(path).as_str() {
+        "one" => return Some("one"),
+        "onetoc2" => return Some("onetoc2"),
+        "onepkg" => return Some("onepkg"),
+        _ => {}
+    }
+    let mut head = [0; 16];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    match head {
+        SECTION => Some("one"),
+        TOC => Some("onetoc2"),
+        _ => None,
+    }
+}
+
 /// The name to show for a file. Tables of contents have generic names
 /// ("Open Notebook.onetoc2"), so a notebook shows its folder's name.
 pub fn display_name(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
@@ -417,13 +586,20 @@ pub fn open(path: &std::path::Path, password: Option<&Password>) -> Option<Resul
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
     let head = &head[..n];
-    if ext == "onetoc2" || ext == "onepkg" || head.starts_with(&TOC) {
-        Some(import_notebook(path, password))
+    let read = if ext == "onetoc2" || ext == "onepkg" || head.starts_with(&TOC) {
+        import_notebook
     } else if ext == "one" || head.starts_with(&SECTION) {
-        Some(import_section(path, password))
+        import_section
     } else {
-        None
-    }
+        return None;
+    };
+    // What the pages are changed from is taken first: a change made while
+    // they are read is noticed when they are saved.
+    let seen = crate::onenote_write::SeenPages::of(path, password);
+    Some(read(path, password).map(|mut sections| {
+        seen.give(&mut sections);
+        sections
+    }))
 }
 
 /// Reads a notebook from the bytes of a OneNote package, unpacking it into
@@ -446,7 +622,11 @@ pub fn package_sections(path: &std::path::Path) -> Option<Vec<Vec<u8>>> {
     if std::fs::metadata(path).ok()?.len() > PACKAGE_LIMIT {
         return None;
     }
-    let files = cabinet::unpack(&std::fs::read(path).ok()?).ok()??;
+    sections_in(&std::fs::read(path).ok()?)
+}
+/// The section files in the bytes of a package.
+pub fn sections_in(package: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let files = cabinet::unpack(package).ok()??;
     let section = |name: &str| crate::files::extension(std::path::Path::new(&name.replace('\\', "/"))) == "one" && !name.contains("OneNote_RecycleBin");
     Some(files.into_iter().filter(|f| section(&f.0)).map(|f| f.1.to_vec()).collect())
 }
@@ -880,6 +1060,7 @@ fn convert(page: &OnePage, marked: bool) -> Page {
             id: uuid::Uuid::parse_str(page.link_target_id()).ok().map(|u| u.to_bytes_le()),
             clean: true,
             replaced: false,
+            seen: None,
         },
     }
 }

@@ -58,7 +58,7 @@ pub fn applies(doc: &Path) -> bool {
         && !doc.is_dir()
 }
 
-fn key(doc: &Path) -> String {
+pub fn key(doc: &Path) -> String {
     let doc = fs::canonicalize(doc).unwrap_or_else(|_| doc.to_owned());
     let mut name = doc.to_string_lossy().into_owned();
     if cfg!(windows) {
@@ -118,6 +118,30 @@ pub fn record_save(doc: &Path, password: Option<&Password>) {
     }
 }
 
+/// Keeps what the file at `doc` holds before it is saved over, unless that
+/// is the last version saved here: the first save of a document made
+/// elsewhere, or of one another program changed, replaces something no
+/// version has. False if it could not be kept.
+pub fn keep_before(doc: &Path) -> bool {
+    let (Some(root), true) = (root(), applies(doc)) else { return true };
+    let Ok(meta) = fs::metadata(doc) else { return true };
+    if meta.len() > KEEP_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(doc) else { return false };
+    keep_before_in(&root, doc, &bytes, meta.modified().ok(), now()).is_ok()
+}
+fn keep_before_in(root: &Path, doc: &Path, bytes: &[u8], written: Option<SystemTime>, now: u64) -> std::io::Result<()> {
+    let versions = list_in(root, doc);
+    if versions.iter().find(|v| !v.auto).is_some_and(|v| v.size == bytes.len() as u64 && fs::read(&v.file).is_ok_and(|b| b == bytes)) {
+        return Ok(());
+    }
+    // It dates from when it was written, after the versions there are.
+    let written = written.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(now, |d| d.as_millis() as u64);
+    let time = written.max(versions.first().map_or(0, |v| v.time + 1)).min(now);
+    record_in(root, doc, &extension(doc), bytes, false, time).map(|_| ())
+}
+
 /// Keeps a copy of a OneNote file about to be saved over: saving it again
 /// drops what Wordpad++ doesn't show, such as recordings. The copies have no
 /// list in the File menu. None is kept that would leave a notebook readable
@@ -162,7 +186,7 @@ pub fn record_auto(doc: &Path, ext: &str, bytes: &[u8]) {
 /// Adds a version unless it repeats the newest one. Returns whether it was
 /// added.
 pub fn record_in(root: &Path, doc: &Path, ext: &str, bytes: &[u8], auto: bool, time: u64) -> std::io::Result<bool> {
-    if bytes.is_empty() && ext != "txt" {
+    if bytes.is_empty() && !crate::files::is_text(ext) {
         return Ok(false);
     }
     let mut versions = list_in(root, doc);

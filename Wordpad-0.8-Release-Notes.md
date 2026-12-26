@@ -1,8 +1,14 @@
 # Wordpad++ 0.8
 
-December 23, 2026 · Windows x64 and Linux x86-64
+December 26, 2026 · Windows x64 and Linux x86-64
 
-Wordpad++ 0.8 encrypts documents and OneNote notebooks with a password, and saves OneNote files without losing what it doesn't show. These notes cover the changes since Wordpad++ 0.7.
+Wordpad++ 0.8 encrypts documents and OneNote notebooks with a password, saves OneNote files in place without losing what it doesn't show, and leaves the Obsidian syntax in your notes alone. It also asks before a save replaces what another window or program wrote. These notes cover the changes since Wordpad++ 0.7.
+
+## Changed from 0.7
+
+- **Other documents can no longer be saved as Markdown or as an Obsidian vault.** Vaults and Markdown files can still be saved in every other format, and a Markdown file as another Markdown file. An open vault can't be saved as a second vault.
+- **Save** (Ctrl+S) writes a OneNote section, notebook or package back to its own files. In 0.7 it asked for a new file.
+- Line breaks inside a paragraph of an Obsidian note show as line breaks, as in Obsidian. They were joined into one line.
 
 ## Encryption
 
@@ -21,6 +27,7 @@ Wordpad++ 0.8 encrypts documents and OneNote notebooks with a password, and save
 
 - **Save** (Ctrl+S) now writes an opened section, notebook or package back to its own files instead of asking for a new one. In a notebook, only the sections you changed are written. **Save as** makes a new file, as before.
 - With Auto save on, changes to a notebook are saved to it when you close it or open something else.
+- The same notebook can be open in two windows. Changes to different pages are all kept. If the page you changed was also changed elsewhere, **Save** asks first, and if you replace it, the other version stays in **File → Versions**. Auto save never replaces such a page; it keeps your changes as a recovery copy.
 - Saving keeps everything else in a section. Only what you changed on a page is written anew; the rest stays as OneNote had it, whether Wordpad++ shows it or not. **Save as** in a OneNote format takes it along as well. Before, saving rebuilt the whole section from what Wordpad++ shows, and on Windows attached files were reduced to their names.
 - The file's previous contents are still kept in the `History` folder beside `settings.txt`, except when a password is being added.
 
@@ -30,10 +37,36 @@ Wordpad++ 0.8 encrypts documents and OneNote notebooks with a password, and save
 - **Recordings** show by name and play with a double click in your usual player. Sound and video files you add are saved as recordings.
 - **File → Versions** lists the versions of the page shown, from its OneNote file, with dates and authors. Choose one to see it, and save to restore it. Saving a changed page adds the page as it was to its history.
 
-## Markdown and the Windows installer
+## Obsidian and Markdown
 
+- What you don't edit in a note stays exactly as it is written: tags, callouts, comments, formulas, footnotes, HTML, code block languages, and the style of lists and tables. In a paragraph you edit, only the part you change is written anew. In 0.7, saving an edited note could turn `#tag` into `\#tag` and break callouts.
+- `#tag`, `[[note]]` and `$formula$` that you type work as Obsidian syntax.
+- Files embedded in a note are saved to the vault's attachment folder. They were left out.
+- On Linux, saving a changed note no longer closes Wordpad++ with an error.
+- After you save a vault as another document, such as a DOCX, **Save** writes to that document. It still wrote to the vault's notes.
+- Renaming notes and folders no longer renames others along the way or overwrites a note with the same name. If a rename can't be finished, the vault stays as it was.
 - A Markdown file opens its Obsidian vault when it is in one, and as text otherwise. A note its vault can't show now opens as text too, instead of an error or another note.
-- The installer associates .md and .onetoc2 files with Wordpad++, so a double click opens them there, unless you chose another program for them in Windows. Markdown files now have the purple quill, like OneNote files.
+
+## Safer saving and version history
+
+- If another program changed, moved or deleted a document since you opened it, **Save** asks before writing. In 0.7 it replaced the other program's changes without a word. Auto save doesn't write over them either, and keeps your changes as a recovery copy. Files are compared by their contents as well as by time and size.
+- On Windows, saving waits a moment for a file that another window or program is reading, instead of failing at once.
+- The first save of a document also keeps what the file held before, so you can go back to the original from **File → Versions**.
+- Emptying a Markdown file is kept as a version too.
+
+## Pictures, RTF and emoji
+
+- JPEG XL pictures with a color profile open. Some gave the error "color management system is not available".
+- An ODT with a JPEG XL picture also holds a PNG copy, so LibreOffice shows it instead of a blank space.
+- On Linux, RTF files show the pictures that Word and LibreOffice put in them, and text in Cyrillic and other non-Western encodings is readable. A character after some symbols is no longer dropped.
+- On Windows, right-clicking right after you insert an emoji opens the emoji picker again. For a moment the click was ignored, and what you typed to search went into the document.
+
+## Installer and file dialogs
+
+- The Windows installer associates .md and .onetoc2 files with Wordpad++, so a double click opens them there, unless you chose another program for them in Windows. Markdown files now have the purple quill, like OneNote files.
+- When an earlier version is installed, Setup offers its folder and updates it there.
+- On Linux, saving under a name that gets its extension added asks before it replaces an existing file.
+- In the source, `linux/install.sh` can be run directly.
 
 ## Drawing on notebook pages
 
@@ -58,7 +91,7 @@ Every download has a GPG signature (`.sig`); see [Verifying downloads](#verifyin
 
 The Linux executable targets glibc 2.34 or later and GTK 4.8 or later.
 
-The macOS app (Apple silicon) is not part of this GitHub release. The source and patches include the macOS port, and [macos/README.md](macos/README.md) explains how the app is built.
+The macOS app (Apple silicon) is not part of this GitHub release. [macos/README.md](macos/README.md) explains how it is built from the source.
 
 ## Verifying downloads
 
@@ -70,22 +103,22 @@ gpg --verify Wordpad-plus-plus-0.8-installer.exe.sig Wordpad-plus-plus-0.8-insta
 gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum --check --ignore-missing SHA256SUMS
 ~~~
 
-## Patch from 0.7
-
-The two Git patches contain the same changes. Use the one matching your repository's object format: run `git rev-parse --show-object-format` in a clean checkout of 0.7 (commit `28c0f73a53989ebe73974e9a05d26770f78a605c687bbc9604144d3ef5a77ca5`). For `sha256`:
-
-~~~sh
-git apply --check Wordpad-plus-plus-0.7-to-0.8.patch
-git apply Wordpad-plus-plus-0.7-to-0.8.patch
-~~~
-
-For `sha1`, use `Wordpad-plus-plus-0.7-to-0.8-sha1.patch` in both commands. The patch changes source files only, not an installed copy of Wordpad++.
-
 ## Validation and limits
 
-- Encrypted ODT and DOCX files from Wordpad++ opened in LibreOffice 24.2 and 26.2, and the DOCX in msoffcrypto-tool. Encrypted PDFs passed qpdf's check. Files encrypted by LibreOffice 24.2 and 26.2 (ODT with AES-256, DOCX with AES-128) and by msoffcrypto-tool open in Wordpad++; the Blowfish file tested was made by a script, not by OpenOffice.
-- Two sections protected in OneNote for Windows (AES-256) opened in Wordpad++ with all their pages and pictures. Protected sections saved by Wordpad++ opened in OneNote for Windows. Saving back over a notebook that OneNote also has open hasn't been tested.
-- Saving in place was checked on nine sections written by OneNote, 43 pages in all, with 43 older page versions: changing every page left the rest of each page and all its versions as they were, and opening and saving them without changes altered nothing. Sections changed this way, new tags, recordings and page versions haven't been opened in OneNote yet. None of the sections had tags or recordings made in OneNote; those were tested with files made by Wordpad++.
-- Encrypted documents haven't been opened in Microsoft Word or Adobe Acrobat for this release.
-- The Linux tests passed (91, including new checks of encryption, saving in place, tags and page versions). The Windows test suite was run from Linux: 136 tests passed, and the 13 that failed there fail the same way on 0.7, so they come from the test setup rather than Wordpad++.
-- Pen, touch and input method typing in the Pen color menu, and installing with the wizard, haven't been checked on real Windows for this build. The macOS app was cross-compiled on Linux and has not been run on a Mac.
+This build:
+
+- The Windows version was tested with Wine on Linux, not on Windows itself. That includes the installer package, installing it new and over 0.7, but not the setup wizard. The Linux version was tested on Linux.
+- Saving from two windows was tested with sections, notebooks and packages, but not with a notebook that OneNote has open at the same time.
+- An ODT with JPEG XL pictures showed them in LibreOffice 24.2, with the right colors.
+
+Earlier 0.8 builds, not repeated with this one:
+
+- Encrypted ODT and DOCX files opened in LibreOffice 24.2 and 26.2, and the DOCX in msoffcrypto-tool. Encrypted PDFs passed qpdf's check. Files encrypted by LibreOffice 24.2 and 26.2 (ODT with AES-256, DOCX with AES-128) and by msoffcrypto-tool opened in Wordpad++; the Blowfish file tested was made by a script, not by OpenOffice.
+- Two sections protected in OneNote for Windows (AES-256) opened with all their pages and pictures, and protected sections saved by Wordpad++ opened in OneNote for Windows.
+- Changing every page of nine sections written by OneNote (43 pages, 43 older page versions) left the rest of each page and all its versions as they were.
+
+Not tested in 0.8:
+
+- Encrypted documents in Microsoft Word or Adobe Acrobat.
+- Sections saved in place, new tags, recordings and page versions in OneNote. Tags and recordings were tested only with files made by Wordpad++.
+- Pen, touch and input method typing in the **Pen color** menu on Windows.

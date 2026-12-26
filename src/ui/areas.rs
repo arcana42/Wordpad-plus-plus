@@ -17,9 +17,10 @@ impl Area {
     ) -> files::Result<Vec<Self>> {
         let mut result = Vec::new();
         for (at, blocks) in areas {
-            match Editor::create(parent, Content::Document(blocks)) {
+            match Editor::create(parent, Content::Document(blocks.clone())) {
                 Ok(editor) => {
                     floats::attach_area(editor);
+                    anchors::follow(editor, &blocks);
                     result.push(Self { page, editor, at })
                 }
                 Err(err) => {
@@ -78,7 +79,8 @@ impl App {
             if GetWindowTextLengthW(a.editor.0) == 0 {
                 continue;
             }
-            if let Content::Document(blocks) = a.editor.export_for("odt")? {
+            if let Content::Document(mut blocks) = a.editor.export_for("odt")? {
+                anchors::give(a.editor, &mut blocks);
                 onenote::append_area(doc, a.at, blocks);
             }
         }

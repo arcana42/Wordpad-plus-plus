@@ -76,7 +76,9 @@ pub unsafe fn fields(e: Editor, base: usize, line: &[u16]) -> Vec<Field> {
         } else {
             &line[start + PREFIX.len()..label - 1]
         });
-        if valid(&url) {
+        // A note links to other notes, and to files and programs, too: those
+        // links are kept, though only web links open.
+        if valid(&url) || !literal && !url.is_empty() {
             out.push(Field {
                 start,
                 label,
@@ -111,7 +113,8 @@ impl Selection {
         let mut scroll = POINT { x: 0, y: 0 };
         e.msg(WM_USER + 221, 0, mut_ptr(&mut scroll));
         let mask = e.msg(WM_USER + 69, 0, 0);
-        let list = fields(e, base, &buf[base..end]);
+        let mut list = fields(e, base, &buf[base..end]);
+        list.retain(|f| valid(&f.url));
         e.msg(WM_USER + 55, 0, ptr(&old));
         e.msg(WM_USER + 222, 0, ptr(&scroll));
         e.msg(WM_USER + 69, 0, mask);

@@ -88,6 +88,25 @@ pub fn sniff(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8>>, Stri
     }
 }
 
+/// The format of the file at `path`, whose draft is of format `draft`: by its
+/// extension if the editor knows that one, otherwise by its contents, as when
+/// it was opened.
+pub fn kind_of(path: &Path, draft: &str) -> String {
+    let ext = extension(path);
+    if known(&ext) {
+        return ext;
+    }
+    let Ok(data) = files::read(path) else { return "txt".into() };
+    let office = matches!(draft, "docx" | "odt");
+    if office && (data.starts_with(b"PK\x03\x04") || crate::crypt::is_locked(&data)) {
+        draft.into()
+    } else if data[rtf_start(&data)..].starts_with(br"{\rtf") {
+        "rtf".into()
+    } else {
+        "txt".into()
+    }
+}
+
 fn rtf_start(data: &[u8]) -> usize {
     let skip = if data.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
     skip + data[skip..]

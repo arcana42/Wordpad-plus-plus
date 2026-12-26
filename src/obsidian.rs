@@ -6,30 +6,55 @@
 //! Obsidian's [[wiki links]] and ![[embedded pictures]]. Saving writes back
 //! only the notes that changed, keeping each note's front matter, and reuses
 //! the vault's picture files for pictures that were already there.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use md5::Digest;
-use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::edit::{BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT};
+use crate::drafts::Stamp;
 use crate::files::Result;
-use crate::odt::{Block, Font, Paragraph, Table};
+use crate::odt::{Attachment, Block, Font, Paragraph, Table};
 use crate::onenote::{Page, Section};
 
 /// Where a page came from in its vault, to save it back.
 #[derive(Debug, Clone, Default)]
 pub struct Note {
     pub path: PathBuf,
-    /// YAML front matter, without its --- lines.
-    pub front: Option<String>,
-    /// Pictures already in the vault: their hash, and how the note named them.
-    pub pictures: HashMap<[u8; 16], String>,
+    /// The file's text: what the page doesn't change stays as it is there.
+    pub text: String,
+    /// Pictures already in the vault: their hash, and how the note names
+    /// them, in the order they are in.
+    pub pictures: Vec<([u8; 16], String)>,
+    /// The page's title when the file got its name: only another title
+    /// renames the file.
+    pub title: String,
+    /// The file as it was when it was read or last written.
+    pub stamp: Stamp,
+    /// The note has no file yet.
+    pub new: bool,
+}
+
+impl Note {
+    /// The note's file now holds `text`.
+    pub fn written(&mut self, text: &str, root: &Path) {
+        let index = file_index(root);
+        let (_, now) = read_note(text, &self.path, root, &index);
+        // A picture that was taken out can come back with Undo.
+        let gone = std::mem::replace(&mut self.pictures, now.pictures);
+        let new = gone.into_iter().filter(|g| !self.pictures.iter().any(|p| p.0 == g.0)).collect::<Vec<_>>();
+        self.pictures.extend(new);
+        self.text = text.to_owned();
+        self.stamp = crate::drafts::stamp(Some(&self.path));
+        self.new = false;
+    }
 }
 
 /// How a task list item's box shows in the editor.
-const TASK_DONE: &str = "\u{2611} ";
-const TASK_OPEN: &str = "\u{2610} ";
+pub const TASK_DONE: &str = "\u{2611} ";
+pub const TASK_OPEN: &str = "\u{2610} ";
 
 /// The note file for a new page in `folder`, named after its title; it is
 /// written when the vault is saved.
@@ -41,7 +66,7 @@ pub fn new_note(folder: &Path, title: &str) -> Note {
         path = folder.join(format!("{stem} {n}.md"));
         n += 1;
     }
-    Note { path, front: None, pictures: HashMap::new() }
+    Note { path, title: title.to_owned(), new: true, ..Note::default() }
 }
 
 /// The vault holding `path`: the folder itself or the nearest folder above
@@ -56,6 +81,28 @@ pub fn vault_of(path: &Path) -> Option<PathBuf> {
 
 pub fn is_vault_path(path: &Path) -> bool {
     path.is_dir() && path.join(".obsidian").is_dir()
+}
+
+/// "vault" for the folder of a vault, "md" for a Markdown file. No other
+/// document can be saved as one.
+pub fn own_format(path: &Path) -> Option<&'static str> {
+    if is_vault_path(path) {
+        Some("vault")
+    } else {
+        is_markdown(path).then_some("md")
+    }
+}
+pub const NOT_MARKDOWN: &str = "Only Markdown files can be saved as Markdown (.md). Choose another format.";
+pub const NOT_VAULT: &str = "Documents can't be saved as an Obsidian vault. Choose another format.";
+/// Why a document whose own format is `own` can't be saved in format `ext`.
+/// An open vault is given as None: it goes to other formats only, since its
+/// notes hold more than another vault made from their pages would.
+pub fn not_saved_as(ext: &str, own: Option<&str>) -> Option<&'static str> {
+    match ext {
+        "vault" if own != Some("vault") => Some(NOT_VAULT),
+        "md" if own != Some("md") => Some(NOT_MARKDOWN),
+        _ => None,
+    }
 }
 
 fn hidden(name: &str) -> bool {
@@ -142,9 +189,10 @@ fn walk(
             break;
         }
         *budget -= 1;
-        let text = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let (text, stamp) = crate::drafts::read_stamped(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let text = String::from_utf8_lossy(&text);
-        let (blocks, note) = read_note(&text, p, root, index);
+        let (blocks, mut note) = read_note(&text, p, root, index);
+        note.stamp = stamp;
         let title = p.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         // A note that starts with its own name as a heading already has a
         // title, so the page gets no second one.
@@ -219,9 +267,9 @@ fn title_block(title: &str) -> Block {
 /// Heading sizes, H1 to H6, in twentieths of a point.
 const HEADINGS: [i32; 6] = [320, 280, 260, 240, 220, 220];
 const BODY: i32 = 220;
-const CODE: &str = "Consolas";
+pub const CODE: &str = "Consolas";
 const CODE_BACK: u32 = 0xF2F2F2;
-const QUOTE: i32 = 720;
+pub const QUOTE: i32 = 720;
 
 fn body_font() -> Font {
     Font {
@@ -233,40 +281,49 @@ fn body_font() -> Font {
 
 /// Reads one note's Markdown into blocks.
 pub fn read_note(text: &str, path: &Path, root: &Path, index: &HashMap<String, PathBuf>) -> (Vec<Block>, Note) {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_WIKILINKS;
-    let mut r = Reader {
-        blocks: vec![],
-        para: None,
-        fonts: vec![body_font()],
-        lists: vec![],
-        quote: 0,
-        table: None,
-        cell: None,
-        in_image: false,
-        code: false,
-        front: None,
-        in_front: false,
-        note_dir: path.parent().unwrap_or(root).to_path_buf(),
-        root: root.to_path_buf(),
-        index,
-        pictures: HashMap::new(),
-    };
-    for event in Parser::new_ext(text, options) {
-        r.event(event);
-    }
-    r.flush();
+    let place = Place { note_dir: path.parent().unwrap_or(root).to_path_buf(), root: root.to_path_buf(), index };
+    let lines = crate::note_text::plain_lines(text);
+    let r = Reader::read(&lines, Pictures::In(place));
     let note = Note {
         path: path.to_path_buf(),
-        front: r.front.take(),
-        pictures: std::mem::take(&mut r.pictures),
+        text: text.to_owned(),
+        pictures: r.pictures,
+        title: path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
+        ..Note::default()
     };
     (r.blocks, note)
 }
+/// Where a block is written in the note's text.
+#[derive(Default)]
+pub struct Mark {
+    pub span: Range<usize>,
+    /// Places its text can be cut at: how many characters are before it, and
+    /// where that is.
+    pub cuts: Vec<(usize, usize)>,
+    /// Its lines end without Markdown's mark for a line break.
+    pub soft: bool,
+    /// What a code block's opening fence says, such as its language.
+    pub info: String,
+    /// A heading too small to be told from bold text.
+    pub minor: bool,
+}
+/// Reads a note's Markdown with where each block is written. `pictures` are
+/// embeds that are pictures, which aren't loaded: each is a character linked
+/// to how it is written.
+pub fn read_marked(text: &str, pictures: &HashSet<&str>) -> (Vec<Block>, Vec<Mark>) {
+    let r = Reader::read(text, Pictures::Named(pictures));
+    (r.blocks, r.marks)
+}
 
+enum Pictures<'a> {
+    In(Place<'a>),
+    Named(&'a HashSet<&'a str>),
+}
+struct Place<'a> {
+    note_dir: PathBuf,
+    root: PathBuf,
+    index: &'a HashMap<String, PathBuf>,
+}
 struct Reader<'a> {
     blocks: Vec<Block>,
     para: Option<Paragraph>,
@@ -278,15 +335,87 @@ struct Reader<'a> {
     cell: Option<Vec<Paragraph>>,
     in_image: bool,
     code: bool,
-    front: Option<String>,
     in_front: bool,
-    note_dir: PathBuf,
-    root: PathBuf,
-    index: &'a HashMap<String, PathBuf>,
-    pictures: HashMap<[u8; 16], String>,
+    from: Pictures<'a>,
+    pictures: Vec<([u8; 16], String)>,
+    /// Where each block is, and the one being read.
+    marks: Vec<Mark>,
+    mark: Mark,
+    source: &'a str,
+    /// How many characters the paragraph has, how many links and the like
+    /// are open, and where what was read last ends.
+    count: usize,
+    depth: usize,
+    end: usize,
+    /// A footnote's own mark was just read: its text follows.
+    noted: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn read(text: &'a str, from: Pictures<'a>) -> Self {
+        let options = Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+            | Options::ENABLE_WIKILINKS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_MATH;
+        let mut r = Reader {
+            blocks: vec![],
+            para: None,
+            fonts: vec![body_font()],
+            lists: vec![],
+            quote: 0,
+            table: None,
+            cell: None,
+            in_image: false,
+            code: false,
+            in_front: false,
+            from,
+            pictures: vec![],
+            marks: vec![],
+            mark: Mark::default(),
+            source: text,
+            count: 0,
+            depth: 0,
+            end: 0,
+            noted: false,
+        };
+        for (event, at) in Parser::new_ext(text, options).into_offset_iter() {
+            r.event(event, at);
+        }
+        r.flush();
+        r
+    }
+    /// What was read is part of the block being read.
+    fn cover(&mut self, at: Range<usize>) {
+        if self.table.is_none() {
+            let span = &mut self.mark.span;
+            *span = if span.start == span.end { at } else { span.start.min(at.start)..span.end.max(at.end) };
+        }
+    }
+    /// The text can be cut here, outside of links and emphasis.
+    fn cut(&mut self, at: usize) {
+        if self.depth == 0 && self.table.is_none() && !self.code && !self.in_image {
+            self.mark.cuts.push((self.count, at));
+        }
+    }
+    /// Text, a break or the like begins.
+    fn begin(&mut self, at: &Range<usize>) {
+        // A backslash that escapes it isn't part of it.
+        let escaped = at.start > self.end && self.source.as_bytes().get(at.start - 1) == Some(&b'\\');
+        self.cut(at.start - escaped as usize);
+        self.cover(at.clone());
+    }
+    fn finish(&mut self, at: &Range<usize>) {
+        self.cut(at.end);
+        self.end = at.end;
+    }
+    fn push(&mut self, b: Block) {
+        self.blocks.push(b);
+        self.marks.push(std::mem::take(&mut self.mark));
+        self.count = 0;
+    }
     fn font(&self) -> Font {
         self.fonts.last().cloned().unwrap_or_else(body_font)
     }
@@ -302,20 +431,18 @@ impl Reader<'_> {
             p.layout.left = self.quote;
             if let Some(depth) = self.lists.len().checked_sub(1) {
                 p.layout.left += 360 * (depth as i32 + 1);
-                p.layout.first = -360;
             }
             self.para = Some(p);
         }
     }
     fn text(&mut self, t: &str) {
-        if self.in_front {
-            self.front.get_or_insert_with(String::new).push_str(t);
-            return;
-        }
-        if self.in_image {
+        if self.in_front || self.in_image {
             return;
         }
         self.start_para();
+        if self.cell.is_none() {
+            self.count += t.chars().count();
+        }
         let f = self.font();
         let p = self.para.as_mut().unwrap();
         match p.runs.last_mut() {
@@ -327,19 +454,34 @@ impl Reader<'_> {
         if let Some(p) = self.para.take() {
             match self.cell.as_mut() {
                 Some(cell) => cell.push(p),
-                None => self.blocks.push(Block::Para(p)),
+                None => self.push(Block::Para(p)),
             }
         }
     }
-    fn picture(&mut self, dest: &str, wiki: bool) {
+    /// A picture, or an embed of something else, written as `source`.
+    fn picture(&mut self, dest: &str, wiki: bool, source: &str) {
+        self.in_image = false;
+        // In a table, bars are escaped again when it is written.
+        let source = &if self.cell.is_some() { source.replace("\\|", "|") } else { source.to_owned() };
+        let place = match &self.from {
+            Pictures::In(place) => place,
+            Pictures::Named(names) if names.contains(source.as_str()) => {
+                self.push_font(|f| f.link = Some(format!("{}{source}", crate::note_text::PICTURE)));
+                self.text("\u{fffc}");
+                self.fonts.pop();
+                self.in_image = true;
+                return;
+            }
+            Pictures::Named(_) => return self.other_embed(source),
+        };
         let name = dest.split('|').next().unwrap_or(dest).trim();
         let decoded = percent_decode(name);
         let found = if wiki {
             let base = Path::new(&decoded).file_name().map(|n| n.to_string_lossy().to_lowercase());
-            base.and_then(|b| self.index.get(&b).cloned())
-                .or_else(|| Some(self.root.join(&decoded)).filter(|p| p.is_file()))
+            base.and_then(|b| place.index.get(&b).cloned())
+                .or_else(|| Some(place.root.join(&decoded)).filter(|p| p.is_file()))
         } else {
-            [self.note_dir.join(&decoded), self.root.join(&decoded)]
+            [place.note_dir.join(&decoded), place.root.join(&decoded)]
                 .into_iter()
                 .find(|p| p.is_file())
         };
@@ -352,8 +494,7 @@ impl Reader<'_> {
             });
         match picture {
             Some((hash, pic)) => {
-                let link = if wiki { format!("![[{name}]]") } else { format!("![]({name})") };
-                self.pictures.insert(hash, link);
+                self.pictures.push((hash, source.to_owned()));
                 self.start_para();
                 // A picture after text in the paragraph stays after it.
                 let p = self.para.as_mut().unwrap();
@@ -365,17 +506,62 @@ impl Reader<'_> {
                 p.extra.images.push(pic);
             }
             // Keep embeds of notes and other files as written.
-            None => {
-                self.in_image = false;
-                self.text(&if wiki { format!("![[{dest}]]") } else { format!("![]({dest})") });
+            None => return self.other_embed(source),
+        }
+        self.in_image = true;
+    }
+    fn other_embed(&mut self, source: &str) {
+        self.text(source);
+        // The text inside it was in `source` too.
+        self.in_image = true;
+    }
+    fn event(&mut self, event: Event, at: Range<usize>) {
+        let inline = matches!(event, Event::Text(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak | Event::TaskListMarker(_) | Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_));
+        let inline = inline && !self.in_front;
+        if inline {
+            self.begin(&at);
+        }
+        let before = self.count;
+        let written = &self.source[at.clone()];
+        // Text that is written as it reads can be cut anywhere.
+        let as_is = matches!(&event, Event::Text(t) | Event::Html(t) if **t == *written);
+        self.read_event(event, at.clone());
+        if inline {
+            if as_is {
+                for (n, (i, _)) in written.char_indices().enumerate().skip(1).take(self.count.saturating_sub(before + 1)) {
+                    if self.depth == 0 && self.table.is_none() && !self.code && !self.in_image {
+                        self.mark.cuts.push((before + n, at.start + i));
+                    }
+                }
             }
+            self.finish(&at);
         }
     }
-    fn event(&mut self, event: Event) {
+    fn read_event(&mut self, event: Event, at: Range<usize>) {
+        let source = self.source;
         match event {
             Event::Start(tag) => match tag {
                 Tag::MetadataBlock(_) => self.in_front = true,
-                Tag::Paragraph => self.start_para(),
+                Tag::Paragraph => {
+                    // Another paragraph of a list item is one of its own.
+                    let more = self.para.as_ref().is_some_and(|p| !p.runs.is_empty() || !p.extra.images.is_empty());
+                    if more && self.cell.is_none() && !std::mem::take(&mut self.noted) {
+                        self.flush();
+                    }
+                    self.start_para();
+                    self.cover(at);
+                }
+                Tag::HtmlBlock => {
+                    self.flush();
+                    self.cover(at);
+                }
+                Tag::FootnoteDefinition(label) => {
+                    self.flush();
+                    let mark = format!("[^{label}]: ");
+                    self.begin(&(at.start..at.start + 1));
+                    self.text(&mark);
+                    self.noted = true;
+                }
                 Tag::Heading { level, .. } => {
                     self.flush();
                     let i = match level {
@@ -391,6 +577,8 @@ impl Reader<'_> {
                         f.effects |= BOLD;
                     });
                     self.start_para();
+                    self.cover(at);
+                    self.mark.minor = i > 3;
                     if let Some(p) = self.para.as_mut() {
                         p.layout.before = 120;
                     }
@@ -399,8 +587,15 @@ impl Reader<'_> {
                     self.flush();
                     self.quote += QUOTE;
                 }
-                Tag::CodeBlock(_) => {
+                Tag::CodeBlock(kind) => {
                     self.flush();
+                    let info = match kind {
+                        CodeBlockKind::Fenced(info) => info.to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    self.cover(at.clone());
+                    self.mark.cuts.push((0, at.start));
+                    self.mark.info = info;
                     self.code = true;
                     self.push_font(|f| {
                         f.face = CODE.into();
@@ -414,9 +609,11 @@ impl Reader<'_> {
                 Tag::Item => {
                     self.flush();
                     self.start_para();
+                    self.cover(at.start..at.start + 1);
                     let (ordered, next) = *self.lists.last().unwrap_or(&(false, 1));
                     let p = self.para.as_mut().unwrap();
                     p.layout.list = if ordered { 2 } else { 1 };
+                    p.layout.first = -360;
                     if ordered && next > 1 {
                         p.layout.list_start = next.min(u16::MAX as u64) as u16;
                     }
@@ -426,6 +623,8 @@ impl Reader<'_> {
                 }
                 Tag::Table(_) => {
                     self.flush();
+                    self.cover(at.clone());
+                    self.mark.cuts.push((0, at.start));
                     self.table = Some(Table::default());
                 }
                 Tag::TableHead | Tag::TableRow => {
@@ -437,26 +636,38 @@ impl Reader<'_> {
                     self.cell = Some(vec![]);
                     self.start_para();
                 }
-                Tag::Emphasis => self.push_font(|f| f.effects |= ITALIC),
-                Tag::Strong => self.push_font(|f| f.effects |= BOLD),
-                Tag::Strikethrough => self.push_font(|f| f.effects |= STRIKE),
-                Tag::Superscript => self.push_font(|f| f.effects |= SUPERSCRIPT),
-                Tag::Subscript => self.push_font(|f| f.effects |= SUBSCRIPT),
+                Tag::Emphasis => self.enter(&at, |f| f.effects |= ITALIC),
+                Tag::Strong => self.enter(&at, |f| f.effects |= BOLD),
+                Tag::Strikethrough => self.enter(&at, |f| f.effects |= STRIKE),
+                Tag::Superscript => self.enter(&at, |f| f.effects |= SUPERSCRIPT),
+                Tag::Subscript => self.enter(&at, |f| f.effects |= SUBSCRIPT),
                 Tag::Link { link_type, dest_url, .. } => {
                     let target = match link_type {
+                        // In a table, the bar before its text is escaped.
+                        LinkType::WikiLink { .. } if self.cell.is_some() => format!("wiki:{}", dest_url.trim_end_matches('\\')),
                         LinkType::WikiLink { .. } => format!("wiki:{dest_url}"),
                         _ => dest_url.to_string(),
                     };
-                    self.push_font(|f| f.link = Some(target));
+                    self.enter(&at, |f| f.link = Some(target));
                 }
                 Tag::Image { link_type, dest_url, .. } => {
-                    self.in_image = true;
-                    self.picture(&dest_url, matches!(link_type, LinkType::WikiLink { .. }));
+                    self.begin(&at);
+                    self.picture(&dest_url, matches!(link_type, LinkType::WikiLink { .. }), &source[at]);
                 }
                 _ => {}
             },
             Event::End(end) => match end {
                 TagEnd::MetadataBlock(_) => self.in_front = false,
+                TagEnd::HtmlBlock => {
+                    if let Some((_, s)) = self.para.as_mut().and_then(|p| p.runs.last_mut()) {
+                        s.truncate(s.trim_end_matches('\u{000b}').len());
+                    }
+                    self.flush();
+                }
+                TagEnd::FootnoteDefinition => {
+                    self.noted = false;
+                    self.flush();
+                }
                 TagEnd::Paragraph => {
                     if self.lists.is_empty() && self.cell.is_none() {
                         self.flush();
@@ -511,7 +722,7 @@ impl Reader<'_> {
                         for row in &mut t.rows {
                             row.resize_with(columns, || vec![Paragraph::default()]);
                         }
-                        self.blocks.push(Block::Table(t));
+                        self.push(Block::Table(t));
                     }
                 }
                 TagEnd::Emphasis
@@ -521,8 +732,13 @@ impl Reader<'_> {
                 | TagEnd::Subscript
                 | TagEnd::Link => {
                     self.fonts.pop();
+                    self.depth -= 1;
+                    self.finish(&at);
                 }
-                TagEnd::Image => self.in_image = false,
+                TagEnd::Image => {
+                    self.in_image = false;
+                    self.finish(&at);
+                }
                 _ => {}
             },
             Event::Text(t) => {
@@ -539,22 +755,35 @@ impl Reader<'_> {
                 self.text(&t);
                 self.fonts.pop();
             }
-            Event::Html(t) | Event::InlineHtml(t) => self.text(t.trim_end_matches('\n')),
-            Event::SoftBreak => self.text(" "),
+            Event::Html(t) | Event::InlineHtml(t) => self.lines(&t),
+            // Obsidian shows a line break where the text has one.
+            Event::SoftBreak => self.lines("\n"),
             Event::HardBreak => self.text("\u{000b}"),
             Event::Rule => {
                 self.flush();
                 let mut p = Paragraph::default();
                 p.layout.rule = 2;
-                self.blocks.push(Block::Para(p));
+                self.cover(at);
+                self.push(Block::Para(p));
             }
             // A task shows as a ticked or empty box; saving writes it back
             // as "[x]" or "[ ]".
             Event::TaskListMarker(done) => self.text(if done { TASK_DONE } else { TASK_OPEN }),
             Event::FootnoteReference(t) => self.text(&format!("[^{t}]")),
-            Event::InlineMath(t) => self.text(&format!("${t}$")),
-            Event::DisplayMath(t) => self.text(&format!("$${t}$$")),
+            Event::InlineMath(t) => self.lines(&format!("${t}$")),
+            Event::DisplayMath(t) => self.lines(&format!("$${t}$$")),
         }
+    }
+    /// Text as it is written, on as many lines.
+    fn lines(&mut self, t: &str) {
+        self.mark.soft |= t.contains('\n') && self.cell.is_none();
+        self.text(&t.replace('\n', "\u{000b}"));
+    }
+    /// Emphasis or a link begins.
+    fn enter(&mut self, at: &Range<usize>, change: impl FnOnce(&mut Font)) {
+        self.begin(at);
+        self.depth += 1;
+        self.push_font(change);
     }
 }
 
@@ -602,23 +831,6 @@ fn attachment_folder(root: &Path, note_dir: &Path) -> PathBuf {
 
 /// Writes a page as Markdown. New pictures are saved as files in the vault.
 pub fn write_note(blocks: &[Block], note: &Note, root: &Path) -> Result<String> {
-    let mut out = String::new();
-    if let Some(front) = &note.front {
-        out.push_str("---\n");
-        out.push_str(front);
-        if !front.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("---\n");
-    }
-    let note_dir = note.path.parent().unwrap_or(root).to_path_buf();
-    let mut w = Writer {
-        out: String::new(),
-        root: root.to_path_buf(),
-        note_dir,
-        pictures: &note.pictures,
-        previous: Kind::None,
-    };
     let body = strip_title(blocks);
     // Pictures placed freely on the title lines stay, at the top.
     let mut placed = Paragraph::default();
@@ -627,18 +839,11 @@ pub fn write_note(blocks: &[Block], note: &Note, root: &Path) -> Result<String> 
             placed.extra.images.extend(p.extra.images.iter().filter(|p| p.at.is_some()).cloned());
         }
     }
-    if !placed.extra.images.is_empty() {
-        w.block(&Block::Para(placed))?;
+    if placed.extra.images.is_empty() {
+        return crate::note_text::write(body, note, root);
     }
-    for b in body {
-        w.block(b)?;
-    }
-    w.close_code();
-    out.push_str(w.out.trim_start_matches('\n'));
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    Ok(out)
+    let all: Vec<Block> = std::iter::once(Block::Para(placed)).chain(body.iter().cloned()).collect();
+    crate::note_text::write(&all, note, root)
 }
 
 /// The title line the importer adds is the file name, not part of the note.
@@ -656,291 +861,96 @@ fn strip_title(blocks: &[Block]) -> &[Block] {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Kind {
-    None,
-    Text,
-    List,
-    Code,
-    Quote,
+/// The text of a page's title line, when it has one.
+pub fn title_line(blocks: &[Block]) -> Option<String> {
+    match blocks.first() {
+        Some(Block::Para(p)) if strip_title(blocks).len() < blocks.len() => Some(text_of(p).trim().to_owned()),
+        _ => None,
+    }
 }
-
-struct Writer<'a> {
-    out: String,
-    root: PathBuf,
-    note_dir: PathBuf,
-    pictures: &'a HashMap<[u8; 16], String>,
-    previous: Kind,
-}
-
-impl Writer<'_> {
-    fn separate(&mut self, kind: Kind) {
-        let joined = matches!((self.previous, kind), (Kind::List, Kind::List) | (Kind::Code, Kind::Code) | (Kind::Quote, Kind::Quote));
-        if self.previous != Kind::None && !joined {
-            self.out.push('\n');
-        }
-        self.previous = kind;
-    }
-    fn block(&mut self, b: &Block) -> Result<()> {
-        match b {
-            Block::Table(t) => {
-                self.separate(Kind::Text);
-                self.table(t);
-            }
-            Block::Para(p) => self.paragraph(p)?,
-        }
-        Ok(())
-    }
-    /// A paragraph: its pictures, its text, then pictures placed after the text.
-    fn paragraph(&mut self, p: &Paragraph) -> Result<()> {
-        self.pictures_of(p, false)?;
-        self.paragraph_text(p)?;
-        self.pictures_of(p, true)
-    }
-    fn pictures_of(&mut self, p: &Paragraph, trailing: bool) -> Result<()> {
-        for (i, pic) in p.extra.images.iter().enumerate() {
-            if crate::layout::trails(p, i) != trailing {
-                continue;
-            }
-            let link = self.picture_link(pic)?;
-            self.separate(Kind::Text);
-            self.out.push_str(&link);
-            self.out.push('\n');
-        }
-        Ok(())
-    }
-    fn paragraph_text(&mut self, p: &Paragraph) -> Result<()> {
-        if let Some(t) = &p.extra.nested {
-            self.separate(Kind::Text);
-            self.table(t);
-        }
-        let text: String = p.runs.iter().map(|r| r.1.as_str()).collect();
-        if text.trim().is_empty() {
-            if p.layout.rule != 0 {
-                self.separate(Kind::Text);
-                self.out.push_str("---\n");
-            }
-            return Ok(());
-        }
-        let code = p.runs.iter().all(|(f, t)| f.face == CODE || t.trim().is_empty());
-        if code && p.layout.list == 0 {
-            if self.previous != Kind::Code {
-                self.separate(Kind::Code);
-                self.out.push_str("```\n");
-            }
-            self.out.push_str(&text.replace('\u{000b}', "\n"));
-            self.out.push('\n');
-            self.previous = Kind::Code;
-            return Ok(());
-        }
-        self.close_code();
-        if p.layout.list > 0 {
-            self.separate(Kind::List);
-            let depth = ((p.layout.left - 360).max(0) / 360) as usize;
-            self.out.push_str(&"    ".repeat(depth));
-            if p.layout.list == 1 {
-                self.out.push_str("- ");
-            } else {
-                self.out.push_str(&format!("{}. ", p.layout.list_start.max(1)));
-            }
-            let mut runs = p.runs.clone();
-            if let Some(first) = runs.iter_mut().find(|r| !r.1.is_empty()) {
-                for (shown, task) in [(TASK_DONE, "[x] "), (TASK_OPEN, "[ ] ")] {
-                    if let Some(rest) = first.1.strip_prefix(shown) {
-                        self.out.push_str(task);
-                        first.1 = rest.to_owned();
-                        break;
-                    }
-                }
-            }
-            self.inline(&runs, false);
-            self.out.push('\n');
-            return Ok(());
-        }
-        if p.layout.left > 0 {
-            self.separate(Kind::Quote);
-            let depth = (p.layout.left / QUOTE).max(1) as usize;
-            self.out.push_str(&"> ".repeat(depth));
-            self.inline(&p.runs, false);
-            self.out.push('\n');
-            return Ok(());
-        }
-        self.separate(Kind::Text);
-        if let Some(level) = heading(p) {
-            self.out.push_str(&"#".repeat(level));
-            self.out.push(' ');
-            self.inline(&p.runs, true);
-        } else {
-            self.inline(&p.runs, false);
-        }
-        self.out.push('\n');
-        Ok(())
-    }
-    fn close_code(&mut self) {
-        if self.previous == Kind::Code {
-            self.out.push_str("```\n");
-            self.previous = Kind::Text;
-        }
-    }
-    fn picture_link(&mut self, pic: &crate::layout::Picture) -> Result<String> {
-        self.close_code();
-        // A JPEG XL picture is saved as its original file.
-        let data = pic.stored();
-        let hash: [u8; 16] = md5::Md5::digest(data).into();
-        if let Some(link) = self.pictures.get(&hash) {
-            return Ok(link.clone());
-        }
-        // A new picture: save it, Obsidian style.
-        let ext = match () {
-            _ if pic.original.is_some() => "jxl",
-            _ if pic.data.starts_with(b"\x89PNG") => "png",
-            _ if pic.data.starts_with(&[0xFF, 0xD8]) => "jpg",
-            _ if pic.data.starts_with(b"GIF8") => "gif",
-            _ => "bmp",
-        };
-        let folder = attachment_folder(&self.root, &self.note_dir);
-        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        let stamp = timestamp();
-        let mut name = format!("Pasted image {stamp}.{ext}");
-        let mut n = 1;
-        while folder.join(&name).exists() {
-            if std::fs::read(folder.join(&name)).is_ok_and(|d| d == data) {
-                break;
-            }
-            n += 1;
-            name = format!("Pasted image {stamp} {n}.{ext}");
-        }
-        crate::files::write_bytes(&folder.join(&name), data)?;
-        Ok(format!("![[{name}]]"))
-    }
-    fn table(&mut self, t: &Table) {
-        self.close_code();
-        let columns = t.rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        for (i, row) in t.rows.iter().enumerate() {
-            self.out.push('|');
-            for c in 0..columns {
-                let mut cell = String::new();
-                if let Some(paragraphs) = row.get(c) {
-                    let mut parts = vec![];
-                    for p in paragraphs {
-                        let mut w = Writer {
-                            out: String::new(),
-                            root: self.root.clone(),
-                            note_dir: self.note_dir.clone(),
-                            pictures: self.pictures,
-                            previous: Kind::None,
-                        };
-                        // The header row's bold is the table's, not the text's.
-                        let runs: Vec<(Font, String)> = p
-                            .runs
-                            .iter()
-                            .map(|(f, t)| {
-                                let mut f = f.clone();
-                                if i == 0 {
-                                    f.effects &= !BOLD;
-                                }
-                                (f, t.clone())
-                            })
-                            .collect();
-                        w.inline(&runs, false);
-                        if !w.out.trim().is_empty() {
-                            parts.push(w.out.trim().replace('\n', "<br>"));
-                        }
-                    }
-                    cell = parts.join("<br>");
-                }
-                self.out.push(' ');
-                self.out.push_str(&cell.replace('|', "\\|"));
-                self.out.push_str(" |");
-            }
-            self.out.push('\n');
-            if i == 0 {
-                self.out.push('|');
-                for _ in 0..columns {
-                    self.out.push_str(" --- |");
-                }
-                self.out.push('\n');
-            }
-        }
-        self.previous = Kind::Text;
-    }
-    /// Text with Markdown emphasis, code, links and wiki links.
-    fn inline(&mut self, runs: &[(Font, String)], heading: bool) {
-        let mut i = 0;
-        while i < runs.len() {
-            let (f, t) = &runs[i];
-            if f.attachment.is_some() {
-                i += 1;
-                continue;
-            }
-            // Group runs with the same link.
-            if let Some(link) = &f.link {
-                let mut inner = String::new();
-                let mut j = i;
-                while j < runs.len() && runs[j].0.link.as_ref() == Some(link) {
-                    inner.push_str(&styled(&runs[j].0, &runs[j].1, heading));
-                    j += 1;
-                }
-                let label: String = runs[i..j].iter().map(|r| r.1.as_str()).collect();
-                if let Some(target) = link.strip_prefix("wiki:") {
-                    if label == target {
-                        self.out.push_str(&format!("[[{target}]]"));
-                    } else {
-                        self.out.push_str(&format!("[[{target}|{label}]]"));
-                    }
-                } else {
-                    self.out.push_str(&format!("[{inner}]({})", link.replace(' ', "%20").replace(')', "%29")));
-                }
-                i = j;
-                continue;
-            }
-            self.out.push_str(&styled(f, t, heading));
-            i += 1;
+/// Makes the title line a heading of the note, which saving doesn't leave
+/// out.
+pub fn title_to_heading(blocks: &mut [Block]) {
+    if let Some(Block::Para(p)) = blocks.first_mut() {
+        for (f, _) in &mut p.runs {
+            f.size = HEADINGS[0];
+            f.effects |= BOLD;
         }
     }
 }
-
-/// A run with its emphasis. Spaces stay outside the markers, which
-/// Markdown needs.
-fn styled(f: &Font, t: &str, heading: bool) -> String {
-    let t = t.replace('\u{000b}', "  \n");
-    if t.trim().is_empty() {
-        return t;
-    }
-    let lead = &t[..t.len() - t.trim_start().len()];
-    let trail = &t[t.trim_end().len()..];
-    let core = t.trim();
-    if f.face == CODE {
-        let ticks = if core.contains('`') { "``" } else { "`" };
-        return format!("{lead}{ticks}{core}{ticks}{trail}");
-    }
-    let mut s = escape(core);
-    if f.effects & STRIKE != 0 {
-        s = format!("~~{s}~~");
-    }
-    if f.effects & ITALIC != 0 {
-        s = format!("*{s}*");
-    }
-    if f.effects & BOLD != 0 && !heading {
-        s = format!("**{s}**");
-    }
-    format!("{lead}{s}{trail}")
+fn text_of(p: &Paragraph) -> String {
+    p.runs.iter().map(|r| r.1.as_str()).collect()
 }
-
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '<' | '>' | '#' | '|') {
-            out.push('\\');
+/// Whether a paragraph is (part of) a code block.
+pub fn is_code(p: &Paragraph) -> bool {
+    p.layout.list == 0
+        && p.extra.nested.is_none()
+        && !text_of(p).trim().is_empty()
+        && p.runs.iter().all(|(f, t)| f.attachment.is_none() && (f.face == CODE || t.trim().is_empty()))
+}
+pub fn hash(picture: &[u8]) -> [u8; 16] {
+    md5::Md5::digest(picture).into()
+}
+/// Saves a new picture in the vault, Obsidian style, and returns the embed
+/// for it.
+pub fn save_picture(pic: &crate::layout::Picture, note: &Note, root: &Path) -> Result<String> {
+    // A JPEG XL picture is saved as its original file.
+    let data = pic.stored();
+    let ext = match () {
+        _ if pic.original.is_some() => "jxl",
+        _ if pic.data.starts_with(b"\x89PNG") => "png",
+        _ if pic.data.starts_with(&[0xFF, 0xD8]) => "jpg",
+        _ if pic.data.starts_with(b"GIF8") => "gif",
+        _ => "bmp",
+    };
+    save_new(&format!("Pasted image {}", timestamp()), &format!(".{ext}"), data, note, root)
+}
+/// Saves an attached file in the vault under its name, and returns the embed
+/// for it. None for an embedded object that isn't a file.
+pub fn save_file(a: &Attachment, note: &Note, root: &Path) -> Result<Option<String>> {
+    let Some((name, data)) = crate::onenote_write::attached_file(a) else { return Ok(None) };
+    let name = safe_name(&name);
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_owned(), format!(".{ext}")),
+        _ => (name.clone(), String::new()),
+    };
+    save_new(&stem, &ext, &data, note, root).map(Some)
+}
+/// The same file again is the one there already; another one with its name
+/// gets a number.
+fn save_new(stem: &str, ext: &str, data: &[u8], note: &Note, root: &Path) -> Result<String> {
+    let folder = attachment_folder(root, note.path.parent().unwrap_or(root));
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let mut name = format!("{stem}{ext}");
+    let mut n = 1;
+    while folder.join(&name).exists() {
+        if std::fs::read(folder.join(&name)).is_ok_and(|d| d == data) {
+            return Ok(format!("![[{name}]]"));
         }
-        out.push(c);
+        n += 1;
+        name = format!("{stem} {n}{ext}");
     }
-    out
+    crate::files::write_bytes(&folder.join(&name), data)?;
+    Ok(format!("![[{name}]]"))
 }
 
+/// How long the embed is that `s` starts with: `![[note]]`, or a picture
+/// that isn't in the vault, `![text](address)`. The editor shows these as
+/// they are written.
+pub fn embed(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("![")?;
+    let end = match rest.strip_prefix('[') {
+        Some(name) => name.find("]]").filter(|&n| n > 0)? + 5,
+        None => {
+            let to = rest.find("](")? + 4;
+            to + s[to..].find(')')? + 1
+        }
+    };
+    (!s[2..end].contains("![")).then_some(end)
+}
 /// A heading level from a paragraph whose text is all bold at one of the
 /// heading sizes.
-fn heading(p: &Paragraph) -> Option<usize> {
+pub fn heading(p: &Paragraph) -> Option<usize> {
     let mut size = None;
     for (f, t) in &p.runs {
         if t.trim().is_empty() {
@@ -995,66 +1005,154 @@ pub fn safe_name(name: &str) -> String {
     if s.is_empty() { "Untitled".into() } else { s }
 }
 
-/// Moves renamed sections' folders and renamed pages' note files in the
-/// vault at `root`, so they match their tabs. `sections` are each section's
-/// full name and its pages' titles with their notes, whose paths follow.
-/// The vault's own folder is never renamed. Returns how many moved.
-pub fn apply_renames(root: &Path, sections: &mut [(String, Vec<(String, &mut Note)>)]) -> Result<usize> {
-    let mut moved = 0;
-    // Folders first, outer ones before inner ones, so each inner folder is
-    // found where its outer folder went.
-    let mut order: Vec<usize> = (0..sections.len()).collect();
-    order.sort_by_key(|&i| sections[i].0.matches(crate::tabs::SEPARATOR).count());
-    for i in order {
-        let Some(dir) = sections[i].1.first().and_then(|(_, n)| n.path.parent()).map(Path::to_path_buf) else {
-            continue;
-        };
-        if dir == root || !dir.starts_with(root) {
-            continue;
-        }
-        let want = safe_name(crate::tabs::short_name(&sections[i].0));
-        if dir.file_name().is_some_and(|n| n.to_string_lossy() == want) {
-            continue;
-        }
-        let target = dir.with_file_name(&want);
-        if target.exists() {
-            return Err(format!("{} already exists.", target.display()));
-        }
-        std::fs::rename(&dir, &target).map_err(|e| format!("{}: {e}", dir.display()))?;
-        moved += 1;
-        for (_, pages) in sections.iter_mut() {
-            for (_, note) in pages.iter_mut() {
-                if let Ok(rest) = note.path.strip_prefix(&dir) {
-                    note.path = target.join(rest);
-                }
-            }
-        }
-    }
-    for (_, pages) in sections.iter_mut() {
-        for (title, note) in pages.iter_mut() {
-            let want = format!("{}.md", safe_name(title));
-            if note.path.file_name().is_some_and(|n| n.to_string_lossy() == want) {
-                continue;
-            }
-            let target = note.path.with_file_name(&want);
-            if target.exists() {
-                return Err(format!("{} already exists.", target.display()));
-            }
-            // A new page's note is not written yet: it is only named anew.
-            if note.path.exists() {
-                std::fs::rename(&note.path, &target).map_err(|e| format!("{}: {e}", note.path.display()))?;
-                moved += 1;
-            }
-            note.path = target;
-        }
-    }
-    Ok(moved)
+/// A section of an open vault, to move its folder and files after its tabs.
+pub struct Tabs {
+    /// Its full name, and the one it had when its folder was read.
+    pub name: String,
+    pub was: String,
+    /// Its pages' titles with their notes.
+    pub pages: Vec<(String, Note)>,
 }
 
-/// Saves sections as a new vault in a folder named after `path`, which
-/// must not exist or be empty. Returns the vault's folder.
+/// Moves the folders and note files of renamed tabs in the vault at `root`,
+/// so they match their tabs; what wasn't renamed keeps its name as it is. The
+/// vault's own folder is never renamed. Returns each note's path now, and how
+/// many files and folders moved. Everything is checked first, and a move that
+/// fails takes the others back, so an error leaves the vault as it was.
+pub fn apply_renames(root: &Path, sections: &[Tabs]) -> Result<(Vec<Vec<PathBuf>>, usize)> {
+    let lower = |p: &Path| p.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+    // Folders with a new name, and files with one, by where they are now.
+    let mut folders: Vec<(PathBuf, String)> = vec![];
+    for s in sections {
+        let Some(dir) = s.pages.first().and_then(|(_, n)| n.path.parent()) else { continue };
+        let name = crate::tabs::short_name(&s.name);
+        if name == crate::tabs::short_name(&s.was) || dir == root || !dir.starts_with(root) {
+            continue;
+        }
+        let want = safe_name(name);
+        if dir.file_name().is_some_and(|n| n.to_string_lossy() != want) && !folders.iter().any(|f| f.0 == dir) {
+            folders.push((dir.to_path_buf(), want));
+        }
+    }
+    let mut files: Vec<(PathBuf, String)> = vec![];
+    // Notes that need a name of their own: renamed ones and new ones.
+    let mut named: Vec<(PathBuf, bool)> = vec![];
+    let mut names: Vec<Vec<String>> = vec![];
+    for s in sections {
+        let mut list = vec![];
+        for (title, note) in &s.pages {
+            let old = note.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let ext = note.path.extension().map_or_else(|| "md".into(), |e| e.to_string_lossy());
+            let want = if *title == note.title { old.clone() } else { format!("{}.{ext}", safe_name(title)) };
+            if want != old && !note.new && note.path.exists() {
+                files.push((note.path.clone(), want.clone()));
+            }
+            if want != old || note.new {
+                named.push((note.path.with_file_name(&want), note.new));
+            }
+            list.push(want);
+        }
+        names.push(list);
+    }
+    // Names that differ in case only are one file on Windows and macOS, and
+    // a vault is often shared with those.
+    let mut taken = std::collections::HashSet::new();
+    let folder_targets = folders.iter().map(|(d, n)| (d.with_file_name(n), false));
+    for (target, new) in folder_targets.chain(named) {
+        let parent = target.parent().unwrap_or(root).to_path_buf();
+        let name = lower(&target);
+        if !taken.insert((parent.clone(), name.clone())) {
+            return Err(format!("Two notes or folders would both be named \u{201c}{}\u{201d}. Rename one of them, then save again.", target.file_name().unwrap_or_default().to_string_lossy()));
+        }
+        // What is there already is in the way, unless it moves as well.
+        let there = |p: &Path| lower(p) == name && !files.iter().chain(&folders).any(|m| m.0 == p);
+        if std::fs::read_dir(&parent).into_iter().flatten().flatten().any(|e| there(&e.path())) {
+            let what = if new { "Give the new note" } else { "Choose" };
+            return Err(format!("{} already exists. {what} another name.", target.display()));
+        }
+    }
+    // Where a path goes when the folders above it have moved.
+    let moved_path = |path: &Path| -> PathBuf {
+        let (mut old, mut now) = (PathBuf::new(), PathBuf::new());
+        for part in path.components() {
+            old.push(part);
+            match folders.iter().find(|f| f.0 == old) {
+                Some((_, name)) => now.push(name),
+                None => now.push(part),
+            }
+        }
+        now
+    };
+    let parent_moved = |path: &Path| path.parent().map_or_else(PathBuf::new, moved_path);
+    // Outer folders first, so each inner one is found where that went.
+    let mut steps: Vec<Vec<(PathBuf, PathBuf)>> = vec![];
+    let mut depths: Vec<usize> = folders.iter().map(|f| f.0.components().count()).collect();
+    depths.sort();
+    depths.dedup();
+    for d in depths {
+        let level = folders.iter().filter(|f| f.0.components().count() == d);
+        steps.push(level.map(|(dir, name)| (parent_moved(dir).join(dir.file_name().unwrap_or_default()), parent_moved(dir).join(name))).collect());
+    }
+    steps.push(files.iter().map(|(file, name)| (parent_moved(file).join(file.file_name().unwrap_or_default()), parent_moved(file).join(name))).collect());
+    let mut done = vec![];
+    for step in steps {
+        if let Err(err) = move_all(step, &mut done) {
+            for (from, to) in done.iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(err);
+        }
+    }
+    let paths = sections
+        .iter()
+        .zip(names)
+        .map(|(s, names)| s.pages.iter().zip(names).map(|((_, n), name)| parent_moved(&n.path).join(name)).collect())
+        .collect();
+    Ok((paths, folders.len() + files.len()))
+}
+/// Moves files or folders of which some may take the names of others. Each
+/// move made goes into `done`.
+fn move_all(mut moves: Vec<(PathBuf, PathBuf)>, done: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut go = |from: &Path, to: &Path| -> Result<()> {
+        std::fs::rename(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+        done.push((from.to_path_buf(), to.to_path_buf()));
+        Ok(())
+    };
+    while !moves.is_empty() {
+        // One whose new name is free, or is its own in another case.
+        let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+        let free = moves.iter().position(|(from, to)| same(from, to) || !to.exists());
+        match free {
+            Some(i) => {
+                let (from, to) = moves.remove(i);
+                go(&from, &to)?;
+            }
+            // They trade names: one steps aside.
+            None => {
+                let aside = moves[0].0.with_file_name(format!(".wordpad-{}", uuid::Uuid::new_v4().simple()));
+                go(&moves[0].0, &aside)?;
+                moves[0].0 = aside;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How many embedded objects on these pages a vault can't hold: ones made by
+/// other programs, which aren't files.
+pub fn objects_left_out(sections: &[Section]) -> usize {
+    sections
+        .iter()
+        .flat_map(|s| &s.pages)
+        .flat_map(|p| crate::onenote::attached(&p.blocks))
+        .filter(|(_, a)| crate::onenote_write::attached_file(a).is_none())
+        .count()
+}
+
+/// Saves sections as a new vault in the folder `path`, which must not exist
+/// or be empty. Returns it.
 pub fn save_vault(path: &Path, sections: &[Section]) -> Result<PathBuf> {
-    let dir = crate::onenote_write::notebook_folder(path)?;
+    let dir = crate::onenote_write::new_folder(path.to_path_buf())?;
     std::fs::create_dir_all(dir.join(".obsidian")).map_err(|e| e.to_string())?;
     crate::files::write_bytes(
         &dir.join(".obsidian/app.json"),

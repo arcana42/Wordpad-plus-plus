@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod anchors;
 pub(crate) mod areas;
 pub(crate) mod dialogs;
 pub(crate) mod clip;

@@ -80,24 +80,17 @@ impl Picture {
             "image/jpeg"
         }
     }
-    /// What formats that keep JPEG XL pictures store: the original when
-    /// there is one, otherwise the picture as usual.
+    /// What a note stores: the JPEG XL original when there is one, otherwise
+    /// the picture as usual.
     pub fn stored(&self) -> &[u8] {
         self.original.as_deref().unwrap_or(&self.data)
     }
-    pub fn stored_ext(&self) -> &'static str {
-        if self.original.is_some() {
-            "jxl"
-        } else {
-            self.ext()
-        }
-    }
-    pub fn stored_mime(&self) -> &'static str {
-        if self.original.is_some() {
-            "image/jxl"
-        } else {
-            self.mime()
-        }
+    /// The files an ODT stores for it, each with its extension and type. A
+    /// JPEG XL original comes after the usual copy: LibreOffice shows the
+    /// first one, and nothing if it can't read that.
+    pub fn stored_as(&self) -> impl Iterator<Item = (&'static str, &'static str, &[u8])> {
+        let original = self.original.as_deref().map(|data| ("jxl", "image/jxl", data));
+        std::iter::once((self.ext(), self.mime(), &self.data[..])).chain(original)
     }
 }
 // Source pagination data is not text and must never show up in a table
@@ -965,15 +958,20 @@ impl Media {
         let mut media = Self::default();
         let mut total = 0;
         let mut seen = HashSet::new();
-        for node in docs
+        let mut images: Vec<Node> = docs
             .iter()
             .flat_map(|d| d.descendants())
             .filter(|n| n.has_tag_name((odt::DRAW, "image")))
-        {
+            .collect();
+        // A JPEG XL original is better than the copy beside it.
+        images.sort_by_key(|n| !package_path(*n).is_some_and(|p| p.ends_with(".jxl")));
+        for node in images {
             let Some(path) = package_path(node) else {
                 continue;
             };
-            if !seen.insert(path.clone()) {
+            // A frame can have its picture in several formats; one is enough.
+            let had = |n: Node| n.has_tag_name((odt::DRAW, "image")) && package_path(n).is_some_and(|p| media.files.contains_key(&p));
+            if node.parent().is_some_and(|f| f.children().any(|n| n != node && had(n))) || !seen.insert(path.clone()) {
                 continue;
             }
             if let Ok(file) = zip.by_name(&path) {

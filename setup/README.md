@@ -2,7 +2,7 @@
 
 Run Wordpad-plus-plus-0.8-installer.exe from a local folder. This is a self-contained Windows Forms wizard with an embedded per-user MSI. It needs Windows Installer and .NET Framework 4.8 on Windows 10 or 11 x64. It installs Wordpad++ for editing documents, Markdown files and OneNote notebooks.
 
-Choose a new or empty folder that your account can write to. By default Setup installs to %LOCALAPPDATA%\Programs\Wordpad++. The Start menu shortcut and both groups of file types are checked initially. The desktop shortcut is optional.
+Choose a new or empty folder that your account can write to. By default Setup installs to %LOCALAPPDATA%\Programs\Wordpad++. If an earlier version is installed, Setup offers its folder and updates it there. The Start menu shortcut and both groups of file types are checked initially. The desktop shortcut is optional.
 
 - Documents use the blue quill for .docx, .rtf and .odt. This option also lists Wordpad++ under **Open with** for every other file type, which opens as plain text when it is UTF-8 text (.log, .ini, .csv and so on).
 - OneNote files and Markdown notes use the purple quill for .one, .onepkg, .onetoc2 and .md.

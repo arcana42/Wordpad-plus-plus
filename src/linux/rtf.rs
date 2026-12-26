@@ -367,6 +367,9 @@ enum Dest {
     ListText,
     Numbering,
     ObjectData,
+    /// A shape, or a picture written as one.
+    Shape,
+    ShapeName,
     Skip,
 }
 
@@ -391,6 +394,11 @@ struct Reader<'a> {
     in_table: bool,
     out: Text,
     pict: (String, &'static str, i32, i32, i32, i32),
+    /// Its size on the page, in percent of what those say.
+    pict_scale: (i32, i32),
+    /// How many pictures the paragraph had before the shape being read.
+    shape: usize,
+    shape_name: String,
     field: String,
     field_depth: Option<usize>,
     link: Option<String>,
@@ -400,6 +408,19 @@ struct Reader<'a> {
     has_paper: bool,
     skip_chars: usize,
     object: Option<(usize, String)>,
+    /// The code page of text whose font has none of its own.
+    page: i32,
+    /// The code pages of the fonts in the font table, and the font that
+    /// text starts in.
+    font_pages: HashMap<i32, i32>,
+    first_font: i32,
+    /// Reads the bytes of the code page it is for; a character can take
+    /// several.
+    decoder: Option<(i32, encoding_rs::Decoder)>,
+    /// A character has begun and needs more bytes.
+    partial: bool,
+    /// A code page with text in it that can't be read.
+    unreadable: Option<i32>,
 }
 
 pub fn decode(data: &[u8]) -> Result<Text> {
@@ -433,6 +454,9 @@ pub fn decode(data: &[u8]) -> Result<Text> {
         in_table: false,
         out: vec![],
         pict: (String::new(), "", 0, 0, 0, 0),
+        pict_scale: (100, 100),
+        shape: 0,
+        shape_name: String::new(),
         field: String::new(),
         field_depth: None,
         link: None,
@@ -442,9 +466,19 @@ pub fn decode(data: &[u8]) -> Result<Text> {
         has_paper: false,
         skip_chars: 0,
         object: None,
+        page: 1252,
+        font_pages: HashMap::new(),
+        first_font: 0,
+        decoder: None,
+        partial: false,
+        unreadable: None,
     };
     r.state.font.size = 240;
     r.run()?;
+    if let Some(page) = r.unreadable {
+        // Saving it would keep the wrong text for good.
+        return Err(format!("This rich text file has text in code page {page}, which Wordpad++ can't read, so it wasn't opened. Save it as DOCX or ODT in the program it came from."));
+    }
     r.end_paragraph(true);
     r.flush_table();
     let mut out = std::mem::take(&mut r.out);
@@ -459,16 +493,58 @@ pub fn decode(data: &[u8]) -> Result<Text> {
     Ok(out)
 }
 
-fn cp1252(b: u8) -> char {
-    const HIGH: [u16; 32] = [
-        0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039,
-        0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-        0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
-    ];
-    match b {
-        0x80..=0x9f => char::from_u32(HIGH[(b - 0x80) as usize] as u32).unwrap_or('?'),
-        _ => b as char,
-    }
+/// How text in a Windows code page is encoded; None if it can't be read.
+fn encoding(page: i32) -> Option<&'static encoding_rs::Encoding> {
+    use encoding_rs::*;
+    Some(match page {
+        866 => IBM866,
+        874 => WINDOWS_874,
+        932 => SHIFT_JIS,
+        936 | 54936 => GB18030,
+        949 => EUC_KR,
+        950 => BIG5,
+        1250 => WINDOWS_1250,
+        1251 => WINDOWS_1251,
+        1252 => WINDOWS_1252,
+        1253 => WINDOWS_1253,
+        1254 => WINDOWS_1254,
+        1255 => WINDOWS_1255,
+        1256 => WINDOWS_1256,
+        1257 => WINDOWS_1257,
+        1258 => WINDOWS_1258,
+        10000 => MACINTOSH,
+        10007 => X_MAC_CYRILLIC,
+        20866 => KOI8_R,
+        21866 => KOI8_U,
+        65001 => UTF_8,
+        _ => return None,
+    })
+}
+/// The code page of a font's character set (\fcharset); None for one that
+/// says nothing about it.
+fn charset_page(charset: i32) -> Option<i32> {
+    Some(match charset {
+        // Symbol fonts number their own characters.
+        0 | 2 => 1252,
+        77 => 10000,
+        128 => 932,
+        129 => 949,
+        130 => 1361,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        254 => 437,
+        255 => 850,
+        _ => return None,
+    })
 }
 
 impl Reader<'_> {
@@ -476,6 +552,11 @@ impl Reader<'_> {
         let mut depth = 0usize;
         while self.pos < self.data.len() {
             let c = self.data[self.pos];
+            if matches!(c, b'{' | b'}') {
+                // What stands in for a \u character ends with its group.
+                self.skip_chars = 0;
+                self.end_partial();
+            }
             match c {
                 b'{' => {
                     self.pos += 1;
@@ -530,12 +611,14 @@ impl Reader<'_> {
                         .collect();
                     if layout::supported(&bytes) {
                         if let Ok(mut pic) = crate::pages::picture(bytes, false) {
+                            let scaled = |v: i32, by: i32| (v as i64 * by.max(1) as i64 / 100).clamp(60, 31000) as i32;
+                            let (x, y) = self.pict_scale;
                             if gw > 0 && gh > 0 {
-                                pic.width = gw.clamp(60, 31000);
-                                pic.height = gh.clamp(60, 31000);
+                                pic.width = scaled(gw, x);
+                                pic.height = scaled(gh, y);
                             } else if w > 0 && h > 0 {
-                                pic.width = (w * 15).clamp(60, 31000);
-                                pic.height = (h * 15).clamp(60, 31000);
+                                pic.width = scaled(w.saturating_mul(15), x);
+                                pic.height = scaled(h.saturating_mul(15), y);
                             }
                             self.para.extra.images.push(pic);
                         }
@@ -614,8 +697,58 @@ impl Reader<'_> {
             self.state = s;
         }
     }
+    /// Whether what is around the group being read shows in the document.
+    fn is_shown(&self) -> bool {
+        self.stack.last().is_some_and(|s| !s.skip && matches!(s.dest, Dest::Text | Dest::FieldResult | Dest::Shape))
+    }
+    /// The code page of the text being read: its font's, or the file's.
+    fn page_now(&self) -> i32 {
+        let font = match self.state.dest {
+            Dest::FontTable | Dest::FontName => self.font_id,
+            _ if self.state.face >= 0 => self.state.face,
+            _ => self.first_font,
+        };
+        self.font_pages.get(&font).copied().unwrap_or(self.page)
+    }
     fn byte(&mut self, c: u8) {
-        self.push_char(cp1252(c));
+        if c < 0x80 && !self.partial {
+            return self.push_char(c as char);
+        }
+        let page = self.page_now();
+        if self.decoder.as_ref().is_none_or(|d| d.0 != page) {
+            self.end_partial();
+            let Some(encoding) = encoding(page) else {
+                // The names of fonts and the like do no harm.
+                if matches!(self.state.dest, Dest::Text | Dest::FieldResult) && !self.state.skip {
+                    self.unreadable.get_or_insert(page);
+                }
+                return self.push_char('\u{fffd}');
+            };
+            self.decoder = Some((page, encoding.new_decoder_without_bom_handling()));
+        }
+        let mut out = String::with_capacity(16);
+        if let Some((_, d)) = &mut self.decoder {
+            let _ = d.decode_to_string(&[c], &mut out, false);
+        }
+        self.partial = out.is_empty();
+        for c in out.chars() {
+            self.push_char(c);
+        }
+    }
+    /// Text goes on in another way: a character that was not finished stays
+    /// unreadable.
+    fn end_partial(&mut self) {
+        if std::mem::take(&mut self.partial) {
+            self.decoder = None;
+            self.push_char('\u{fffd}');
+        }
+    }
+    /// Whether this character only stands in for a \u character before it,
+    /// for programs that don't read those.
+    fn stands_in(&mut self) -> bool {
+        let skip = self.skip_chars > 0;
+        self.skip_chars -= skip as usize;
+        skip
     }
     fn push_char(&mut self, c: char) {
         match self.state.dest {
@@ -654,7 +787,11 @@ impl Reader<'_> {
                 }
                 return;
             }
-            Dest::Skip | Dest::Numbering => return,
+            Dest::ShapeName => {
+                self.shape_name.push(c);
+                return;
+            }
+            Dest::Skip | Dest::Numbering | Dest::Shape => return,
         }
         if self.state.skip {
             return;
@@ -693,25 +830,21 @@ impl Reader<'_> {
         let Some(&c) = self.data.get(self.pos) else {
             return;
         };
+        if c != b'\'' {
+            self.end_partial();
+        }
         if !c.is_ascii_alphabetic() {
             self.pos += 1;
             match c {
-                b'\\' | b'{' | b'}' => {
-                    if self.skip_chars > 0 {
-                        self.skip_chars -= 1
-                    } else {
-                        self.push_char(c as char)
-                    }
-                }
+                b'\\' | b'{' | b'}' | b'~' | b'_' | b'-' if self.stands_in() => {}
+                b'\\' | b'{' | b'}' => self.push_char(c as char),
                 b'\'' => {
                     let hex = self.data.get(self.pos..self.pos + 2).unwrap_or(b"3f");
                     self.pos += 2;
                     let v = std::str::from_utf8(hex)
                         .ok()
                         .and_then(|h| u8::from_str_radix(h, 16).ok());
-                    if self.skip_chars > 0 {
-                        self.skip_chars -= 1;
-                    } else if let Some(v) = v {
+                    if let (false, Some(v)) = (self.stands_in(), v) {
                         self.byte(v);
                     }
                 }
@@ -732,11 +865,35 @@ impl Reader<'_> {
         let on = param != Some(0);
         if self.state.dest == Dest::Skip
             && !matches!(word.as_str(), "fldinst" | "pntext" | "pn" | "objdata")
+            && !(matches!(word.as_str(), "shppict" | "shpinst") && self.is_shown())
         {
+            return;
+        }
+        // Of a shape only its picture counts.
+        if self.state.dest == Dest::Shape && !matches!(word.as_str(), "sn" | "sv" | "pict") {
+            return;
+        }
+        // Words for one character can stand in for a \u character too.
+        let character = matches!(word.as_str(), "line" | "tab" | "emdash" | "endash" | "bullet" | "lquote" | "rquote" | "ldblquote" | "rdblquote" | "emspace" | "enspace" | "qmspace");
+        if character && self.stands_in() {
             return;
         }
         let f = &mut self.state.font;
         match word.as_str() {
+            "ansi" => self.page = 1252,
+            "mac" => self.page = 10000,
+            "pc" => self.page = 437,
+            "pca" => self.page = 850,
+            "ansicpg" if p > 0 => self.page = p,
+            "deff" => self.first_font = p,
+            "fcharset" => {
+                if let Some(page) = charset_page(p) {
+                    self.font_pages.entry(self.font_id).or_insert(page);
+                }
+            }
+            "cpg" if matches!(self.state.dest, Dest::FontTable | Dest::FontName) && p > 0 => {
+                self.font_pages.insert(self.font_id, p);
+            }
             "fonttbl" => self.state.dest = Dest::FontTable,
             "colortbl" => self.state.dest = Dest::Colors,
             "stylesheet" | "info" | "header" | "footer" | "headerl" | "headerr" | "headerf"
@@ -752,7 +909,19 @@ impl Reader<'_> {
             "objdata" => self.state.dest = Dest::ObjectData,
             // Paragraph numbering properties, as in {\*\pn\pnlvlblt ...}
             "pn" => self.state.dest = Dest::Numbering,
+            // A picture as Word and LibreOffice write it: marked for programs
+            // that know shapes, with another copy for those that don't.
+            "shppict" | "shpinst" => self.state.dest = Dest::Shape,
+            "shp" => self.shape = self.para.extra.images.len(),
+            "shprslt" if self.para.extra.images.len() > self.shape => self.state.dest = Dest::Skip,
+            // A shape's properties; the picture is the value of "pib".
+            "sn" if self.state.dest == Dest::Shape => {
+                self.state.dest = Dest::ShapeName;
+                self.shape_name.clear();
+            }
+            "sv" if self.state.dest == Dest::Shape && self.shape_name.trim() != "pib" => self.state.dest = Dest::Skip,
             "pict" => {
+                self.pict_scale = (100, 100);
                 self.state.dest = Dest::Picture;
                 self.pict = (String::new(), "", 0, 0, 0, 0);
             }
@@ -762,6 +931,8 @@ impl Reader<'_> {
             "pich" => self.pict.3 = p,
             "picwgoal" => self.pict.4 = p,
             "pichgoal" => self.pict.5 = p,
+            "picscalex" => self.pict_scale.0 = p,
+            "picscaley" => self.pict_scale.1 = p,
             "bin" => {
                 // Raw binary picture data: take the bytes as hex.
                 let n = (p.max(0) as usize).min(self.data.len() - self.pos);
@@ -792,8 +963,10 @@ impl Reader<'_> {
                     }
                     self.font_id = p;
                     self.state.dest = Dest::FontName;
-                } else if let Some(face) = self.fonts.get(&p) {
-                    f.face = face.clone();
+                } else {
+                    if let Some(face) = self.fonts.get(&p) {
+                        f.face = face.clone();
+                    }
                     self.state.face = p;
                 }
             }
@@ -821,6 +994,7 @@ impl Reader<'_> {
                     ..Font::default()
                 };
                 f.size = 240;
+                self.state.face = -1;
             }
             "cf" => f.color = self.colors.get(p as usize).copied().flatten(),
             "highlight" | "cb" | "chcbpat" => {

@@ -160,7 +160,7 @@ def build():
     call("DatabaseCommit",db)
     call("CloseHandle",db)
     digest = hashlib.sha256(Path(msi).read_bytes()).hexdigest()
-    Path("Identity.cs").write_text('static class Identity { public const string Product="'+product+'", Hash="'+digest+'"; }')
+    Path("Identity.cs").write_text('static class Identity { public const string Product="'+product+'", Upgrade="'+upgrade+'", Hash="'+digest+'"; }')
     csc = system/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(csc),"/nologo","/target:winexe","/platform:x64","/optimize+","/codepage:65001",
         "/out:Wordpad-plus-plus-0.8-installer.exe","/win32icon:"+str(icon),"/win32manifest:"+str(here/"Setup.manifest"),

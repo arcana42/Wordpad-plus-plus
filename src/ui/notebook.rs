@@ -62,6 +62,11 @@ impl App {
                 .flat_map(|s| &s.pages)
                 .any(NotePage::changed)
     }
+    /// Whether there is something to keep: unsaved changes, besides earlier
+    /// versions of pages that are only looked at.
+    pub unsafe fn has_edits(&self) -> bool {
+        self.renamed.get() || self.edit.get().dirty() || book::has_edits(&self.notebook.borrow())
+    }
     pub unsafe fn set_clean(&self) {
         self.renamed.set(false);
         self.rekeyed.set(false);
@@ -109,6 +114,7 @@ impl App {
         };
         first.editor = Some(e);
         first.view.floats = floats;
+        Self::lock_closed(e, list[focus.0].closed);
         self.reset_floats();
         let count = (list.len(), list.iter().map(|s| s.pages.len()).sum::<usize>());
         self.ribbon_snapshot.set(None);
@@ -176,11 +182,19 @@ impl App {
         let areas = onenote::take_areas(&mut doc);
         let mut objects = layout::Objects::default();
         objects.project(&mut doc)?;
-        let e = Editor::create(parent, Content::Document(doc))?;
+        let e = Editor::create(parent, Content::Document(doc.clone()))?;
         super::floats::attach(e);
+        super::anchors::follow(e, &doc);
         match super::areas::Area::load(parent, e.0, areas) {
             Ok(areas) => Ok((e, objects, floats, areas)),
             Err(err) => { DestroyWindow(e.0); Err(err) }
+        }
+    }
+    /// The page that stands in for a section with another password can't be
+    /// typed in: there is nowhere to save that.
+    unsafe fn lock_closed(e: Editor, closed: bool) {
+        if closed {
+            e.msg(EM_SETREADONLY, 1, 0);
         }
     }
     /// The versions of the page shown that its OneNote file holds.
@@ -193,12 +207,23 @@ impl App {
     pub unsafe fn show_page_version(&self, history: &onenote_write::History, version: &onenote_write::merge::PageVersion) {
         let shown = self.edit.get();
         if shown.dirty() {
-            if let Err(err) = self.save_notebook_here() {
-                self.message(&err, MB_ICONERROR);
+            if !self.save_notebook_asking(false) {
                 return;
             }
             self.set_clean();
+            self.autosave.stamp.set(autosave::stamp(self.path.borrow().as_deref()));
         }
+        let now = {
+            let (at, page) = (self.section.get(), self.notebook.borrow().get(self.section.get()).map_or(0, |s| s.current));
+            match self.capture_sections() {
+                Ok(mut now) if at < now.len() && page < now[at].pages.len() => now[at].pages.swap_remove(page),
+                Ok(_) => return,
+                Err(err) => {
+                    self.message(&err, MB_ICONERROR);
+                    return;
+                }
+            }
+        };
         let made = history.page(version).and_then(|p| Self::make_editor(self.hwnd, &p.blocks).map(|e| (p, e)));
         let (page, (e, objects, floats, areas)) = match made {
             Ok(v) => v,
@@ -221,13 +246,12 @@ impl App {
         if let Some(s) = self.notebook.borrow_mut().get_mut(self.section.get()) {
             let i = s.current;
             let p = &mut s.pages[i];
-            p.replace(page);
+            p.show_version(page, now);
             p.editor = Some(e);
             p.view.floats = floats;
         }
         DestroyWindow(self.edit.replace(e).0);
         self.ribbon_snapshot.set(None);
-        e.msg(EM_SETMODIFY, 1, 0);
         self.note.replace(format!("Page from {}. Save to keep it.", crate::history::page_row(version).0));
         SetTimer(self.hwnd, 3, 6000, None);
         self.layout();
@@ -371,6 +395,7 @@ impl App {
                     p.editor = Some(e);
                     p.view.objects = objects;
                     p.view.floats = floats;
+                    Self::lock_closed(e, sections[section].closed);
                 }
                 Err(err) => {
                     drop(sections);
@@ -594,9 +619,15 @@ impl App {
     /// and its name is asked for.
     pub unsafe fn add_page(&self, si: usize, after: Option<usize>, sub: bool) {
         let root = self.vault.borrow().clone();
+        let closed = self.notebook.borrow().get(si).is_some_and(|s| s.closed);
+        if closed {
+            self.message("This section has a different password and wasn't opened, so it can't take a new page.", MB_ICONINFORMATION);
+            return;
+        }
         let added = book::add_page(&mut self.notebook.borrow_mut(), si, after, sub, root.as_deref());
         let Some(at) = added else { return };
         self.renamed.set(true);
+        self.schedule_draft();
         self.show_page(si, at);
         // Ask for its name, over its tab or its row in the tree.
         let id = if self.toc_open.get() {
@@ -728,6 +759,7 @@ impl App {
             Renamed::Section | Renamed::Page(..) => {}
         }
         self.renamed.set(true);
+        self.schedule_draft();
         self.redraw();
         self.update();
     }
@@ -1152,7 +1184,10 @@ impl App {
     pub unsafe fn capture_notebook(&self, ext: &str) -> files::Result<Content> {
         let mut docs = vec![];
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
-            docs.push(self.page_blocks(p)?);
+            docs.push(match p.editor {
+                Some(e) if p.note.is_some() => self.page_edited(p, e)?,
+                _ => self.page_blocks(p)?,
+            });
         }
         let mut doc = onenote::combine(&docs);
         if matches!(ext, "docx" | "odt" | "pdf") {
@@ -1181,25 +1216,67 @@ impl App {
             let doc = Self::capture_editor(self.edit.get(), &self.objects.borrow())?;
             return Ok(onenote::one_page(&name, &name, doc));
         }
-        book::capture(&self.notebook.borrow(), |p, e| {
-            let Some(shown) = &p.view.shown else { return self.page_blocks(p) };
-            let mut read = p.blocks.clone();
-            super::floats::take_placed(&mut read);
-            let mut blocks = onenote::unedited(self.page_text(p, *e)?, shown, &read);
-            super::floats::give_placed(&mut blocks, &p.view.floats);
-            Ok(blocks)
-        })
+        book::capture(&self.notebook.borrow(), |p, e| self.page_edited(p, *e))
     }
-    /// Saves a OneNote notebook to the files it was opened from.
-    pub unsafe fn save_notebook_here(&self) -> files::Result<()> {
+    /// A page as it is now, with what wasn't changed as it was read.
+    unsafe fn page_edited(&self, p: &NotePage, e: Editor) -> files::Result<odt::Text> {
+        let Some(shown) = &p.view.shown else { return self.page_blocks(p) };
+        let mut read = p.blocks.clone();
+        super::floats::take_placed(&mut read);
+        let mut blocks = onenote::unedited(self.page_text(p, e)?, shown, &read, p.note.is_some());
+        super::floats::give_placed(&mut blocks, &p.view.floats);
+        Ok(blocks)
+    }
+    /// Saves a OneNote notebook to the files it was opened from, as the user
+    /// chose to: that also puts back the earlier versions of pages shown.
+    pub unsafe fn save_notebook_here(&self) -> Result<(), onenote_write::NotSaved> {
+        self.save_notebook(true)
+    }
+    /// Saves it; without `asked`, those pages stay as they are in the file.
+    pub unsafe fn save_notebook(&self, asked: bool) -> Result<(), onenote_write::NotSaved> {
         let Some(path) = self.path.borrow().clone() else { return Err("Choose a file for the notebook.".into()) };
         let now = self.capture_sections()?;
-        book::save_in_place(&mut self.notebook.borrow_mut(), now, &path, self.password.borrow().as_ref(), self.rekeyed.get())
+        book::save_in_place(&mut self.notebook.borrow_mut(), now, &path, self.password.borrow().as_ref(), self.rekeyed.get(), asked)
     }
-    /// Writes the vault's changed notes back to their files.
+    /// Saves it, and asks before a page takes the place of what another
+    /// window or program wrote. False if it wasn't saved.
+    pub unsafe fn save_notebook_asking(&self, asked: bool) -> bool {
+        loop {
+            match if asked { self.save_notebook_here() } else { self.save_notebook(false) } {
+                Ok(()) => return true,
+                Err(onenote_write::NotSaved::Changed(pages)) => {
+                    let why = onenote_write::NotSaved::Changed(pages.clone());
+                    let ask = format!("{why}\n\nReplace what it wrote with your version? The other version stays in File > Versions. To keep both files, choose No and use Save as.");
+                    if self.message(&ask, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES {
+                        return false;
+                    }
+                    book::accept_changed_pages(&mut self.notebook.borrow_mut(), &pages);
+                }
+                Err(err) => {
+                    self.message(&err.to_string(), MB_ICONERROR);
+                    return false;
+                }
+            }
+        }
+    }
+    /// Writes the vault's changed notes back to their files. Asks before it
+    /// replaces a note another program has changed.
     pub unsafe fn save_vault_notes(&self) -> bool {
         let Some(root) = self.vault.borrow().clone() else { return false };
-        let done = book::save_notes(&mut self.notebook.borrow_mut(), &root, |p, _| self.page_blocks(p));
+        let changed = book::notes_changed_elsewhere(&self.notebook.borrow());
+        if !changed.is_empty() {
+            let names: Vec<String> = changed.iter().take(5).map(|p| p.display().to_string()).collect();
+            let more = if changed.len() > 5 { format!("\nand {} more", changed.len() - 5) } else { String::new() };
+            let ask = format!("Another program has changed, moved or deleted these notes since you opened them:\n\n{}{more}\n\nWrite yours there? A copy of any other version goes to the History folder.", names.join("\n"));
+            if self.message(&ask, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES {
+                return false;
+            }
+            if !book::accept_changed_notes(&mut self.notebook.borrow_mut()) {
+                self.message("The other version could not be copied to the History folder, so nothing was saved.", MB_ICONERROR);
+                return false;
+            }
+        }
+        let done = book::save_notes(&mut self.notebook.borrow_mut(), &root, |p, e| self.page_edited(p, *e));
         let said = match done {
             Ok(said) => said,
             Err(err) => {
@@ -1219,7 +1296,7 @@ impl App {
         let shown = {
             let sections = self.notebook.borrow();
             let Some(p) = sections.get(self.section.get()).and_then(|s| s.pages.get(s.current)) else { return };
-            if p.view.shown.is_some() || p.note.is_some() {
+            if p.view.shown.is_some() {
                 return;
             }
             p.editor.and_then(|e| self.page_text(p, e).ok())
@@ -1240,7 +1317,7 @@ impl App {
     unsafe fn page_text(&self, p: &NotePage, e: Editor) -> files::Result<odt::Text> {
         let shown = e.0 == self.edit.get().0;
         let mut doc = if shown { Self::capture_editor(e, &self.objects.borrow())? } else { Self::capture_editor(e, &p.view.objects)? };
-        onenote::give_attached(&mut doc, &onenote::attached(&p.blocks));
+        super::anchors::give(e, &mut doc);
         self.capture_areas(e, &mut doc)?;
         Ok(doc)
     }

@@ -16,6 +16,7 @@ mod odt;
 mod onenote;
 mod onenote_write;
 mod note_tags;
+mod note_text;
 mod book;
 mod obsidian;
 mod tabs;

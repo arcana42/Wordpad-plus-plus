@@ -139,13 +139,19 @@ enum Outcome {
     Open(Content, Option<Vec<u8>>),
     Notebook(Vec<onenote::Section>),
     Vault(obsidian::Opened),
-    Saved { preserved: bool },
+    /// `kept`: the version history has what the file held before.
+    Saved { preserved: bool, kept: bool },
     ConfirmRebuild(Content),
+    /// Another program has written the file since it was opened: nothing was
+    /// saved yet.
+    Changed(Content, Option<Arc<preserve::Source>>),
 }
 struct Job {
     path: PathBuf,
     task: Task,
-    worker: JoinHandle<files::Result<Outcome>>,
+    /// With what the document's file was when it was read, or is now that it
+    /// is saved.
+    worker: JoinHandle<files::Result<(Outcome, autosave::Stamp)>>,
 }
 struct App {
     hwnd: HWND,
@@ -398,18 +404,21 @@ impl App {
         ofn.lStructSize = size_of::<OPENFILENAMEW>() as _;
         ofn.hwndOwner = self.hwnd;
         let filters="Word document (*.docx)\0*.docx\0OpenDocument Text (*.odt)\0*.odt\0Rich text (*.rtf)\0*.rtf\0Plain text (*.txt)\0*.txt\0";
-        // Any document can also be saved as OneNote files or an Obsidian
-        // vault (filters 5 to 8).
+        // Any document can also be saved as OneNote files (filters 5 to 7), a
+        // Markdown file as another, and a recovered vault as a vault (8).
+        let own = self.own_format().filter(|_| self.vault.borrow().is_none());
         let notebook = save && !pdf && self.in_notebook();
         let filter = wide(&if pdf {
             "PDF document (*.pdf)\0*.pdf\0".to_string()
         } else if save {
             let mut f = filters.to_string();
-            for (ext, name) in onenote_write::NOTEBOOK_FORMATS {
+            for (ext, name) in onenote_write::NOTEBOOK_FORMATS.into_iter().filter(|f| obsidian::not_saved_as(f.0, own).is_none()) {
                 let pattern = if ext == "vault" { "*.*".to_string() } else { format!("*.{ext}") };
                 f += &format!("{name}\0{pattern}\0");
             }
-            f += "Markdown (*.md)\0*.md\0";
+            if own == Some("md") {
+                f += "Markdown (*.md)\0*.md\0";
+            }
             f
         } else {
             format!(
@@ -423,16 +432,20 @@ impl App {
             // A recovered copy suggests the name of the file it came from.
             let recovered = self.path.borrow().is_none().then(|| self.autosave.recovered.borrow().clone()).flatten();
             if let Some(p) = self.path.borrow().as_ref().or(recovered.as_ref()) {
+                if !pdf && own.is_some() {
+                    ofn.nFilterIndex = 8;
+                }
                 if !pdf && recovered.is_none() {
-                    ofn.nFilterIndex = match extension(p).as_str() {
-                        _ if notebook && self.vault.borrow().is_some() => 8,
+                    let ext = onenote::format(p).filter(|_| notebook).map_or_else(|| extension(p), str::to_owned);
+                    ofn.nFilterIndex = match ext.as_str() {
+                        _ if self.vault.borrow().is_some() => 6,
                         "one" => 5,
                         "onetoc2" => 6,
                         "onepkg" => 7,
                         "odt" => 2,
                         "rtf" => 3,
                         "txt" => 4,
-                        "md" => 9,
+                        "md" => 8,
                         e if files::is_text(e) => 4,
                         _ => 1,
                     };
@@ -471,8 +484,8 @@ impl App {
                 5 => w!("one"),
                 6 => w!("onetoc2"),
                 7 => w!("onepkg"),
+                8 if own == Some("md") => w!("md"),
                 8 => null(),
-                9 => w!("md"),
                 _ => w!("docx"),
             }
         };
@@ -494,7 +507,7 @@ impl App {
         }
         let n = buf.iter().position(|v| *v == 0)?;
         let mut path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
-        if save && !pdf && ofn.nFilterIndex == 8 {
+        if save && !pdf && ofn.nFilterIndex == 8 && own == Some("vault") {
             // A vault is a folder: mark the choice for save_as.
             let mut name = path.into_os_string();
             name.push(".vault");
@@ -504,7 +517,7 @@ impl App {
             path.set_extension(if pdf {
                 "pdf"
             } else {
-                ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg", "vault", "md"]
+                ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg", "md"]
                     .get(ofn.nFilterIndex as usize - 1)
                     .copied()
                     .unwrap_or("docx")
@@ -517,6 +530,10 @@ impl App {
         }
         if save && (pdf != (extension(&path) == "pdf")) {
             self.message("Choose a matching file extension.", MB_ICONWARNING);
+            return None;
+        }
+        if let Some(why) = obsidian::not_saved_as(&extension(&path), own).filter(|_| save) {
+            self.message(why, MB_ICONWARNING);
             return None;
         }
         Some(path)
@@ -537,7 +554,11 @@ impl App {
             Task::Read(password) | Task::ReadVersion { password, .. } => password.clone(),
             _ => self.password.borrow().clone(),
         };
-        let worker = std::thread::spawn(move || match data {
+        // The document as it was when it was opened or last saved, when it is
+        // saved to its own file.
+        let own = matches!(task, Task::Write(_)) && self.path.borrow().as_ref() == Some(&path);
+        let was = own.then(|| self.autosave.stamp.get()).unwrap_or_default();
+        let work = move || match data {
             None => match onenote::open(&target, password.as_ref()) {
                 Some(notebook) => notebook.map(Outcome::Notebook),
                 // A vault folder, or a note inside one, opens the whole vault.
@@ -547,20 +568,30 @@ impl App {
                 },
             },
             Some(content) => {
+                if autosave::changed_since(&target, was) {
+                    return Ok(Outcome::Changed(content, source));
+                }
                 if let (Some(source), Content::Document(doc)) = (source, &content) {
                     if source.ext == extension(&target) {
                         let Some(bytes) = source.save(doc) else {
                             return Ok(Outcome::ConfirmRebuild(content));
                         };
-                        files::write_package(&target, &source.ext, &bytes, password.as_ref())?;
+                        let kept = files::write_package(&target, &source.ext, &bytes, password.as_ref(), was)?;
                         history::record_save(&target, password.as_ref());
-                        return Ok(Outcome::Saved { preserved: true });
+                        return Ok(Outcome::Saved { preserved: true, kept });
                     }
                 }
-                files::save_as(&target, &extension(&target), content, password.as_ref())?;
+                let kept = files::save_over(&target, &extension(&target), content, password.as_ref(), was)?;
                 history::record_save(&target, password.as_ref());
-                Ok(Outcome::Saved { preserved: false })
+                Ok(Outcome::Saved { preserved: false, kept })
             }
+        };
+        let file = path.clone();
+        let worker = std::thread::spawn(move || {
+            let before = autosave::stamp(Some(&file));
+            let done = work()?;
+            let now = if matches!(done, Outcome::Saved { .. }) { autosave::stamp(Some(&file)) } else { before };
+            Ok((done, now))
         });
         self.job.replace(Some(Job { task, path, worker }));
         EnableWindow(self.edit.get().0, 0);
@@ -583,10 +614,12 @@ impl App {
         EnableWindow(self.edit.get().0, 1);
         for a in self.page_areas(self.edit.get().0) { EnableWindow(a.editor.0, 1); }
         let mut then = None;
-        match worker
-            .join()
-            .unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()))
-        {
+        let done = worker.join().unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()));
+        let (done, stamp) = match done {
+            Ok((done, stamp)) => (Ok(done), stamp),
+            Err(err) => (Err(err), Default::default()),
+        };
+        match done {
             Err(err) if err == crypt::LOCKED || err == crypt::WRONG => {
                 // Ask for the password and try again, until it is canceled.
                 match task {
@@ -617,6 +650,9 @@ impl App {
                     }
                     Task::Read(password) => {
                         self.install(Some(path),content,bytes);
+                        if self.edit.get().0 != previous {
+                            self.autosave.stamp.set(stamp);
+                        }
                         password
                     }
                     _ => None,
@@ -638,8 +674,9 @@ impl App {
                     self.vault.replace(Some(root));
                 }
             }
-            Ok(Outcome::ConfirmRebuild(_)) if quiet => {
-                // Saving would simplify the document: keep the recovery copy.
+            Ok(Outcome::ConfirmRebuild(_) | Outcome::Changed(..)) if quiet => {
+                // Saving would simplify the document, or replace what another
+                // program wrote: keep the recovery copy.
                 if let Task::Write(Some(action)) = task {
                     self.stash_changes(action);
                     return;
@@ -651,16 +688,46 @@ impl App {
                     return;
                 }
             }
-            Ok(Outcome::Saved{preserved}) => match task {
+            Ok(Outcome::Changed(content, source)) => {
+                let (what, ask) = autosave::ask_about(&path);
+                if self.message(&format!("{what}\n\n{ask} To save it elsewhere, choose No and use Save as."), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES {
+                    self.autosave.stamp.set(autosave::stamp(Some(&path)));
+                    self.launch(path, task, Some(content), source);
+                    return;
+                }
+            }
+            Ok(Outcome::Saved { kept, .. }) if self.in_notebook() && matches!(task, Task::Write(_)) => {
+                // A notebook or vault was saved as one document. That is the
+                // document to go on with, so open it: its tabs belong to the
+                // files it came from.
+                self.recent.borrow_mut().remember(&path);
+                match task {
+                    Task::Write(Some(action)) => {
+                        self.set_clean();
+                        self.reset_draft(None);
+                        then = Some(action);
+                    }
+                    _ => {
+                        let password = self.password.borrow().clone();
+                        if !kept {
+                            self.message("Saved. The version history could not take the file that was there before.", MB_ICONWARNING);
+                        }
+                        return self.start(path, Task::Read(password), None);
+                    }
+                }
+            }
+            Ok(Outcome::Saved { preserved, kept }) => match task {
                 Task::Write(action) => {
                     self.recent.borrow_mut().remember(&path);
                     self.reset_draft(Some(&path));
+                    self.autosave.stamp.set(stamp);
                     self.path.replace(Some(path));
                     self.version.take();
                     if preserved{
                         self.note.replace("Saved with original layout".into());
                         SetTimer(self.hwnd,3,3000,None);
                     }else{self.source.take();}
+                    self.not_kept(kept);
                     self.set_clean();
                     then = action;
                 }
@@ -678,6 +745,24 @@ impl App {
             self.perform(action);
         }
     }
+    /// Says so when the version history could not take what a file held before
+    /// it was saved over.
+    unsafe fn not_kept(&self, kept: bool) {
+        if !kept {
+            self.note.replace("Saved. The file's previous version could not be kept in Versions.".into());
+            SetTimer(self.hwnd, 3, 6000, None);
+        }
+    }
+    /// "vault" or "md" for an Obsidian vault or a Markdown file, or a
+    /// recovered copy of one. They can be saved in any format, but nothing
+    /// else can be saved as one.
+    fn own_format(&self) -> Option<&'static str> {
+        if self.vault.borrow().is_some() {
+            return Some("vault");
+        }
+        let path = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone());
+        path.as_deref().and_then(obsidian::own_format)
+    }
     unsafe fn unlock_password(&self, path: &std::path::Path, why: &str) -> Option<Password> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         tools::password(self, false, &format!("{name}\n{why}"))
@@ -688,8 +773,12 @@ impl App {
         if self.password.borrow().is_some() {
             self.password.take();
             self.note.replace("Encryption is off. The next save has no password.".into());
+        } else if self.own_format().is_some() {
+            self.message("Obsidian vaults and Markdown files can't be encrypted. Use Save as to save it in another format first, such as DOCX, and encrypt that.", MB_ICONINFORMATION);
+            return;
         } else {
-            let kind = self.path.borrow().as_deref().map(|p| if self.vault.borrow().is_some() { "vault".into() } else { extension(p) }).filter(|e| !crypt::supports(e));
+            let notebook = self.in_notebook();
+            let kind = self.path.borrow().as_deref().map(extension).filter(|e| !notebook && !crypt::supports(e));
             let about = match &kind {
                 Some(ext) => format!("{}\n{}", crypt::refusal(ext), crypt::FORGET),
                 None => crypt::FORGET.into(),
@@ -808,7 +897,7 @@ impl App {
     unsafe fn save_as(&self, as_new: bool, pdf: bool, after: Option<Action>, format: Option<u32>) {
         let current = self.path.borrow().clone();
         // A vault saves its changed notes where they are.
-        if !as_new && !pdf && self.vault.borrow().is_some() && self.password.borrow().is_none() {
+        if !as_new && !pdf && self.vault.borrow().is_some() {
             if self.save_vault_notes() {
                 if let Some(a) = after {
                     self.perform(a);
@@ -817,15 +906,25 @@ impl App {
             return;
         }
         // A OneNote notebook saves to its own files.
-        if let Some(path) = current.as_deref().filter(|p| !as_new && !pdf && self.in_notebook() && onenote::is_path(p)) {
-            if let Err(err) = self.save_notebook_here() {
-                self.message(&err, MB_ICONERROR);
+        if let Some(path) = current.as_deref().filter(|_| !as_new && !pdf && self.in_notebook()) {
+            let path = path.to_owned();
+            if !self.quiet.get() {
+                if self.save_notebook_asking(true) {
+                    self.notebook_saved(path, after);
+                }
                 return;
             }
-            return self.notebook_saved(path.to_owned(), after);
+            return match (self.save_notebook(false), after) {
+                (Ok(()), after) => self.notebook_saved(path, after),
+                // Auto save doesn't ask. Its recovery copy has the changes,
+                // and the file stays as another window or program left it.
+                (Err(_), Some(action)) => self.stash_changes(action),
+                (Err(err), None) => {
+                    self.message(&err.to_string(), MB_ICONERROR);
+                }
+            };
         }
-        // Only a vault with a password gets here: it needs another format.
-        let Some(path) = (if as_new || pdf || current.is_none() || self.vault.borrow().is_some() {
+        let Some(path) = (if as_new || pdf || current.is_none() {
             self.dialog(true, pdf, format)
         } else {
             current.clone()
@@ -867,10 +966,19 @@ impl App {
     /// Saves the notebook as OneNote files or an Obsidian vault.
     unsafe fn save_notebook_to(&self, path: PathBuf, after: Option<Action>) {
         let ext = extension(&path);
-        let document = !self.in_notebook();
+        // One page made into a notebook, or a vault into OneNote files, which
+        // its notes don't belong to.
+        let document = !self.in_notebook() || self.vault.borrow().is_some();
         // A recovered copy goes on from the file it was made from.
         let from = self.path.borrow().clone().or_else(|| self.autosave.recovered.borrow().clone()).filter(|_| !document);
-        let written = self.capture_sections().and_then(|sections| {
+        let sections = self.capture_sections();
+        if let (true, Ok(sections)) = (ext == "vault", &sections) {
+            let left_out = obsidian::objects_left_out(sections);
+            if left_out > 0 && self.message(&format!("{} can't be saved in a vault and will be left out: a vault holds files, and these belong to another program. Save the vault without them?", if left_out == 1 { "An embedded object".into() } else { format!("{left_out} embedded objects") }), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES {
+                return;
+            }
+        }
+        let written = sections.and_then(|sections| {
             let target = if ext == "vault" { path.with_extension("") } else { path.clone() };
             onenote_write::save_copy(&target, &ext, &sections, from.as_deref(), self.password.borrow().as_ref())
         });
@@ -890,8 +998,7 @@ impl App {
             self.start(opened, Task::Read(self.password.borrow().clone()), None);
             return;
         }
-        crate::book::saved(&mut self.notebook.borrow_mut());
-        self.notebook.borrow_mut().iter_mut().for_each(|s| s.closed = false);
+        crate::book::saved_as(&mut self.notebook.borrow_mut(), &opened, self.password.borrow().as_ref());
         self.notebook_saved(opened, after);
     }
     unsafe fn notebook_saved(&self, path: PathBuf, after: Option<Action>) {
@@ -922,9 +1029,13 @@ impl App {
     /// Auto save keeps changes before New, Open or Close without asking. A
     /// document with a file is saved to it, and the file's previous contents
     /// stay in its version history. One that can't be saved without a
-    /// question (untitled, an earlier version, or RTF that would
-    /// lose layout) keeps its recovery copy, which opens again next time.
+    /// question (untitled, an earlier version, RTF that would lose layout, or
+    /// a file another program has changed) keeps its recovery copy, which opens again next time.
     unsafe fn keep_changes(&self, action: Action) {
+        // An earlier version of a page that was only looked at goes.
+        if self.in_notebook() && !self.has_edits() {
+            return self.perform(action);
+        }
         if self.saves_quietly() {
             self.quiet.set(true);
             self.save(false, false, Some(action));
@@ -938,6 +1049,10 @@ impl App {
     unsafe fn saves_quietly(&self) -> bool {
         let Some(path) = self.path.borrow().clone() else { return false };
         let objects = self.objects.borrow();
+        if self.in_notebook() {
+            let list = self.notebook.borrow();
+            return !crate::book::edits_version(&list) && (self.vault.borrow().is_none() || crate::book::notes_changed_elsewhere(&list).is_empty());
+        }
         self.version.borrow().is_none()
             && (self.password.borrow().is_none() || crypt::supports(&extension(&path)))
             && !(extension(&path) == "rtf" && (objects.margins.is_some() || !objects.entries.is_empty()))
@@ -997,7 +1112,7 @@ impl App {
                 self.start(version.file.clone(), Task::ReadVersion { doc, version, password: self.password.borrow().clone() }, None);
             }
             Action::Close => {
-                if !self.dirty() {
+                if !self.has_edits() {
                     self.reset_draft(None);
                 }
                 DestroyWindow(self.hwnd);
@@ -1321,6 +1436,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             if let Some(a) = app.area(l as HWND) {
                 match (w >> 16) as u32 {
                     EN_CHANGE => {
+                        ui::anchors::changed(a.editor);
                         SendMessageW(a.page, EM_SETMODIFY, 1, 0);
                         app.position_areas(false);
                         app.schedule_draft();
@@ -1345,6 +1461,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             }
             if l as HWND == app.edit.get().0 && (w >> 16) as u32 == EN_CHANGE {
                 app.text_changed();
+                ui::anchors::changed(app.edit.get());
                 app.schedule_draft();
                 SetTimer(h, 2, 180, None);
             }

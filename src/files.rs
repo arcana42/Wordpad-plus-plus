@@ -4,7 +4,7 @@ use std::{
     io::{self, Cursor, Read, Write},
     path::Path,
 };
-use crate::crypt::Password;
+use crate::{crypt::Password, drafts::Stamp};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
@@ -125,10 +125,13 @@ pub(crate) fn decode(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8
 }
 
 /// Saves `content` in format `ext`, whatever the file is called, encrypted
-/// when there is a password.
-pub fn save_as(path: &Path, ext: &str, content: Content, password: Option<&Password>) -> Result<()> {
+/// when there is a password. Returns whether the version history has what the
+/// file held before.
+/// Nothing is written if another program has changed the file since it was
+/// `was`.
+pub fn save_over(path: &Path, ext: &str, content: Content, password: Option<&Password>, was: Stamp) -> Result<bool> {
     let bytes = match (ext, content) {
-        ("pdf", Content::Document(doc)) => return write_bytes(path, &crate::pdf::encode(&doc, password)?),
+        ("pdf", Content::Document(doc)) => return write_bytes(path, &crate::pdf::encode(&doc, password)?).map(|_| true),
         ("odt" | "docx", Content::Document(doc)) => {
             let data = if ext == "odt" { crate::odt::encode(&doc) } else { crate::docx::encode(&doc) }?;
             validate_package(&data, ext, true)?;
@@ -138,25 +141,45 @@ pub fn save_as(path: &Path, ext: &str, content: Content, password: Option<&Passw
         (e, Content::Plain(text)) if is_text(e) => text.into_bytes(),
         _ => return Err("Unsupported file extension.".into()),
     };
-    write_locked(path, ext, &bytes, password)
+    write_locked(path, ext, &bytes, password, was)
 }
-/// Writes a finished package of format `ext`.
-pub fn write_package(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>) -> Result<()> {
+/// Writes a finished package of format `ext`, and returns what `save_over` does.
+pub fn write_package(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>, was: Stamp) -> Result<bool> {
     validate_package(bytes, ext, false)?;
-    write_locked(path, ext, bytes, password)
+    write_locked(path, ext, bytes, password, was)
 }
-fn write_locked(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>) -> Result<()> {
-    match password {
-        // Refuses formats that can't be encrypted, so nothing is ever
-        // written readable by mistake.
-        Some(password) => write_bytes(path, &crate::crypt::lock(bytes, ext, password)?),
-        None => write_bytes(path, bytes),
+fn write_locked(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>, was: Stamp) -> Result<bool> {
+    // Refuses formats that can't be encrypted, so nothing is ever written
+    // readable by mistake.
+    let locked = password.map(|p| crate::crypt::lock(bytes, ext, p)).transpose()?;
+    let kept = crate::history::keep_before(path);
+    // It was the same when saving began, which can be a while ago.
+    if crate::drafts::changed_since(path, was) {
+        return Err(CHANGED.into());
     }
+    write_bytes(path, locked.as_deref().unwrap_or(bytes))?;
+    Ok(kept)
 }
+const CHANGED: &str = "Another program changed the file while it was being saved, so nothing was written. Save again to choose what to keep.";
+/// Whether a file can't be replaced only because another window or program has
+/// it open. Windows says "access denied" for that, and also for a file that is
+/// read-only, which waiting doesn't help.
+fn in_use(path: &Path, err: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    cfg!(windows)
+        && matches!(err.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
+        && fs::metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
+}
+/// Replaces a file. One that another window or program is reading is waited
+/// for, up to two seconds.
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if bytes.len() as u64 > LIMIT {
         return Err("This document exceeds the 64 MiB editor limit.".into());
     }
+    let written = || fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
+    let was = written();
     // Keep the original intact until the replacement is ready on the same volume.
     let write = || -> io::Result<()> {
         let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
@@ -170,7 +193,18 @@ pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         }
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
+        for wait in 0.. {
+            match tmp.persist(path) {
+                Ok(_) => break,
+                Err(e) if wait < 80 && in_use(path, &e.error) => tmp = e.file,
+                Err(e) => return Err(e.error),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            // The other program can have been writing it.
+            if written() != was {
+                return Err(io::Error::other(CHANGED));
+            }
+        }
         Ok(())
     };
     write().map_err(|e| e.to_string())

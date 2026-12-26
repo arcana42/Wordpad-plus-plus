@@ -17,8 +17,8 @@ use crate::crypt::{Note, Password};
 use crate::files::Result;
 use crate::note_tags;
 use crate::odt::{Block, Font, Paragraph, Table};
-use crate::onenote::{Page, Section};
-pub use merge::{History, SectionFile, Sources};
+use crate::onenote::{Page, Section, Seen};
+pub use merge::{History, SectionFile, SeenPages, Sources};
 
 // ----- Revision store ---------------------------------------------------------
 
@@ -1785,6 +1785,49 @@ fn section_paths(names: &[&str]) -> Vec<(Vec<String>, String)> {
         .collect()
 }
 
+/// Where in a notebook's folder a section is.
+fn path_in(dir: &Path, (groups, file): &(Vec<String>, String)) -> std::path::PathBuf {
+    groups.iter().fold(dir.to_path_buf(), |d, g| d.join(g)).join(file)
+}
+
+/// Why a notebook wasn't saved.
+#[derive(Debug)]
+pub enum NotSaved {
+    /// Another window or program has changed these pages too since they were
+    /// read, so writing them would replace what it wrote.
+    Changed(Vec<ChangedPage>),
+    Failed(String),
+}
+#[derive(Debug, Clone)]
+pub struct ChangedPage {
+    pub id: Guid,
+    pub title: String,
+    /// What the file says for it now.
+    pub now: Option<Seen>,
+}
+impl From<String> for NotSaved {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+impl From<&str> for NotSaved {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.into())
+    }
+}
+impl std::fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Failed(why) => f.write_str(why),
+            Self::Changed(pages) => {
+                let names: Vec<String> = pages.iter().take(5).map(|p| format!("\u{201c}{}\u{201d}", p.title)).collect();
+                let more = if pages.len() > 5 { format!(" and {} more", pages.len() - 5) } else { String::new() };
+                write!(f, "Another window or program has changed {}{more} since you opened the notebook.", names.join(", "))
+            }
+        }
+    }
+}
+
 /// A section of an open notebook, to save where it is.
 pub struct Kept {
     pub section: Section,
@@ -1794,6 +1837,26 @@ pub struct Kept {
     pub known: Vec<Guid>,
     /// It has another password, so it wasn't opened: its file stays as it is.
     pub closed: bool,
+}
+/// A package's sections as `list` has them, with those another program added
+/// to its file since it was opened, and the pages it had then.
+fn with_added(path: &Path, mut list: Vec<Section>, sections: &[Kept], unread: bool, sources: &Sources, password: Option<&Password>) -> Result<(Vec<Section>, Vec<Guid>)> {
+    let known: Vec<Guid> = sections.iter().flat_map(|s| s.known.iter().copied()).collect();
+    let ours: std::collections::HashSet<Guid> = known.iter().copied().chain(list.iter().flat_map(page_ids)).collect();
+    if unread || sources.has_others(&ours) {
+        let now = crate::onenote::open(path, password).unwrap_or_else(|| Err("The package can no longer be read.".into()))?;
+        for s in now {
+            let ids = page_ids(&s);
+            let new = if ids.is_empty() { !sections.iter().any(|k| k.was == s.name) } else { !ids.iter().any(|id| ours.contains(id)) };
+            if new && crate::onenote::is_closed(&s) {
+                return Err("Another program added a section with a different password to this package, so saving would lose it. Use Save as to save a copy.".into());
+            }
+            if new {
+                list.push(s);
+            }
+        }
+    }
+    Ok((list, known))
 }
 /// The pages of a section that have a place in its file.
 pub fn page_ids(section: &Section) -> Vec<Guid> {
@@ -1808,45 +1871,85 @@ impl Kept {
 /// A section's file with its changes. What Wordpad++ doesn't show stays,
 /// and a page that changed keeps what it was as a version. Files that can't
 /// be changed that way are written anew.
-fn changed_file(sources: &Sources, section: &Section, known: Option<&[Guid]>, password: Option<&Password>) -> Result<Vec<u8>> {
-    match sources.section(section, known, password) {
-        Ok(data) => Ok(data),
-        Err(_) => Ok(section_file(section, password)?.0),
+fn changed_file(sources: &Sources, section: &Section, known: Option<&[Guid]>, password: Option<&Password>) -> std::result::Result<Vec<u8>, NotSaved> {
+    let (data, all) = match sources.section(section, known, password) {
+        Ok(data) => (data, false),
+        Err(NotSaved::Changed(pages)) => return Err(NotSaved::Changed(pages)),
+        Err(NotSaved::Failed(_)) => {
+            if known.is_some_and(|k| !sources.as_read(section, k)) {
+                return Err(format!("The section \u{201c}{}\u{201d} was changed by another program, in a way that Wordpad++ can't add your changes to without losing the others. Nothing was saved. Use Save as to save a copy.", section.name).into());
+            }
+            (section_file(section, password)?.0, true)
+        }
+    };
+    if known.is_some() {
+        sources.wrote(&data, section, all, password);
     }
+    Ok(data)
 }
 
 /// Saves an open notebook to the files it came from. In a notebook folder
 /// only the sections with changes are written, or `all` of them when the
 /// password changed. A section keeps its identity in the notebook, and what
-/// its file held before goes to the History folder.
-pub fn save_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all: bool) -> Result<()> {
+/// its file held before goes to the History folder. Returns what the pages
+/// written say in their files now.
+pub fn write_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all: bool) -> std::result::Result<Vec<(Guid, Option<Seen>)>, NotSaved> {
+    let _turn = crate::drafts::turn(path);
+    // A file that another program writes while this is made is merged again.
+    for _ in 0..5 {
+        if let Some(written) = try_in_place(path, sections, password, all)? {
+            return Ok(written);
+        }
+    }
+    Err("Another program keeps changing the notebook, so it wasn't saved. Try again in a moment, or use Save as.".into())
+}
+/// None when a file was changed in the meantime: nothing was written.
+fn try_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all: bool) -> std::result::Result<Option<Vec<(Guid, Option<Seen>)>>, NotSaved> {
     // Nothing to save: leave the files alone.
     if !all && sections.iter().all(|s| !s.changed() && s.was == s.section.name) && path.exists() {
-        return Ok(());
+        return Ok(Some(vec![]));
     }
-    let ext = crate::files::extension(path);
+    // A section that wasn't opened has nothing that could be changed.
+    if let Some(s) = sections.iter().find(|s| s.closed && s.changed()) {
+        return Err(format!("The section \u{201c}{}\u{201d} has a different password and wasn't opened, so changes to it can't be saved. Nothing was saved.", s.section.name).into());
+    }
+    // The file's own format, whatever its name ends with.
+    let ext = crate::onenote::format(path)
+        .ok_or_else(|| format!("{} is no longer a OneNote file, so the notebook can't be saved there. Use Save as to save it.", path.display()))?;
     if ext != "onetoc2" {
         if sections.iter().any(|s| s.closed) {
             return Err("A section of this package has a different password and wasn't opened, so saving would lose it. Use Save as to save the others.".into());
         }
         let list: Vec<Section> = sections.iter().map(|s| s.section.clone()).collect();
-        let sources = Sources::of(path, password);
+        let before = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{} is no longer there: it was moved or deleted. Use Save as to save the notebook.", path.display()).into());
+            }
+            Err(e) => return Err(format!("{} could not be read, so the notebook can't be saved there. Use Save as to save a copy.\n\n{e}", path.display()).into()),
+        };
         if ext == "onepkg" {
-            return replace(path, &cabinet(&list, Some(&sources), password, cab::CompressionType::MsZip)?, password);
+            let files = crate::onenote::sections_in(&before).unwrap_or_default();
+            let count = files.len();
+            let sources = Sources::read(files, password);
+            let (list, known) = with_added(path, list, sections, sources.len() < count, &sources, password)?;
+            let data = cabinet(&list, Some((&sources, Some(&known))), password, cab::CompressionType::MsZip)?;
+            return Ok(replace(&[(path.to_path_buf(), before, data)], password)?.then(|| sources.written()));
         }
+        let sources = Sources::read(vec![before.clone()], password);
         let known: Vec<Guid> = sections.iter().flat_map(|s| s.known.iter().copied()).collect();
         let mut data = changed_file(&sources, &merged(path, &list), Some(&known), password)?;
-        if let Ok(old) = std::fs::read(path) {
-            keep_identity(&mut data, &old);
-        }
-        return replace(path, &data, password);
+        keep_identity(&mut data, &before);
+        return Ok(replace(&[(path.to_path_buf(), before, data)], password)?.then(|| sources.written()));
     }
     let dir = path.parent().ok_or("The notebook's folder is missing.")?;
-    let at = |(groups, file): &(Vec<String>, String)| groups.iter().fold(dir.to_path_buf(), |d, g| d.join(g)).join(file);
+    let at = |p: &(Vec<String>, String)| path_in(dir, p);
     let old = section_paths(&sections.iter().map(|s| s.was.as_str()).collect::<Vec<_>>());
     let new = section_paths(&sections.iter().map(|s| s.section.name.as_str()).collect::<Vec<_>>());
     // Make everything first, so a failure leaves the notebook as it was.
     let mut writes = vec![];
+    let mut written = vec![];
+    let mut changed = vec![];
     for (i, s) in sections.iter().enumerate() {
         let (from, to) = (at(&old[i]), at(&new[i]));
         let rewrite = !s.closed && (s.changed() || all);
@@ -1856,34 +1959,50 @@ pub fn save_in_place(path: &Path, sections: &[Kept], password: Option<&Password>
         let before = std::fs::read(&from)
             .map_err(|e| format!("The section \"{}\" could not be read from the notebook's folder, so it can't be saved there. Use Save as to save a copy.\n\n{e}", s.was))?;
         let mut data = if rewrite {
-            let source = SectionFile::read(before.clone(), password).ok();
-            changed_file(&Sources::new(source.into_iter().collect()), &s.section, Some(&s.known), password)?
+            let sources = Sources::read(vec![before.clone()], password);
+            match changed_file(&sources, &s.section, Some(&s.known), password) {
+                Ok(data) => {
+                    written.extend(sources.written());
+                    data
+                }
+                // Tell about those of every section at once.
+                Err(NotSaved::Changed(pages)) => {
+                    changed.extend(pages);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             before.clone()
         };
         keep_identity(&mut data, &before);
         if from != to {
             if to.exists() && !old.iter().any(|o| at(o) == to) && !same_file_name(&from, &to) {
-                return Err(format!("The notebook already has a file named \"{}\". Choose another name for the section.", new[i].1));
+                return Err(format!("The notebook already has a file named \"{}\". Choose another name for the section.", new[i].1).into());
             }
             data[NAME_CRC].copy_from_slice(&name_crc(&new[i].1).to_le_bytes());
         }
-        writes.push((from, to, data));
+        writes.push((from, to, before, data));
     }
-    let renamed = writes.iter().any(|w| w.0 != w.1);
-    for (from, to, data) in &writes {
-        if from == to {
-            replace(to, data, password)?;
-        } else {
-            crate::history::keep_copy(from, password);
-            if let Some(folder) = to.parent() {
-                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-            }
-            crate::files::write_bytes(to, data)?;
+    if !changed.is_empty() {
+        return Err(NotSaved::Changed(changed));
+    }
+    let (kept, moved): (Vec<_>, Vec<_>) = writes.iter().cloned().partition(|w| w.0 == w.1);
+    let renamed = !moved.is_empty();
+    for (from, ..) in &moved {
+        crate::history::keep_copy(from, password);
+    }
+    if moved.iter().any(|w| !is_still(&w.0, &w.2)) || !replace(&kept.into_iter().map(|w| (w.1, w.2, w.3)).collect::<Vec<_>>(), password)? {
+        return Ok(None);
+    }
+    for (_, to, _, data) in &moved {
+        if let Some(folder) = to.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         }
+        crate::files::write_bytes(to, data)?;
     }
     if renamed {
-        for (from, to, _) in writes.iter().filter(|w| w.0 != w.1) {
+        for (from, to, ..) in &moved {
             if same_file_name(from, to) {
                 let _ = std::fs::rename(from, to);
             } else if !new.iter().any(|n| at(n) == *from) {
@@ -1900,26 +2019,43 @@ pub fn save_in_place(path: &Path, sections: &[Kept], password: Option<&Password>
         let list: Vec<_> = new.iter().zip(sections).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.section.color)).collect();
         write_contents(dir, Some(path), &list, None)?;
     }
-    Ok(())
+    Ok(Some(written))
 }
 /// Whether every one of these sections has its file in the notebook at
 /// `path`, so `save_in_place` can save them there.
 pub fn fits(path: &Path, sections: &[Section]) -> bool {
     let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
-    crate::files::extension(path) != "onetoc2"
+    crate::onenote::format(path) != Some("onetoc2")
         || path.parent().is_some_and(|dir| {
-            section_paths(&names).iter().all(|(groups, file)| groups.iter().fold(dir.to_path_buf(), |d, g| d.join(g)).join(file).is_file())
+            section_paths(&names).iter().all(|p| path_in(dir, p).is_file())
         })
 }
 /// Names that differ in case only are one file on Windows and macOS.
 fn same_file_name(a: &Path, b: &Path) -> bool {
     !cfg!(all(unix, not(target_os = "macos"))) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
-/// Writes a file, keeping a copy of what it held.
-fn replace(path: &Path, data: &[u8], password: Option<&Password>) -> Result<()> {
-    crate::history::keep_copy(path, password);
-    crate::files::write_bytes(path, data)
-        .map_err(|e| format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display()))
+/// Whether a file still holds this.
+fn is_still(path: &Path, data: &[u8]) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == data.len() as u64) && std::fs::read(path).is_ok_and(|b| b == data)
+}
+/// Writes files, keeping a copy of what each held: its path, that, and its
+/// new contents. False, with nothing written, if one holds something else.
+fn replace(files: &[(std::path::PathBuf, Vec<u8>, Vec<u8>)], password: Option<&Password>) -> Result<bool> {
+    for (path, ..) in files {
+        crate::history::keep_copy(path, password);
+    }
+    // Looked at again right before writing.
+    if files.iter().any(|(path, before, _)| !is_still(path, before)) {
+        return Ok(false);
+    }
+    for (i, (path, before, data)) in files.iter().enumerate() {
+        let done = crate::files::write_bytes(path, data);
+        if done.is_err() && i == 0 && !is_still(path, before) {
+            return Ok(false);
+        }
+        done.map_err(|e| format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display()))?;
+    }
+    Ok(true)
 }
 const FILE_GUID: std::ops::Range<usize> = 16..32;
 /// The table of contents a section belongs to, then its name's checksum.
@@ -1964,11 +2100,13 @@ fn write_contents(dir: &Path, own: Option<&Path>, list: &[(&[String], &str, Opti
     Ok(())
 }
 
+type Basis<'a> = (&'a Sources, Option<&'a [Guid]>);
 /// The files of a notebook: relative path and contents. Sections named
 /// "Group › Section" go in group folders, each with its own table of
-/// contents, as OneNote keeps them.
-fn notebook_files(sections: &[Section], sources: Option<&Sources>, password: Option<&Password>) -> Result<Vec<(String, Vec<u8>)>> {
-    fn add(prefix: &str, sections: Vec<(Vec<String>, &Section)>, parent: Option<Guid>, sources: Option<&Sources>, password: Option<&Password>, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+/// contents, as OneNote keeps them. `sources` are the files the sections come
+/// from, with the pages they had when they were opened to keep others.
+fn notebook_files(sections: &[Section], sources: Option<Basis>, password: Option<&Password>) -> std::result::Result<Vec<(String, Vec<u8>)>, NotSaved> {
+    fn add(prefix: &str, sections: Vec<(Vec<String>, &Section)>, parent: Option<Guid>, sources: Option<Basis>, password: Option<&Password>, changed: &mut Vec<ChangedPage>, out: &mut Vec<(String, Vec<u8>)>) -> std::result::Result<(), NotSaved> {
         let toc = new_guid();
         let mut entries = vec![];
         let mut groups: Vec<(String, Vec<(Vec<String>, &Section)>)> = vec![];
@@ -1987,8 +2125,15 @@ fn notebook_files(sections: &[Section], sources: Option<&Sources>, password: Opt
             }
             let name = unused_name(path.first().map_or(&s.name, |n| n), &mut used);
             let (data, guid) = match sources {
-                Some(from) => {
-                    let mut data = changed_file(from, s, None, password)?;
+                Some((from, known)) => {
+                    let mut data = match changed_file(from, s, known, password) {
+                        // Tell about those of every section at once.
+                        Err(NotSaved::Changed(pages)) => {
+                            changed.extend(pages);
+                            continue;
+                        }
+                        data => data?,
+                    };
                     let id = FileId::in_notebook(new_guid(), toc, &name);
                     id.put(&mut data);
                     (data, id.file)
@@ -1999,7 +2144,7 @@ fn notebook_files(sections: &[Section], sources: Option<&Sources>, password: Opt
             out.push((format!("{prefix}{name}"), data));
         }
         for (group, list) in groups {
-            add(&format!("{prefix}{group}/"), list, Some(toc), sources, password, out)?;
+            add(&format!("{prefix}{group}/"), list, Some(toc), sources, password, changed, out)?;
         }
         out.push((format!("{prefix}Open Notebook.onetoc2"), toc_file(&entries, toc, parent)?));
         Ok(())
@@ -2009,8 +2154,9 @@ fn notebook_files(sections: &[Section], sources: Option<&Sources>, password: Opt
         .map(|s| (s.name.split(" › ").map(str::to_owned).collect(), s))
         .collect();
     let mut out = vec![];
-    add("", list, None, sources, password, &mut out)?;
-    Ok(out)
+    let mut changed = vec![];
+    add("", list, None, sources, password, &mut changed, &mut out)?;
+    if changed.is_empty() { Ok(out) } else { Err(NotSaved::Changed(changed)) }
 }
 
 /// The formats a notebook can be saved in, besides documents: extension and
@@ -2029,14 +2175,14 @@ pub fn is_notebook_format(ext: &str) -> bool {
 /// The same for a notebook that was opened from the file `from`: what its
 /// sections hold that Wordpad++ doesn't show goes along.
 pub fn save_copy(path: &Path, ext: &str, sections: &[Section], from: Option<&Path>, password: Option<&Password>) -> Result<std::path::PathBuf> {
-    let sources = from.filter(|f| crate::onenote::is_path(f) && ext != "vault").map(|f| Sources::of(f, password));
+    let sources = from.filter(|f| crate::onenote::format(f).is_some() && ext != "vault").map(|f| Sources::of(f, password));
     let sources = sources.as_ref();
     match ext {
         "one" => {
             let section = merged(path, sections);
             let data = match sources {
                 Some(from) => {
-                    let mut data = changed_file(from, &section, None, password)?;
+                    let mut data = changed_file(from, &section, None, password).map_err(|e| e.to_string())?;
                     let id = FileId::new(new_guid());
                     id.put(&mut data);
                     data
@@ -2045,12 +2191,13 @@ pub fn save_copy(path: &Path, ext: &str, sections: &[Section], from: Option<&Pat
             };
             crate::files::write_bytes(path, &data).map(|_| path.to_path_buf())
         }
-        "onetoc2" => write_notebook(path, notebook_files(sections, sources, password)?),
+        "onetoc2" => write_notebook(path, notebook_files(sections, sources.map(|s| (s, None)), password).map_err(|e| e.to_string())?),
         "onepkg" => {
-            crate::files::write_bytes(path, &cabinet(sections, sources, password, cab::CompressionType::MsZip)?).map(|_| path.to_path_buf())
+            let data = cabinet(sections, sources.map(|s| (s, None)), password, cab::CompressionType::MsZip).map_err(|e| e.to_string())?;
+            crate::files::write_bytes(path, &data).map(|_| path.to_path_buf())
         }
         "vault" if password.is_some() => Err(crate::crypt::refusal(ext)),
-        "vault" => crate::obsidian::save_vault(&path.with_extension(""), sections),
+        "vault" => crate::obsidian::save_vault(path, sections),
         _ => Err(format!("Wordpad++ cannot save notebooks as .{ext}.")),
     }
 }
@@ -2081,7 +2228,10 @@ fn write_notebook(path: &Path, files: Vec<(String, Vec<u8>)>) -> Result<std::pat
 pub fn notebook_folder(path: &Path) -> Result<std::path::PathBuf> {
     let parent = path.parent().ok_or("Choose a folder for the notebook.")?;
     let stem = path.file_stem().ok_or("Choose a name for the notebook.")?;
-    let dir = parent.join(stem);
+    new_folder(parent.join(stem))
+}
+/// `dir`, if a notebook or vault can be made there.
+pub fn new_folder(dir: std::path::PathBuf) -> Result<std::path::PathBuf> {
     if dir.exists()
         && std::fs::read_dir(&dir)
             .map_err(|e| e.to_string())?
@@ -2100,10 +2250,10 @@ pub fn notebook_folder(path: &Path) -> Result<std::path::PathBuf> {
 /// cab crate compresses at the slowest level, so this writes about 30 times
 /// and reads about 4 times faster, at the cost of a larger file.
 pub fn draft_package_bytes(sections: &[Section], password: Option<&Password>) -> Result<Vec<u8>> {
-    cabinet(sections, None, password, cab::CompressionType::None)
+    cabinet(sections, None, password, cab::CompressionType::None).map_err(|e| e.to_string())
 }
 
-fn cabinet(sections: &[Section], sources: Option<&Sources>, password: Option<&Password>, compression: cab::CompressionType) -> Result<Vec<u8>> {
+fn cabinet(sections: &[Section], sources: Option<Basis>, password: Option<&Password>, compression: cab::CompressionType) -> std::result::Result<Vec<u8>, NotSaved> {
     let files = notebook_files(sections, sources, password)?;
     let mut builder = cab::CabinetBuilder::new();
     {
@@ -2138,9 +2288,14 @@ fn image_extension(data: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// The name and contents of an attached file; None for an object of another
+/// program.
+pub fn attached_file(a: &crate::odt::Attachment) -> Option<(String, Vec<u8>)> {
+    package_parts(&package_native(&a.data)?)
+}
 /// The name and contents of an attached recording, to play it.
 pub fn recording(a: &crate::odt::Attachment) -> Option<(String, Vec<u8>)> {
-    package_parts(&package_native(&a.data)?).filter(|f| crate::files::recording(&f.0).is_some())
+    attached_file(a).filter(|f| crate::files::recording(&f.0).is_some())
 }
 /// The recordings being played, in a folder only this user can read.
 static PLAYED: std::sync::Mutex<Option<tempfile::TempDir>> = std::sync::Mutex::new(None);
