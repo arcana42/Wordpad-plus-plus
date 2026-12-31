@@ -1,8 +1,8 @@
-# Wordpad++ 0.8 for Linux x86-64
+# Wordpad++ 0.9 for Linux x86-64
 
 Edit DOCX, ODT and RTF documents, open and save OneNote notebooks and Obsidian vaults, and export PDF files.
 
-This archive includes a prebuilt 64-bit executable for Linux on AMD and Intel processors. It needs a graphical desktop, glibc 2.34 or later and GTK 4.8 or later with its runtime dependencies. Debian 12 and Ubuntu 24.04 or later are suitable targets. A Rust toolchain is unnecessary for this package.
+This archive includes a prebuilt 64-bit executable for Linux on AMD and Intel processors with x86-64-v3 (AVX2), which is Intel since about 2013 and AMD since about 2015. It needs a graphical desktop, glibc 2.34 or later and GTK 4.8 or later with its runtime dependencies. Debian 12 and Ubuntu 24.04 or later are suitable targets. A Rust toolchain is unnecessary for this package.
 
 ## Run from the extracted folder
 
@@ -18,7 +18,7 @@ To open a file, pass its path as the first argument. For OneNote notebooks, keep
 ./install.sh
 ~~~
 
-The script installs the executable in ~/.local/bin, adds the desktop entry under ~/.local/share/applications and copies the blue quill icons. It replaces any previous Wordpad++ files at those locations. Set PREFIX to use another absolute installation directory.
+The script installs the executable in ~/.local/bin, adds the desktop entry under ~/.local/share/applications and copies the quill icons. Documents (.docx, .odt, .rtf), OneNote files and Markdown notes then open in Wordpad++, unless you choose another program for them in your file manager. It replaces any previous Wordpad++ files at those locations. Set PREFIX to use another absolute installation directory.
 
 ## Remove
 

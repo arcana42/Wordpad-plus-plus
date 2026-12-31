@@ -215,27 +215,24 @@ unsafe fn points<'a>(p: *const POINT, n: i32) -> &'a [POINT] {
         std::slice::from_raw_parts(p, n as usize)
     }
 }
-pub unsafe fn Polyline(dc: HDC, p: *const POINT, n: i32) -> i32 {
-    let dc = &*dc;
-    for (i, pt) in points(p, n).iter().enumerate() {
+fn along(dc: &Dc, all: &[POINT]) {
+    for (i, pt) in all.iter().enumerate() {
         if i == 0 {
             dc.cr.move_to(pt.x as f64, pt.y as f64);
         } else {
             dc.cr.line_to(pt.x as f64, pt.y as f64);
         }
     }
+}
+pub unsafe fn Polyline(dc: HDC, p: *const POINT, n: i32) -> i32 {
+    let dc = &*dc;
+    along(dc, points(p, n));
     dc.outline();
     1
 }
 pub unsafe fn Polygon(dc: HDC, p: *const POINT, n: i32) -> i32 {
     let dc = &*dc;
-    for (i, pt) in points(p, n).iter().enumerate() {
-        if i == 0 {
-            dc.cr.move_to(pt.x as f64, pt.y as f64);
-        } else {
-            dc.cr.line_to(pt.x as f64, pt.y as f64);
-        }
-    }
+    along(dc, points(p, n));
     dc.cr.close_path();
     dc.paint();
     1

@@ -148,6 +148,83 @@ impl App {
         self.update();
         self.remember_shown();
     }
+    /// Shows the notebook as its files have it now. What has changes here
+    /// stays. Returns how many pages changed, and the titles of those that
+    /// have changes here too.
+    pub unsafe fn refresh_notebook(&self, sections: Vec<onenote::Section>, notes: Option<Vec<Vec<crate::obsidian::Note>>>) -> (usize, Vec<String>) {
+        let Some((fresh, _)) = book::open::<Editor, PageView>(sections, notes, (0, 0)) else { return (0, vec![]) };
+        let shown = self.edit.get();
+        let (place, focus) = (Place::of(shown), GetFocus());
+        let old_section = self.section.get();
+        // The shown page's layout goes with it, wherever it goes.
+        if let Some(s) = self.notebook.borrow_mut().get_mut(old_section) {
+            let i = s.current;
+            s.pages[i].view.objects = std::mem::take(&mut *self.objects.borrow_mut());
+        }
+        let done = book::refresh(&mut self.notebook.borrow_mut(), fresh, old_section);
+        self.section.set(done.section);
+        let (editor, blocks, closed) = {
+            let list = self.notebook.borrow();
+            let s = &list[done.section];
+            (s.pages[s.current].editor, s.pages[s.current].blocks.clone(), s.closed)
+        };
+        if editor.is_none() {
+            let (e, objects, floats, areas) = match Self::make_editor(self.hwnd, &blocks) {
+                Ok(v) => v,
+                Err(why) => {
+                    // Say so in the page's place, which can't be typed in.
+                    let Ok(e) = Editor::create(self.hwnd, Content::Plain(why)) else { return (0, vec![]) };
+                    e.msg(EM_SETREADONLY, 1, 0);
+                    (e, layout::Objects::default(), vec![], vec![])
+                }
+            };
+            Self::lock_closed(e, closed);
+            self.areas.borrow_mut().extend(areas);
+            let mut list = self.notebook.borrow_mut();
+            let s = &mut list[done.section];
+            let i = s.current;
+            let p = &mut s.pages[i];
+            p.view = PageView { objects, floats, ..PageView::default() };
+            p.editor = Some(e);
+        }
+        let e = {
+            let mut list = self.notebook.borrow_mut();
+            let s = &mut list[done.section];
+            let i = s.current;
+            self.objects.replace(std::mem::take(&mut s.pages[i].view.objects));
+            s.pages[i].editor.unwrap()
+        };
+        self.edit.set(e);
+        self.areas.borrow_mut().retain(|a| {
+            let gone = done.dropped.iter().any(|d| d.0 == a.page);
+            if gone {
+                DestroyWindow(a.editor.0);
+            }
+            !gone
+        });
+        if e.0 != shown.0 {
+            self.reset_floats();
+            self.ribbon_snapshot.set(None);
+            if !done.dropped.iter().any(|d| d.0 == shown.0) {
+                ShowWindow(shown.0, SW_HIDE);
+            }
+        }
+        for d in &done.dropped {
+            DestroyWindow(d.0);
+        }
+        self.autosave.stamp.set(autosave::stamp(self.path.borrow().as_deref()));
+        self.hide_tip();
+        self.fit_sidebar();
+        self.layout();
+        if e.0 != shown.0 {
+            place.give(e);
+            // Dropping it took the focus.
+            SetFocus(if focus != shown.0 && IsWindow(focus) != 0 { focus } else { e.0 });
+        }
+        self.update();
+        self.remember_shown();
+        (done.changed, done.both)
+    }
     /// Closes the notebook's pages, except the one shown, which the caller
     /// replaces.
     pub unsafe fn leave_notebook(&self) {
@@ -781,15 +858,19 @@ impl App {
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
         let Some((_, b)) = self.notebook_buttons(w, page).into_iter().find(|v| v.0 == id) else { return };
+        self.tip_at(&text, b.0 + b.2 / 2, b.1 + b.3 + 4);
+    }
+    /// Shows a label with its top center there.
+    pub unsafe fn tip_at(&self, text: &str, x: i32, y: i32) {
         let tip = tip_window(self.hwnd);
         if tip.is_null() {
             return;
         }
         self.tip.set(tip);
         SetWindowLongPtrW(tip, GWLP_USERDATA, self.dpi as isize);
-        SetWindowTextW(tip, wide(&text).as_ptr());
-        let (tw, th) = (self.px(label_width(&text) + 22), self.px(30));
-        let mut at = POINT { x: self.px(b.0 + b.2 / 2) - tw / 2, y: self.px(b.1 + b.3 + 4) };
+        SetWindowTextW(tip, wide(text).as_ptr());
+        let (tw, th) = (self.px(label_width(text) + 22), self.px(30));
+        let mut at = POINT { x: self.px(x) - tw / 2, y: self.px(y) };
         ClientToScreen(self.hwnd, &mut at);
         SetWindowPos(tip, HWND_TOPMOST, at.x.max(0), at.y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(tip, null(), 1);
@@ -1246,7 +1327,7 @@ impl App {
                 Ok(()) => return true,
                 Err(onenote_write::NotSaved::Changed(pages)) => {
                     let why = onenote_write::NotSaved::Changed(pages.clone());
-                    let ask = format!("{why}\n\nReplace what it wrote with your version? The other version stays in File > Versions. To keep both files, choose No and use Save as.");
+                    let ask = format!("{why}\n\n{} To leave the file as it is, choose No. Save as keeps yours in another file.", onenote_write::ask_about(&pages).1);
                     if self.message(&ask, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES {
                         return false;
                     }

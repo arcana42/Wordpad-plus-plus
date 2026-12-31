@@ -64,33 +64,29 @@ fn newest_version() -> (u32, u32) {
 /// left out: Windows draws them as pairs of letters.
 pub(crate) fn catalog() -> &'static [Entry] {
     static ALL: OnceLock<Vec<Entry>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        let (major, minor) = newest_version();
-        emojis::iter()
-            .filter(|e| {
-                let v = e.unicode_version();
-                (v.major(), v.minor()) <= (major, minor)
-            })
-            .filter(|e| {
-                !e.as_str().chars().any(|c| {
-                    ('\u{1f1e6}'..='\u{1f1ff}').contains(&c) || ('\u{e0020}'..='\u{e007f}').contains(&c)
-                })
-            })
-            .map(|e| {
-                let mut keys = e.name().to_lowercase();
-                for s in e.shortcodes() {
-                    keys.push(' ');
-                    keys.push_str(&s.replace('_', " "));
-                }
-                Entry {
-                    emoji: e.as_str(),
-                    name: e.name(),
-                    keys,
-                    group: 1 + emojis::Group::iter().position(|g| g == e.group()).unwrap_or(0),
-                }
-            })
-            .collect()
-    })
+    ALL.get_or_init(|| listed(newest_version()))
+}
+/// The list that the HTML version has too, made from Unicode's. "#" begins
+/// a group. Each line after it is an emoji, with the emoji version before it
+/// from 12.0 on, its name, and the words of its shortcodes that the name
+/// doesn't have.
+fn listed(newest: (u32, u32)) -> Vec<Entry> {
+    let mut group = 0;
+    let mut all = vec![];
+    for line in include_str!("../emoji.txt").lines() {
+        let mut parts = line.split('\t');
+        let (Some(first), Some(name)) = (parts.next(), parts.next()) else {
+            group += 1;
+            continue;
+        };
+        let (version, emoji) = first.split_once(' ').unwrap_or(("0.0", first));
+        let version = version.split_once('.').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        let flag = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c) || ('\u{e0020}'..='\u{e007f}').contains(&c);
+        if version.is_some_and(|v| v <= newest) && !emoji.contains(flag) {
+            all.push(Entry { emoji, name, keys: format!("{} {}", name.to_lowercase(), parts.next().unwrap_or("")), group });
+        }
+    }
+    all
 }
 
 /// An emoji's name with a capital first letter, as the picker shows it.
@@ -99,9 +95,15 @@ fn title_case(name: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// The words of a name or of what is searched for: "star-struck" is two.
+fn words_of(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || "-:_,.()“”".contains(c)).filter(|w| !w.is_empty())
+}
+
 /// Emoji whose name or shortcodes contain every word of `query`.
 pub(crate) fn search(query: &str) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let query = query.to_lowercase();
+    let words: Vec<&str> = words_of(&query).collect();
     if words.is_empty() {
         return vec![];
     }
@@ -111,13 +113,13 @@ pub(crate) fn search(query: &str) -> Vec<usize> {
     let mut found: Vec<usize> = (0..all.len())
         .filter(|&i| {
             words.iter().all(|w| {
-                all[i].keys.split(|c: char| c == ' ' || c == '-' || c == ':').any(|k| k.starts_with(w.as_str()))
+                words_of(&all[i].keys).any(|k| k.starts_with(w))
             })
         })
         .collect();
     // Names that start with the query come first.
-    let first = &words[0];
-    found.sort_by_key(|&i| !all[i].keys.starts_with(first.as_str()));
+    let first = words[0];
+    found.sort_by_key(|&i| !all[i].keys.starts_with(first));
     found
 }
 
@@ -836,15 +838,10 @@ impl<'a> Picker<'a> {
             // Fall back to GDI from now on.
             self.d2d.replace(None);
         }
-        let mem = CreateCompatibleDC(dc);
-        let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        let old = SelectObject(mem, bitmap);
-        SetBkMode(mem, TRANSPARENT as _);
-        self.draw(&Painter::Gdi(Canvas { dc: mem, app: self.app }));
-        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bitmap);
-        DeleteDC(mem);
+        buffered(dc, r.right, r.bottom, |dc| {
+            SetBkMode(dc, TRANSPARENT as _);
+            self.draw(&Painter::Gdi(Canvas { dc, app: self.app }));
+        });
     }
 }
 impl Drop for Picker<'_> {
@@ -1098,4 +1095,39 @@ unsafe fn choose(picker: &Picker) -> Option<Chosen> {
         DispatchMessageW(&msg);
     }
     None
+}
+
+// The modal Sync panel shares the picker's color renderer and GDI fallback.
+pub(crate) unsafe fn sync_grid(app: &App, dc: HDC, symbols: &str, dark: bool) {
+    let draw = |p: &Painter| {
+        let colors = menu_colors(dark);
+        p.fill(Box2(0,0,160,138), colors.panel);
+        let internet = symbols.chars().count()==18;
+        for (n, c) in symbols.chars().take(18).enumerate() {
+            let n = n as i32;
+            let width = if internet {26} else {32};
+            let (x,y) = if internet {(2+n%6*width,6+n/6*44)}
+                else if n < 4 { (16+n*32,6) }
+                else if n < 9 { ((n-4)*32,50) }
+                else { (16+(n-9)*32,94) };
+            p.round(Box2(x+1,y,width-2,38), colors.hover, 6);
+            if c != ' ' { p.emoji(Box2(x,y,width,38), &c.to_string(), if internet {19} else {22}, colors.ink); }
+        }
+    };
+    let r = RECT {left:app.px(16),top:app.px(72),right:app.px(176),bottom:app.px(210)};
+    if let Some(d) = D2d::new() {
+        let bind: unsafe extern "system" fn(*mut c_void, HDC, *const RECT) -> i32 = std::mem::transmute(method(d.target, 57));
+        if bind(d.target, dc, &r) >= 0 {
+            let begin: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(method(d.target, 48));
+            begin(d.target);
+            draw(&Painter::D2d(&d, app));
+            let end: unsafe extern "system" fn(*mut c_void,*mut u64,*mut u64) -> i32 = std::mem::transmute(method(d.target,49));
+            if end(d.target,null_mut(),null_mut()) >= 0 {return;}
+        }
+    }
+    let old = SaveDC(dc);
+    windows_sys::Win32::Graphics::Gdi::SetViewportOrgEx(dc,r.left,r.top,null_mut());
+    SetBkMode(dc, TRANSPARENT as _);
+    draw(&Painter::Gdi(Canvas {dc,app}));
+    RestoreDC(dc,old);
 }

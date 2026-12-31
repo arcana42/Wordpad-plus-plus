@@ -1,13 +1,15 @@
 //! Shared offscreen drawing for the sketch tool and embedded chart previews.
 use super::*;
 use std::io::Write;
-pub unsafe fn png(width: i32, height: i32, paint: impl FnOnce(HDC)) -> files::Result<Vec<u8>> {
+/// Draws on white, and hands on the pixels, 4 bytes each. The rows come from
+/// the top, or with `up` from the bottom.
+unsafe fn drawn<T>(width: i32, height: i32, up: bool, paint: impl FnOnce(HDC), take: impl FnOnce(&BITMAPINFOHEADER, &[u8]) -> T) -> files::Result<T> {
     assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
     let mut info: BITMAPINFO = zeroed();
     let b = &mut info.bmiHeader;
     b.biSize = size_of::<BITMAPINFOHEADER>() as _;
     b.biWidth = width;
-    b.biHeight = -height;
+    b.biHeight = if up { height } else { -height };
     b.biPlanes = 1;
     b.biBitCount = 32;
     let dc = CreateCompatibleDC(null_mut());
@@ -16,24 +18,29 @@ pub unsafe fn png(width: i32, height: i32, paint: impl FnOnce(HDC)) -> files::Re
     if bitmap.is_null() || dc.is_null() {
         DeleteObject(bitmap);
         DeleteDC(dc);
-        return Err("Insufficient memory for this drawing.".into());
+        return Err("Insufficient memory for this picture.".into());
     }
     let previous = SelectObject(dc, bitmap);
     PatBlt(dc, 0, 0, width, height, WHITENESS);
     paint(dc);
     GdiFlush();
-    let mut rgb = Vec::new();
-    for row in std::slice::from_raw_parts(pixels as *const u8, (width * height * 4) as usize)
-        .chunks_exact(width as usize * 4)
-    {
-        rgb.push(0);
-        for pixel in row.chunks_exact(4) {
-            rgb.extend([pixel[2], pixel[1], pixel[0]])
-        }
-    }
+    let done = take(&info.bmiHeader, std::slice::from_raw_parts(pixels as *const u8, (width * height * 4) as usize));
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
+    Ok(done)
+}
+pub unsafe fn png(width: i32, height: i32, paint: impl FnOnce(HDC)) -> files::Result<Vec<u8>> {
+    let rgb = drawn(width, height, false, paint, |_, pixels| {
+        let mut rgb = Vec::new();
+        for row in pixels.chunks_exact(width as usize * 4) {
+            rgb.push(0);
+            for pixel in row.chunks_exact(4) {
+                rgb.extend([pixel[2], pixel[1], pixel[0]])
+            }
+        }
+        rgb
+    })?;
     let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
     z.write_all(&rgb).map_err(|e| e.to_string())?;
     let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -67,38 +74,15 @@ pub fn wine() -> bool {
 /// A packed device-independent bitmap (header and 32-bit rows, bottom up)
 /// of a drawing on white.
 pub unsafe fn dib(width: i32, height: i32, paint: impl FnOnce(HDC)) -> files::Result<Vec<u8>> {
-    assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
-    let mut info: BITMAPINFO = zeroed();
-    let b = &mut info.bmiHeader;
-    b.biSize = size_of::<BITMAPINFOHEADER>() as _;
-    b.biWidth = width;
-    b.biHeight = height;
-    b.biPlanes = 1;
-    b.biBitCount = 32;
-    let dc = CreateCompatibleDC(null_mut());
-    let mut pixels = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
-    if bitmap.is_null() || dc.is_null() {
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        return Err("Insufficient memory for this picture.".into());
-    }
-    let previous = SelectObject(dc, bitmap);
-    PatBlt(dc, 0, 0, width, height, WHITENESS);
-    paint(dc);
-    GdiFlush();
-    let stride = (width * 4) as usize;
-    let mut out = Vec::with_capacity(40 + stride * height as usize);
-    let header = &info.bmiHeader;
-    out.extend(header.biSize.to_le_bytes());
-    out.extend(header.biWidth.to_le_bytes());
-    out.extend(header.biHeight.to_le_bytes());
-    out.extend(header.biPlanes.to_le_bytes());
-    out.extend(header.biBitCount.to_le_bytes());
-    out.extend([0u8; 24]);
-    out.extend_from_slice(std::slice::from_raw_parts(pixels as *const u8, stride * height as usize));
-    SelectObject(dc, previous);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    Ok(out)
+    drawn(width, height, true, paint, |header, pixels| {
+        let mut out = Vec::with_capacity(40 + pixels.len());
+        out.extend(header.biSize.to_le_bytes());
+        out.extend(header.biWidth.to_le_bytes());
+        out.extend(header.biHeight.to_le_bytes());
+        out.extend(header.biPlanes.to_le_bytes());
+        out.extend(header.biBitCount.to_le_bytes());
+        out.extend([0u8; 24]);
+        out.extend_from_slice(pixels);
+        out
+    })
 }

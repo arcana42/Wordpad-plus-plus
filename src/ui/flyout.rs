@@ -17,6 +17,8 @@ enum Choice {
     Page(usize),
     Color(u32),
     Custom,
+    /// The state of Sync came in: show it.
+    Refresh,
 }
 struct Item {
     rect: Box2,
@@ -25,6 +27,8 @@ struct Item {
     icon: &'static str,
     detail: String,
     checked: bool,
+    /// Grayed out.
+    off: bool,
 }
 struct Menu<'a> {
     app: &'a App,
@@ -43,11 +47,18 @@ struct Menu<'a> {
     page: usize,
     /// Shown when the right pane has nothing to list.
     empty: Option<&'static str>,
+    sync: Option<crate::sync::Status>,
 }
 use crate::shared::{MARKERS, STANDARD, THEME};
 /// Versions listed per page of the File menu.
 const VERSION_ROWS: usize = 7;
 
+impl Item {
+    /// A grayed row is passed over, unless it can say why.
+    fn choosable(&self) -> bool {
+        !self.off || self.detail.ends_with('?')
+    }
+}
 impl<'a> Menu<'a> {
     unsafe fn new(app: &'a App, id: u16) -> Self {
         let (w, h) = app.dimensions();
@@ -60,7 +71,7 @@ impl<'a> Menu<'a> {
                 let step = if h < 495 { 30 } else { 36 };
                 (206, 20 + step * if app.in_notebook() { 13 } else { 12 })
             }
-            _ => (448, 380),
+            _ => (462, 380),
         };
         let anchor = app
             .buttons()
@@ -96,6 +107,7 @@ impl<'a> Menu<'a> {
             history: None,
             page: 0,
             empty: None,
+            sync: None,
         };
         match id {
             FILE => m.file(),
@@ -123,9 +135,13 @@ impl<'a> Menu<'a> {
             icon,
             detail: detail.into(),
             checked,
+            off: false,
         });
     }
     fn file(&mut self) {
+        use crate::sync::Status;
+        self.sync = crate::sync::status();
+        let syncs = self.sync == Some(Status::On);
         for (y, id, icon, label) in [
             (7, NEW, "\u{e8a5}", "New"),
             (43, OPEN, "\u{e8e5}", "Open"),
@@ -134,19 +150,34 @@ impl<'a> Menu<'a> {
             (155, PRINT, "\u{e749}", "Print"),
             (195, AUTO_SAVE, "\u{e823}", "Auto save"),
             (231, ENCRYPT, "\u{e72e}", "Encryption"),
-            (267, ABOUT, "\u{e946}", "About Wordpad++"),
-            (303, EXIT, "\u{e8bb}", "Exit"),
+            (267, SYNC, "\u{e895}", "Sync"),
+            (303, ABOUT, "\u{e946}", "About Wordpad++"),
+            (339, EXIT, "\u{e8bb}", "Exit"),
         ] {
-            // New, Save as and Print also open a pane of choices.
-            let split = matches!(id, NEW | AS | PRINT);
+            // New, Save as and Print also open a pane of choices, and so does
+            // Sync when it is on.
+            let split = matches!(id, NEW | AS | PRINT) || (id == SYNC && syncs);
             self.row(
                 Box2(6, y, if split { 163 } else { 194 }, 35),
                 Choice::Command(id),
                 icon,
                 label,
                 "",
-                (id == AUTO_SAVE && self.app.autosave.enabled.get()) || (id == ENCRYPT && self.app.password.borrow().is_some()),
+                (id == AUTO_SAVE && self.app.autosave.enabled.get()) || (id == ENCRYPT && self.app.password.borrow().is_some()) || (id == SYNC && syncs),
             );
+            if id == SYNC {
+                let item = self.items.last_mut().unwrap();
+                match &self.sync {
+                    None => item.off = true,
+                    Some(Status::Unavailable(short, _)) => {
+                        item.off = true;
+                        item.detail = (*short).into();
+                    }
+                    Some(Status::Stopped) => item.detail = "start…".into(),
+                    Some(Status::On) => item.detail = crate::sync::idle().into(),
+                    Some(_) => {}
+                }
+            }
             if split {
                 self.row(Box2(170, y, 30, 35), Choice::Expand(id), "", "", "", false);
             }
@@ -156,14 +187,15 @@ impl<'a> Menu<'a> {
         }
         if self.pane != 0 {
             self.headings.push((
-                Box2(222, 5, 214, 34),
+                Box2(222, 5, 228, 34),
                 match self.pane {
                     NEW => "New",
                     AS => "Save as",
+                    SYNC => "Sync",
                     _ => "Print",
                 },
             ));
-            self.lines.push(Box2(222, 39, 214, 1));
+            self.lines.push(Box2(222, 39, 228, 1));
             let rows: &[(Choice, &str, &str)] = if self.pane == NEW {
                 &[
                     (Choice::Command(NEW), "Document", ""),
@@ -175,8 +207,14 @@ impl<'a> Menu<'a> {
                     (Choice::SaveAs(2), "OpenDocument text", "ODT"),
                     (Choice::SaveAs(3), "Rich text", "RTF"),
                     (Choice::SaveAs(4), "Plain text", "TXT"),
-                    (Choice::SaveAs(6), "OneNote", "ONETOC2"),
+                    (Choice::SaveAs(6), "OneNote notebook", "ONETOC2"),
+                    (Choice::SaveAs(7), "OneNote package", "ONEPKG"),
                     (Choice::Command(PDF), "Export PDF", "PDF"),
+                ]
+            } else if self.pane == SYNC {
+                &[
+                    (Choice::Command(SYNC_CONNECT), "Connect a device…", ""),
+                    (Choice::Command(SYNC_FOLDER), "Open the synced folder", ""),
                 ]
             } else {
                 &[
@@ -187,14 +225,16 @@ impl<'a> Menu<'a> {
             };
             for (n, &(choice, name, detail)) in rows.iter().enumerate() {
                 self.row(
-                    Box2(213, 46 + n as i32 * 44, 228, 42),
+                    Box2(213, 46 + n as i32 * if rows.len() > 6 { 42 } else { 44 }, 242, 42),
                     choice,
                     match choice {
                         Choice::Command(PRINT) => "\u{e749}",
                         Choice::Command(PAGE_SETUP) => "\u{e8a4}",
                         Choice::Command(PREVIEW) => "\u{e8a1}",
                         Choice::Command(PDF) => "\u{ea90}",
-                        Choice::Command(NEW_NOTEBOOK) | Choice::SaveAs(6) => "\u{e7bc}",
+                        Choice::Command(SYNC_CONNECT) => "\u{e710}",
+                        Choice::Command(SYNC_FOLDER) => "\u{e8b7}",
+                        Choice::Command(NEW_NOTEBOOK) | Choice::SaveAs(6 | 7) => "\u{e7bc}",
                         _ => "\u{e8a5}",
                     },
                     name,
@@ -203,7 +243,7 @@ impl<'a> Menu<'a> {
                 );
             }
             self.row(
-                Box2(213, 341, 228, 32),
+                Box2(213, 341, 242, 32),
                 Choice::Expand(0),
                 "\u{e72b}",
                 "Recent documents",
@@ -214,9 +254,9 @@ impl<'a> Menu<'a> {
         }
         // A toggle between recent documents and the version history.
         let versions = crate::prefs::get().versions;
-        self.row(Box2(218, 7, 108, 28), Choice::Versions(false), "", "Recent", "", !versions);
-        self.row(Box2(330, 7, 108, 28), Choice::Versions(true), "", "Versions", "", versions);
-        self.lines.push(Box2(222, 39, 214, 1));
+        self.row(Box2(218, 7, 115, 28), Choice::Versions(false), "", "Recent", "", !versions);
+        self.row(Box2(337, 7, 115, 28), Choice::Versions(true), "", "Versions", "", versions);
+        self.lines.push(Box2(222, 39, 228, 1));
         if versions {
             return self.version_rows();
         }
@@ -229,7 +269,7 @@ impl<'a> Menu<'a> {
                 .unwrap_or(std::path::Path::new(""))
                 .to_string_lossy();
             self.row(
-                Box2(213, 44 + i as i32 * 42, 228, 42),
+                Box2(213, 44 + i as i32 * 42, 242, 42),
                 Choice::Recent(i),
                 "",
                 &title,
@@ -239,7 +279,7 @@ impl<'a> Menu<'a> {
         }
         if !r.paths.is_empty() {
             self.row(
-                Box2(213, 341, 228, 32),
+                Box2(213, 341, 242, 32),
                 Choice::Clear,
                 "\u{e894}",
                 "Clear recent list",
@@ -281,7 +321,7 @@ impl<'a> Menu<'a> {
         let first = self.page * VERSION_ROWS;
         let rows = listed.into_iter().enumerate().skip(first).take(VERSION_ROWS);
         for (n, (i, (when, detail))) in rows.enumerate() {
-            self.row(Box2(213, 44 + n as i32 * 42, 228, 42), Choice::Version(i), "", &when, &detail, false);
+            self.row(Box2(213, 44 + n as i32 * 42, 242, 42), Choice::Version(i), "", &when, &detail, false);
         }
         if pages > 1 {
             let (choice, label) = if self.page + 1 < pages {
@@ -289,7 +329,7 @@ impl<'a> Menu<'a> {
             } else {
                 (Choice::Page(0), "Newest versions")
             };
-            self.row(Box2(213, 341, 228, 32), choice, if self.page + 1 < pages { "\u{e70d}" } else { "\u{e70e}" }, label, "", false);
+            self.row(Box2(213, 341, 242, 32), choice, if self.page + 1 < pages { "\u{e70d}" } else { "\u{e70e}" }, label, "", false);
         }
     }
     fn set_pane(&mut self, pane: u16) {
@@ -489,7 +529,7 @@ impl<'a> Menu<'a> {
         );
     }
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        self.items.iter().position(|v| v.rect.inside(x, y))
+        self.items.iter().position(|v| v.rect.inside(x, y) && v.choosable())
     }
     fn navigate(&self, key: u16) -> Option<usize> {
         let Some(i) = self.hot.get() else {
@@ -518,11 +558,11 @@ impl<'a> Menu<'a> {
                     VK_DOWN => (b - y, a - x),
                     _ => (y - b, a - x),
                 };
-                if dx <= 0 {
+                if dx <= 0 || !item.choosable() {
                     return None;
                 }
                 if matches!(key, VK_UP | VK_DOWN)
-                    && matches!(item.choice, Choice::Expand(NEW | AS | PRINT))
+                    && matches!(item.choice, Choice::Expand(NEW | AS | PRINT | SYNC))
                 {
                     return None;
                 }
@@ -610,7 +650,7 @@ impl<'a> Menu<'a> {
                 self.app.recent.borrow().paths.is_empty().then_some("No recent documents")
             };
             if let Some(text) = empty {
-                // Wrap at about 30 characters a line (the pane is 214 px wide).
+                // Wrap at about 30 characters a line (the pane is 228 px wide).
                 let mut lines = vec![String::new()];
                 for word in text.split(' ') {
                     let line = lines.last_mut().unwrap();
@@ -624,7 +664,7 @@ impl<'a> Menu<'a> {
                     }
                 }
                 for (n, line) in lines.iter().enumerate() {
-                    c.text(Box2(222, 50 + n as i32 * 22, 214, 22), line, 14, dim, 400, "Segoe UI", DT_LEFT);
+                    c.text(Box2(222, 50 + n as i32 * 22, 228, 22), line, 14, dim, 400, "Segoe UI", DT_LEFT);
                 }
             }
         }
@@ -656,7 +696,7 @@ impl<'a> Menu<'a> {
             if hot || self.pane != 0 && item.choice == Choice::Expand(self.pane) {
                 c.round(item.rect, hover, 4);
             }
-            if let Choice::Expand(NEW | AS | PRINT) = item.choice {
+            if let Choice::Expand(NEW | AS | PRINT | SYNC) = item.choice {
                 c.fill(Box2(x, y + 4, 1, h - 8), line);
                 c.glyph(item.rect, "\u{e76c}", 11, accent);
                 continue;
@@ -703,7 +743,7 @@ impl<'a> Menu<'a> {
                 Box2(x, y, 38, h),
                 icon,
                 if h < 30 { 12 } else { 17 },
-                accent,
+                if item.off { dim } else { accent },
             );
             let space = if item.detail.is_empty() {
                 if item.checked && !item.icon.is_empty() {
@@ -718,7 +758,7 @@ impl<'a> Menu<'a> {
                 Box2(x + 40, y, w - 40 - space, h),
                 &item.title,
                 14,
-                ink,
+                if item.off { dim } else { ink },
                 400,
                 "Segoe UI",
                 DT_LEFT,
@@ -845,6 +885,10 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
         ImmAssociateContext(hwnd, null_mut());
     }
     SetFocus(hwnd);
+    if menu.id == FILE {
+        // For the state of Sync, which can take a moment.
+        SetTimer(hwnd, 1, 100, None);
+    }
     let mut result = None;
     let mut msg: MSG = zeroed();
     while IsWindow(hwnd) != 0 && GetFocus() == hwnd {
@@ -863,6 +907,13 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
         if pen && msg.message == WM_CHAR && msg.wParam >= 32 {
             PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
             break;
+        }
+        if msg.message == WM_TIMER && msg.hwnd == hwnd {
+            if menu.pane == 0 && crate::sync::status() != menu.sync {
+                result = Some(Choice::Refresh);
+                break;
+            }
+            continue;
         }
         if msg.message == WM_SYSKEYDOWN && matches!(msg.wParam, 70 | 86) {
             result = Some(Choice::Command(match msg.wParam {
@@ -950,8 +1001,8 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
                         && menu.hot.get().is_some_and(|i| {
                             matches!(
                                 menu.items[i].choice,
-                                Choice::Command(NEW | AS | PRINT) | Choice::Expand(NEW | AS | PRINT)
-                            )
+                                Choice::Command(NEW | AS | PRINT) | Choice::Expand(NEW | AS | PRINT | SYNC)
+                            ) || menu.items[i].choice == Choice::Command(SYNC) && menu.items[i].checked
                         }) =>
                 {
                     if let Choice::Command(id) | Choice::Expand(id) = menu.items[menu.hot.get().unwrap()].choice {
@@ -1020,6 +1071,9 @@ impl App {
         self.redraw();
     }
     pub(crate) unsafe fn flyout(&self, id: u16) {
+        if id == FILE {
+            crate::sync::refresh();
+        }
         let mut menu = Menu::new(self, id);
         self.hover.set(id);
         self.redraw();
@@ -1047,6 +1101,11 @@ impl App {
                     menu.page = page;
                     menu.set_pane(0);
                     menu.hot.set(menu.items.iter().position(|i| matches!(i.choice, Choice::Page(_))));
+                }
+                Some(Choice::Refresh) if IsWindow(self.hwnd) != 0 => {
+                    let hot = menu.hot.get();
+                    menu.set_pane(0);
+                    menu.hot.set(hot.filter(|i| *i < menu.items.len()));
                 }
                 other => break other,
             }
@@ -1078,7 +1137,7 @@ impl App {
                     self.request(Action::OpenVersion(doc, v));
                 }
             }
-            Some(Choice::Versions(_) | Choice::Page(_)) => {}
+            Some(Choice::Versions(_) | Choice::Page(_) | Choice::Refresh) => {}
             Some(Choice::Color(value)) if id == DRAW => self.draw_with(value),
             Some(Choice::Color(value)) => self.set_color(id == MARK, Some(value)),
             Some(Choice::Custom) if id == DRAW => {

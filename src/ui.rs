@@ -15,6 +15,17 @@ mod ribbon;
 const ICON: &str = "Segoe MDL2 Assets";
 use crate::dark_chrome as glass;
 
+/// Shows a picture only when all of it is drawn, so that it doesn't flicker.
+pub unsafe fn buffered(dc: HDC, width: i32, height: i32, draw: impl FnOnce(HDC)) {
+    let mem = CreateCompatibleDC(dc);
+    let bitmap = CreateCompatibleBitmap(dc, width, height);
+    let old = SelectObject(mem, bitmap);
+    draw(mem);
+    BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+}
 pub unsafe fn font(height: i32, weight: i32, name: &str) -> HFONT {
     CreateFontW(
         -height,
@@ -106,7 +117,9 @@ impl Canvas<'_> {
         face: &str,
         align: u32,
     ) {
-        let f = font(self.app.px(size), weight, face);
+        self.write(b, s, font(self.app.px(size), weight, face), c, align);
+    }
+    unsafe fn write(&self, b: Box2, s: &str, f: HFONT, c: u32, align: u32) {
         let old = SelectObject(self.dc, f);
         SetTextColor(self.dc, rgb(c));
         DrawTextW(
@@ -122,17 +135,7 @@ impl Canvas<'_> {
     /// Text in italic Segoe UI, as for sub-pages.
     unsafe fn italic(&self, b: Box2, s: &str, size: i32, c: u32, align: u32) {
         let f = CreateFontW(-self.app.px(size), 0, 0, 0, 400, 1, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
-        let old = SelectObject(self.dc, f);
-        SetTextColor(self.dc, rgb(c));
-        DrawTextW(
-            self.dc,
-            wide(s).as_ptr(),
-            -1,
-            &mut self.rect(b),
-            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-        SelectObject(self.dc, old);
-        DeleteObject(f);
+        self.write(b, s, f, c, align);
     }
     // Paint contiguous bands of equal RGB together. The title and ribbon
     // use one continuous horizontal gradient, including when folded.
@@ -326,7 +329,7 @@ fn tool(id: u16) -> (&'static str, &'static str) {
 }
 
 impl App {
-    unsafe fn dimensions(&self) -> (i32, i32) {
+    pub unsafe fn dimensions(&self) -> (i32, i32) {
         let mut r = zeroed();
         GetClientRect(self.hwnd, &mut r);
         (
@@ -346,16 +349,16 @@ impl App {
         let b = self.page(w, h);
         (self.px(b.1), self.px(b.3))
     }
+    /// Where the track is, also while View, Scroll bar hides it: then it shows
+    /// when the pointer comes there, unless there is nothing to scroll.
     pub unsafe fn on_track(&self, pt: POINT) -> bool {
-        if !self.scrollbar.get() {
-            return false;
-        }
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
-        pt.x >= self.px(w - 18)
+        pt.x >= self.px(w - self.track_width())
             && pt.x < self.px(w)
             && pt.y >= self.px(page.1)
             && pt.y < self.px(page.1 + page.3)
+            && (self.scrollbar.get() || self.scroll_thumb().2)
     }
     fn page(&self, w: i32, h: i32) -> Box2 {
         // A OneNote notebook shows section tabs where the ruler goes, and
@@ -426,7 +429,7 @@ impl App {
         let step = 96 * self.zoom.get() / 100;
         if (page.1 - 27..page.1 - 1).contains(&y)
             && x >= -margin
-            && x < page.2 - margin * 2 - step / 2
+            && x < page.2 - margin - self.track_width() - step / 2
         {
             let unit = match self.units.get() {
                 CM => 1440. / 2.54 / 5.,
@@ -453,7 +456,7 @@ impl App {
             0
         };
         let side = 18;
-        let width = (b.2 - 2 * side).max(1);
+        let width = (b.2 - side - self.track_width()).max(1);
         theme::apply(self, e.0);
         theme::backdrop(self, p(if self.bars().0 { b.1 } else { self.ribbon_bottom() }), p(b.0));
         MoveWindow(
@@ -588,7 +591,7 @@ impl App {
             }
         }
         c.fill(page, paper);
-        if self.scrollbar.get() {
+        if self.track_visible() {
             let (top, size, enabled) = self.scroll_thumb();
             let tint = pick(0x999999, 0x8194ad);
             c.fill(Box2(w - 18, page.1, 18, page.3), pick(0x1a1a1a, 0xf5f7fa));
@@ -659,7 +662,7 @@ impl App {
                 PICAS => (step as f64 / 2., 3, 3),
                 _ => (step as f64, 8, 1),
             };
-            for i in 0..=((w - 36) as f64 * ticks as f64 / major) as i32 {
+            for i in 0..=((w - 18 - self.track_width()) as f64 * ticks as f64 / major) as i32 {
                 let x = 18 + (i as f64 * major / ticks as f64).round() as i32;
                 if i % ticks == 0 {
                     c.label(
@@ -674,7 +677,7 @@ impl App {
                 }
             }
             c.round(
-                Box2(15 + (p.left * step / 1440).clamp(0, w - 36), y + 15, 7, 9),
+                Box2(15 + (p.left * step / 1440).clamp(0, w - 18 - self.track_width()), y + 15, 7, 9),
                 accent,
                 2,
             );

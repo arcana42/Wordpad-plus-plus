@@ -17,8 +17,8 @@
 //! Recovery copies in formats without encryption of their own (rich text) go
 //! into a small envelope with the ODT cipher.
 use crate::files::Result;
-use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
-use aes_gcm::{aead::AeadInPlace, Aes256Gcm};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes_gcm::{aead::AeadInOut, Aes256Gcm};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -120,7 +120,7 @@ pub const FORGET: &str = "Keep the password somewhere safe. Without it, no one c
 
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
-    getrandom::getrandom(&mut b).map_err(|_| "The system could not provide random numbers for encryption.")?;
+    getrandom::fill(&mut b).map_err(|_| "The system could not provide random numbers for encryption.")?;
     Ok(b)
 }
 fn e(x: impl std::fmt::Display) -> String {
@@ -145,7 +145,7 @@ impl Aes {
         })
     }
     fn encrypt(&self, block: &mut [u8]) {
-        let b = GenericArray::from_mut_slice(block);
+        let b: &mut Array<u8, _> = block.try_into().expect("a whole block");
         match self {
             Aes::A(c) => c.encrypt_block(b),
             Aes::B(c) => c.encrypt_block(b),
@@ -153,7 +153,7 @@ impl Aes {
         }
     }
     fn decrypt(&self, block: &mut [u8]) {
-        let b = GenericArray::from_mut_slice(block);
+        let b: &mut Array<u8, _> = block.try_into().expect("a whole block");
         match self {
             Aes::A(c) => c.decrypt_block(b),
             Aes::B(c) => c.decrypt_block(b),
@@ -186,7 +186,7 @@ fn gcm_encrypt(key: &[u8; 32], iv: &[u8; 12], data: &mut Vec<u8>) -> Result<()> 
 /// Decrypts and checks `data`, which ends with its tag.
 fn gcm_decrypt(key: &[u8], iv: &[u8], data: &mut Vec<u8>) -> bool {
     use aes_gcm::{aes::Aes128, aes::Aes192, AesGcm};
-    let iv = GenericArray::from_slice(iv);
+    let Ok(iv) = iv.try_into() else { return false };
     match key.len() {
         16 => AesGcm::<Aes128, _>::new_from_slice(key).is_ok_and(|c| c.decrypt_in_place(iv, b"", data).is_ok()),
         24 => AesGcm::<Aes192, _>::new_from_slice(key).is_ok_and(|c| c.decrypt_in_place(iv, b"", data).is_ok()),
@@ -430,7 +430,7 @@ impl Entry {
             let cipher: blowfish::Blowfish = KeyInit::new_from_slice(key).map_err(|_| UNKNOWN)?;
             let mut last: [u8; 8] = self.iv.as_slice().try_into().map_err(|_| DAMAGED)?;
             for block in data.chunks_mut(8) {
-                cipher.encrypt_block(GenericArray::from_mut_slice(&mut last));
+                cipher.encrypt_block((&mut last).into());
                 let next: Vec<u8> = block.to_vec();
                 block.iter_mut().zip(last).for_each(|(b, l)| *b ^= l);
                 last[..next.len()].copy_from_slice(&next);
@@ -594,7 +594,7 @@ impl Hash {
     fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
         macro_rules! run {
             ($d:ty) => {{
-                let mut m = <Hmac<$d> as Mac>::new_from_slice(key).unwrap();
+                let mut m = <Hmac<$d> as KeyInit>::new_from_slice(key).unwrap();
                 m.update(data);
                 m.finalize().into_bytes().to_vec()
             }};

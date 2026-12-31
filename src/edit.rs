@@ -308,6 +308,12 @@ impl Editor {
         self.msg(WM_USER + 52, 0, mut_ptr(&mut r)); // EM_EXGETSEL
         r
     }
+    /// Where the view is scrolled to, in pixels.
+    pub unsafe fn scroll(self) -> (i32, i32) {
+        let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        self.msg(WM_USER + 221, 0, mut_ptr(&mut p)); // EM_GETSCROLLPOS
+        (p.x, p.y)
+    }
     pub unsafe fn slot(self) -> i16 {
         self.para().style
     }

@@ -56,7 +56,79 @@ impl Track {
         }
     }
 }
+/// A finger on the track.
+#[derive(Clone, Copy)]
+pub struct Contact {
+    id: u32,
+    y: i32,
+    grab: i32,
+    moved: bool,
+}
 impl App {
+    /// How much of the page's right side the track has, shown or not: more
+    /// where a finger can use it. The outermost 5 still resize the window.
+    pub(super) fn track_width(&self) -> i32 {
+        if self.touch_screen { 48 } else { 18 }
+    }
+    pub(super) fn track_visible(&self) -> bool {
+        self.scrollbar.get() || self.track_hover.get() || self.drag.get().is_some()
+            || self.touch_track.get().is_some()
+    }
+    /// Takes what a finger does on the track; false for anything else.
+    pub(super) unsafe fn track_pointer(&self, msg: u32, w: usize, l: isize) -> bool {
+        let id = w as u16 as u32;
+        if msg == WM_POINTERDOWN {
+            let mut kind = 0;
+            if windows_sys::Win32::UI::Input::Pointer::GetPointerType(id, &mut kind) == 0
+                || kind != PT_TOUCH
+            {
+                return false;
+            }
+        }
+        let mut pt = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+        ScreenToClient(self.hwnd, &mut pt);
+        let cancel = msg == WM_POINTERCAPTURECHANGED
+            || (w >> 16) as u32 & POINTER_MESSAGE_FLAG_CANCELED != 0;
+        self.touch_scroll(id, pt, msg, cancel)
+    }
+    /// A tap turns the page, and a finger that moves goes through the whole
+    /// document, wherever in the track it started. All it does comes here,
+    /// also when it leaves the track.
+    pub(super) unsafe fn touch_scroll(&self, id: u32, pt: POINT, msg: u32, cancel: bool) -> bool {
+        if msg == WM_POINTERDOWN && !cancel {
+            if self.touch_track.get().is_some() || self.drag.get().is_some()
+                || !self.on_track(pt) || self.job.borrow().is_some()
+            {
+                return false;
+            }
+            let t = self.track();
+            if t.range == 0 {
+                return true;
+            }
+            let grab = if t.part(pt.y) == Part::Thumb { pt.y - t.thumb } else { t.size / 2 };
+            self.touch_track.set(Some(Contact { id, y: pt.y, grab, moved: false }));
+            self.redraw();
+            return true;
+        }
+        let Some(mut c) = self.touch_track.get().filter(|c| c.id == id) else {
+            return false;
+        };
+        if cancel || self.job.borrow().is_some() {
+            self.touch_track.set(None);
+            self.redraw();
+            return true;
+        }
+        c.moved |= (pt.y - c.y).abs() >= self.px(6);
+        self.touch_track.set((msg != WM_POINTERUP).then_some(c));
+        let t = self.track();
+        if c.moved {
+            self.scroll_to(pt.y - t.top - c.grab, t.bottom - t.top - t.size, t.range);
+        } else if msg == WM_POINTERUP && self.on_track(pt) {
+            self.scroll_step(t.part(c.y));
+        }
+        self.redraw();
+        true
+    }
     unsafe fn track(&self) -> Track {
         let e = self.edit.get();
         let mut r = zeroed();
@@ -149,6 +221,7 @@ impl App {
             return true;
         }
         SetCapture(self.hwnd);
+        self.redraw();
         self.drag.set(Some(Drag {
             part,
             grab: pt.y - track.thumb,
@@ -181,6 +254,7 @@ impl App {
     }
     pub unsafe fn end_scroll(&self) {
         self.drag.set(None);
+        self.redraw();
         KillTimer(self.hwnd, REPEAT);
         if GetCapture() == self.hwnd {
             ReleaseCapture();

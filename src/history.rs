@@ -3,7 +3,8 @@
 //!
 //! Each document has a folder `History/<md5 of its path>/` beside
 //! settings.txt, holding `document.txt` (the document's path) and versions
-//! named `<unix milliseconds>-<s|a>.<ext>`: `s` for a save, `a` for auto save.
+//! named `<unix milliseconds>-<s|a|c>.<ext>`: `s` for a save, `a` for auto save,
+//! `c` for what another device had when two changed the document at once.
 //! A version is a whole file in a format Wordpad++ opens (an auto save
 //! version is the recovery draft, so a .txt document's may be .rtf).
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -71,9 +72,35 @@ fn folder_in(root: &Path, doc: &Path) -> PathBuf {
     root.join(key(doc))
 }
 
-/// The versions of `doc`, newest first.
+/// The versions of `doc`, newest first. In Ditto, also those that another
+/// device had and that were taken in elsewhere: when that device removes its
+/// copy, Syncthing keeps it here.
 pub fn list(doc: &Path) -> Vec<Version> {
-    root().map(|r| list_in(&r, doc)).unwrap_or_default()
+    let mut all = root().map(|r| list_in(&r, doc)).unwrap_or_default();
+    let is = |v: &Version, bytes: &[u8]| v.size == bytes.len() as u64 && fs::read(&v.file).is_ok_and(|b| b == bytes);
+    for v in elsewhere(doc).unwrap_or_default() {
+        if fs::read(&v.file).is_ok_and(|b| !all.iter().any(|w| is(w, &b))) {
+            all.push(v);
+        }
+    }
+    all.sort_by(|a, b| b.time.cmp(&a.time).then(a.auto.cmp(&b.auto)));
+    all
+}
+fn elsewhere(doc: &Path) -> Option<Vec<Version>> {
+    let doc = fs::canonicalize(doc).ok()?;
+    let ditto = crate::sync::ditto()?;
+    let kept = ditto.join(".stversions").join(doc.parent()?.strip_prefix(&ditto).ok()?);
+    let versions = fs::read_dir(kept).ok()?.flatten().filter_map(|e| {
+        let file = e.path();
+        // Named after the copy, with the time it was kept: `a~20261226-140500.txt`.
+        let (stem, ext) = (file.file_stem()?.to_str()?, file.extension().map_or_else(String::new, |x| format!(".{}", x.to_string_lossy())));
+        let stem = stem.rsplit_once('~').filter(|(_, t)| t.len() == 15 && t.bytes().all(|b| b.is_ascii_digit() || b == b'-')).map_or(stem, |s| s.0);
+        let copy = crate::conflicts::copy(&doc.with_file_name(format!("{stem}{ext}")))?;
+        let meta = e.metadata().ok()?;
+        let time = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        (copy.of == doc).then(|| Version { time, auto: false, ext: extension(&doc), size: meta.len(), file })
+    });
+    Some(versions.collect())
 }
 
 pub fn list_in(root: &Path, doc: &Path) -> Vec<Version> {
@@ -89,7 +116,7 @@ pub fn list_in(root: &Path, doc: &Path) -> Vec<Version> {
             let (time, kind) = stem.split_once('-')?;
             let auto = match kind {
                 "a" => true,
-                "s" => false,
+                "s" | "c" => false,
                 _ => return None,
             };
             Some(Version {
@@ -106,17 +133,17 @@ pub fn list_in(root: &Path, doc: &Path) -> Vec<Version> {
 }
 
 /// Keeps the file just saved at `doc` as a version. With a password, the
-/// versions from before the document was encrypted are encrypted too.
-pub fn record_save(doc: &Path, password: Option<&Password>) {
-    if let (Some(root), true) = (root(), applies(doc)) {
-        if let Ok(bytes) = fs::read(doc) {
-            let _ = record_in(&root, doc, &extension(doc), &bytes, false, now());
-        }
-        if let Some(password) = password {
-            protect(&root, doc, password);
-        }
+/// versions from before the document was encrypted are encrypted too. False
+/// if one of them still isn't.
+pub fn record_save(doc: &Path, password: Option<&Password>) -> bool {
+    let (Some(root), true) = (root(), applies(doc)) else { return true };
+    if let Ok(bytes) = fs::read(doc) {
+        let _ = record_in(&root, doc, &extension(doc), &bytes, false, now());
     }
+    password.is_none_or(|p| protect(&root, doc, p))
 }
+/// Said when it is false.
+pub const OPEN_VERSIONS: &str = "Saved, but some earlier versions of this document couldn't be encrypted. They are tried again at the next save.";
 
 /// Keeps what the file at `doc` holds before it is saved over, unless that
 /// is the last version saved here: the first save of a document made
@@ -159,20 +186,40 @@ pub fn keep_copy(file: &Path, password: Option<&Password>) {
     }
 }
 
-/// Encrypts the versions of `doc` that anyone could read.
-fn protect(root: &Path, doc: &Path, password: &Password) {
+/// Encrypts the versions of `doc` that anyone could read. False if one
+/// couldn't be.
+fn protect(root: &Path, doc: &Path, password: &Password) -> bool {
+    let mut all = true;
     for v in list_in(root, doc) {
         if fs::File::open(&v.file).is_ok_and(crypt::is_locked_in) {
             continue;
         }
         let locked = fs::read(&v.file).map_err(|e| e.to_string()).and_then(|b| crypt::lock_copy(&b, &v.ext, password));
-        if let Ok(bytes) = locked {
-            let temp = v.file.with_extension("partial");
-            if fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &v.file)).is_err() {
-                let _ = fs::remove_file(&temp);
-            }
+        let temp = v.file.with_extension("partial");
+        if !locked.is_ok_and(|bytes| fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &v.file)).is_ok()) {
+            let _ = fs::remove_file(&temp);
+            all = false;
         }
     }
+    all
+}
+
+/// Keeps what another device made of `doc` at the same time, and looks that
+/// it is there. With a password it is encrypted before it is written.
+pub fn keep_other(doc: &Path, bytes: &[u8], password: Option<&Password>, time: u64) -> std::result::Result<(), String> {
+    let root = root().ok_or("the settings folder can't be found")?;
+    if bytes.len() as u64 > KEEP_BYTES {
+        return Err(format!("it is larger than {} MB", KEEP_BYTES >> 20));
+    }
+    let ext = extension(doc);
+    let locked = match password {
+        Some(p) if !crypt::is_locked_in(std::io::Cursor::new(bytes)) => Some(crypt::lock_copy(bytes, &ext, p)?),
+        _ => None,
+    };
+    let bytes = locked.as_deref().unwrap_or(bytes);
+    record(&root, doc, &ext, bytes, 'c', time).map_err(|e| e.to_string())?;
+    let there = |v: &Version| v.size == bytes.len() as u64 && fs::read(&v.file).is_ok_and(|b| b == bytes);
+    if list_in(&root, doc).iter().any(there) { Ok(()) } else { Err("it couldn't be written".into()) }
 }
 
 /// Keeps an auto save draft of `doc` (in format `ext`) as a version, at
@@ -186,6 +233,10 @@ pub fn record_auto(doc: &Path, ext: &str, bytes: &[u8]) {
 /// Adds a version unless it repeats the newest one. Returns whether it was
 /// added.
 pub fn record_in(root: &Path, doc: &Path, ext: &str, bytes: &[u8], auto: bool, time: u64) -> std::io::Result<bool> {
+    record(root, doc, ext, bytes, if auto { 'a' } else { 's' }, time)
+}
+fn record(root: &Path, doc: &Path, ext: &str, bytes: &[u8], kind: char, time: u64) -> std::io::Result<bool> {
+    let auto = kind == 'a';
     if bytes.is_empty() && !crate::files::is_text(ext) {
         return Ok(false);
     }
@@ -205,7 +256,7 @@ pub fn record_in(root: &Path, doc: &Path, ext: &str, bytes: &[u8], auto: bool, t
     }
     // Two versions in the same millisecond get the next free one.
     let mut time = time;
-    let name = |t: u64| folder.join(format!("{t}-{}.{ext}", if auto { "a" } else { "s" }));
+    let name = |t: u64| folder.join(format!("{t}-{kind}.{ext}"));
     while name(time).exists() {
         time += 1;
     }
@@ -343,7 +394,7 @@ pub fn page_row(v: &crate::onenote_write::merge::PageVersion) -> (String, String
     let by = if v.author.is_empty() { "Page version".into() } else { format!("By {}", v.author) };
     (when(&time), by)
 }
-/// "Saved" or "Auto save", and the size, for a version's second line.
+/// "Saved", "Auto save" or "From another device", and the size, for a version's second line.
 pub fn detail(v: &Version) -> String {
     let size = if v.size < 1024 {
         format!("{} bytes", v.size)
@@ -352,5 +403,6 @@ pub fn detail(v: &Version) -> String {
     } else {
         format!("{:.1} MB", v.size as f64 / (1u64 << 20) as f64)
     };
-    format!("{} · {size}", if v.auto { "Auto save" } else { "Saved" })
+    let other = v.file.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-c") || n.to_string_lossy().contains(".sync-conflict-"));
+    format!("{} · {size}", if v.auto { "Auto save" } else if other { "From another device" } else { "Saved" })
 }

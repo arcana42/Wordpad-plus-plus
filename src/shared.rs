@@ -6,6 +6,11 @@ pub const FONTS: [&str; 14] = [
     "Arial", "Calibri", "Cambria", "Cascadia Mono", "Comic Sans MS", "Consolas", "Courier New",
     "Georgia", "Palatino Linotype", "Segoe UI", "Tahoma", "Times New Roman", "Trebuchet MS", "Verdana",
 ];
+/// Whether a font is known to have no Chinese, Japanese or Korean.
+pub fn latin(face: &str) -> bool {
+    const MORE: [&str; 11] = ["Aptos", "Aptos Display", "Calibri Light", "Cambria Math", "Caladea", "Carlito", "Garamond", "Helvetica", "Liberation Sans", "Liberation Serif", "Liberation Mono"];
+    FONTS.iter().chain(&MORE).any(|f| f.eq_ignore_ascii_case(face))
+}
 /// The sizes the Size menu lists, in points.
 pub const SIZES: [i32; 17] = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72];
 

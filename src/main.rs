@@ -29,6 +29,10 @@ mod history;
 mod ink;
 mod drafts;
 mod shared;
+mod swap;
+mod conflicts;
+mod watch;
+mod sync;
 mod recent;
 mod shapes;
 

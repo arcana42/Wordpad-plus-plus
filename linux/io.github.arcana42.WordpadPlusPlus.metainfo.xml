@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.arcana42.WordpadPlusPlus</id>
+  <name>Wordpad++</name>
+  <summary>Edit documents and OneNote notebooks</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-2.0-only</project_license>
+  <developer id="com.wordpad-plus-plus">
+    <name>Wordpad++</name>
+  </developer>
+  <developer_name>Wordpad++</developer_name>
+  <update_contact>joe@wordpad-plus-plus.com</update_contact>
+  <description>
+    <p>Wordpad++ is a document and notebook editor for Linux and Windows, with one window for Word documents, OneNote notebooks and Obsidian vaults.</p>
+    <ul>
+      <li>Edits Word (.docx), OpenDocument (.odt), RTF and text documents</li>
+      <li>Opens and saves OneNote notebooks (.one, .onetoc2 and .onepkg)</li>
+      <li>Opens and saves the Markdown notes of Obsidian vaults</li>
+      <li>Exports PDF, and protects documents and notebooks with a password</li>
+      <li>Keeps a folder the same on your computers and phones through Syncthing, a separate program</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">WordpadPlusPlus.desktop</launchable>
+  <icon type="stock">io.github.arcana42.WordpadPlusPlus</icon>
+  <icon type="remote" width="512" height="512">https://raw.githubusercontent.com/arcana42/Wordpad-plus-plus/main/icons/Writer-Blue-Quill.png</icon>
+  <url type="homepage">https://github.com/arcana42/Wordpad-plus-plus</url>
+  <url type="bugtracker">https://github.com/arcana42/Wordpad-plus-plus/issues</url>
+  <url type="vcs-browser">https://github.com/arcana42/Wordpad-plus-plus</url>
+  <categories>
+    <category>Office</category>
+    <category>WordProcessor</category>
+  </categories>
+  <provides>
+    <binary>wordpad-plus-plus</binary>
+    <mediatype>application/vnd.openxmlformats-officedocument.wordprocessingml.document</mediatype>
+    <mediatype>application/vnd.oasis.opendocument.text</mediatype>
+    <mediatype>application/rtf</mediatype>
+    <mediatype>application/onenote</mediatype>
+    <mediatype>text/markdown</mediatype>
+    <mediatype>text/plain</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.9.0" date="@DATE@"/>
+  </releases>
+</component>

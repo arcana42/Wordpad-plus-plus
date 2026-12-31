@@ -593,10 +593,8 @@ pub fn open(path: &std::path::Path, password: Option<&Password>) -> Option<Resul
     } else {
         return None;
     };
-    // What the pages are changed from is taken first: a change made while
-    // they are read is noticed when they are saved.
-    let seen = crate::onenote_write::SeenPages::of(path, password);
-    Some(read(path, password).map(|mut sections| {
+    let (seen, read) = crate::onenote_write::SeenPages::while_reading(path, password, || read(path, password));
+    Some(read.map(|mut sections| {
         seen.give(&mut sections);
         sections
     }))
@@ -764,7 +762,7 @@ fn folder(dir: &std::path::Path, group: &str, depth: usize, budget: &mut usize, 
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let label = |n: &str| if group.is_empty() { n.to_owned() } else { format!("{group} › {n}") };
         if p.is_dir() {
-            if depth < 8 && name != "OneNote_RecycleBin" {
+            if depth < 8 && !crate::watch::left_out(&name) {
                 folder(&p, &label(&name), depth + 1, budget, password, out)?;
             }
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("one")) {
@@ -1163,17 +1161,17 @@ fn paragraph(t: &RichText) -> Paragraph {
         let level = s.strip_prefix('h')?.parse::<usize>().ok()?;
         (1..=6).contains(&level).then_some(level)
     });
-    let mut layout = Layout {
-        align: match t.paragraph_alignment() {
-            onenote_parser::property::rich_text::ParagraphAlignment::Center => 2,
-            onenote_parser::property::rich_text::ParagraphAlignment::Right => 3,
-            _ => 1,
-        },
-        ..Default::default()
+    use onenote_parser::property::rich_text::ParagraphAlignment as Align;
+    // The text's own value counts; without one, its style's.
+    let align = match t.paragraph_alignment() {
+        Align::Left | Align::Unknown => base.paragraph_alignment().unwrap_or(Align::Left),
+        own => own,
     };
+    let space = |own: f32, style: Option<f32>| if own != 0. { own } else { style.unwrap_or(0.) };
+    let mut layout = Layout { align: match align { Align::Center => 3, Align::Right => 2, _ => 1 }, ..Default::default() };
     // Spacing is in half-inch units: 720 twips.
-    layout.before = (t.paragraph_space_before() * 720.).round().clamp(0., 7200.) as i32;
-    layout.after = (t.paragraph_space_after() * 720.).round().clamp(0., 7200.) as i32;
+    layout.before = (space(t.paragraph_space_before(), base.paragraph_space_before()) * 720.).round().clamp(0., 7200.) as i32;
+    layout.after = (space(t.paragraph_space_after(), base.paragraph_space_after()) * 720.).round().clamp(0., 7200.) as i32;
     let font_for = |s: &onenote_parser::contents::ParagraphStyling| {
         let mut f = Font {
             face: s
@@ -1332,6 +1330,8 @@ fn table(t: &onenote_parser::contents::Table) -> Table {
     if rows.is_empty() {
         rows.push(vec![vec![Paragraph::default()]]);
     }
+    // The number of columns, and then a bit for each.
+    rows[0][0][0].extra.placement.fixed = t.cols_locked().iter().skip(1).any(|&b| b != 0);
     // Column widths are in half-inch units.
     let widths: Vec<usize> = t
         .col_widths()

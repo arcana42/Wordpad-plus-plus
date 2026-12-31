@@ -291,7 +291,7 @@ impl Flyout {
         // In flyouts a checked command keeps its icon and shows the check on the right.
         if row.checked && !matches!(row.icon, Icon::None) {
             row.checked = false;
-            row.detail = "✓".into();
+            row.detail = format!("{} ✓", row.detail).trim_start().into();
         }
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let b = row_button(&row, if split.is_some() { 163 } else { 194 });

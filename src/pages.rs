@@ -855,7 +855,7 @@ impl Flow {
             let origin = if meta.centered_table {
                 (width0 - width) / 2
             } else {
-                0
+                px(meta.table_left)
             };
             let weights: Vec<_> = row
                 .iter()

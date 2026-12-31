@@ -113,6 +113,9 @@ const RESET: u16 = 38;
 const RULER: u16 = 39;
 /// Posted when the box for renaming a tab loses the focus.
 const RENAME_DONE: u32 = WM_APP + 41;
+const SYNC_TIMER: usize = 62;
+const TOAST_TIMER: usize = 63;
+const WATCH_TIMER: usize = 64;
 const OBJECTS: u16 = 40;
 const DIALOG: u16 = 41;
 const ABOUT: u16 = 42;
@@ -140,18 +143,43 @@ enum Outcome {
     Notebook(Vec<onenote::Section>),
     Vault(obsidian::Opened),
     /// `kept`: the version history has what the file held before.
-    Saved { preserved: bool, kept: bool },
+    Saved { preserved: bool, saved: files::Saved },
     ConfirmRebuild(Content),
     /// Another program has written the file since it was opened: nothing was
     /// saved yet.
     Changed(Content, Option<Arc<preserve::Source>>),
+}
+/// Reads any file Wordpad++ can open.
+fn read_any(path: &std::path::Path, password: Option<&Password>) -> files::Result<Outcome> {
+    if let Some(notebook) = onenote::open(path, password) {
+        return notebook.map(Outcome::Notebook);
+    }
+    // A vault folder, or a note inside one, opens the whole vault.
+    if let Some(vault) = obsidian::open(path) {
+        return vault.map(Outcome::Vault);
+    }
+    files::open_with(path, password).map(|(c, b)| Outcome::Open(c, b))
+}
+/// The selection in an editor and how far it is scrolled.
+struct Place(edit::Range, (i32, i32));
+impl Place {
+    unsafe fn of(e: Editor) -> Self {
+        Self(e.selection(), e.scroll())
+    }
+    /// Goes there in the document as it is now, or to its end.
+    unsafe fn give(self, e: Editor) {
+        e.msg(EM_SETSEL, self.0.start.max(0) as _, self.0.end.max(0) as _);
+        let mut to = POINT { x: self.1 .0, y: self.1 .1 };
+        e.msg(WM_USER + 222, 0, mut_ptr(&mut to)); // EM_SETSCROLLPOS
+    }
 }
 struct Job {
     path: PathBuf,
     task: Task,
     /// With what the document's file was when it was read, or is now that it
     /// is saved.
-    worker: JoinHandle<files::Result<(Outcome, autosave::Stamp)>>,
+    /// The last one stands for its files, looked at before they were read.
+    worker: JoinHandle<files::Result<(Outcome, autosave::Stamp, Option<u64>)>>,
 }
 struct App {
     hwnd: HWND,
@@ -180,12 +208,17 @@ struct App {
     ink: Cell<Option<u32>>,
     marker: Cell<Option<u32>>,
     autosave: autosave::AutoSave,
+    /// Notices changes that others make to the open document.
+    watch: crate::watch::Watch<Outcome>,
     /// The open document's password. File → Encryption is on while it has one.
     password: RefCell<Option<Password>>,
     recent: RefCell<recent::Recent>,
     folded: Cell<bool>,
     status: Cell<bool>,
     scrollbar: Cell<bool>,
+    track_hover: Cell<bool>,
+    touch_track: Cell<Option<scroll::Contact>>,
+    touch_screen: bool,
     wrap: Cell<u16>,
     units: Cell<u16>,
     wheel_delta: Cell<i32>,
@@ -303,11 +336,16 @@ impl App {
             ink: Cell::new(Some(0)),
             marker: Cell::new(Some(0)),
             autosave: autosave::AutoSave::new(),
+            watch: Default::default(),
             password: RefCell::default(),
             recent: RefCell::new(recent::Recent::load()),
             folded: Cell::new(false),
             status: Cell::new(prefs.status),
             scrollbar: Cell::new(prefs.scrollbar),
+            track_hover: Cell::new(false),
+            touch_track: Cell::new(None),
+            // NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH
+            touch_screen: GetSystemMetrics(SM_DIGITIZER) & 3 != 0,
             wrap: Cell::new(WINDOW_WRAP),
             units: Cell::new(INCHES),
             wheel_delta: Cell::new(0),
@@ -559,14 +597,7 @@ impl App {
         let own = matches!(task, Task::Write(_)) && self.path.borrow().as_ref() == Some(&path);
         let was = own.then(|| self.autosave.stamp.get()).unwrap_or_default();
         let work = move || match data {
-            None => match onenote::open(&target, password.as_ref()) {
-                Some(notebook) => notebook.map(Outcome::Notebook),
-                // A vault folder, or a note inside one, opens the whole vault.
-                None => match obsidian::open(&target) {
-                    Some(vault) => vault.map(Outcome::Vault),
-                    None => files::open_with(&target, password.as_ref()).map(|(c, b)| Outcome::Open(c, b)),
-                },
-            },
+            None => read_any(&target, password.as_ref()),
             Some(content) => {
                 if autosave::changed_since(&target, was) {
                     return Ok(Outcome::Changed(content, source));
@@ -576,22 +607,28 @@ impl App {
                         let Some(bytes) = source.save(doc) else {
                             return Ok(Outcome::ConfirmRebuild(content));
                         };
-                        let kept = files::write_package(&target, &source.ext, &bytes, password.as_ref(), was)?;
-                        history::record_save(&target, password.as_ref());
-                        return Ok(Outcome::Saved { preserved: true, kept });
+                        let mut saved = files::write_package(&target, &source.ext, &bytes, password.as_ref(), was)?;
+                        if !history::record_save(&target, password.as_ref()) {
+                            saved.trouble = Some(history::OPEN_VERSIONS);
+                        }
+                        return Ok(Outcome::Saved { preserved: true, saved });
                     }
                 }
-                let kept = files::save_over(&target, &extension(&target), content, password.as_ref(), was)?;
-                history::record_save(&target, password.as_ref());
-                Ok(Outcome::Saved { preserved: false, kept })
+                let mut saved = files::save_over(&target, &extension(&target), content, password.as_ref(), was)?;
+                if !history::record_save(&target, password.as_ref()) {
+                    saved.trouble = Some(history::OPEN_VERSIONS);
+                }
+                Ok(Outcome::Saved { preserved: false, saved })
             }
         };
         let file = path.clone();
+        let reads = matches!(task, Task::Read(_));
         let worker = std::thread::spawn(move || {
+            let files = reads.then(|| crate::watch::survey(&file).0);
             let before = autosave::stamp(Some(&file));
             let done = work()?;
-            let now = if matches!(done, Outcome::Saved { .. }) { autosave::stamp(Some(&file)) } else { before };
-            Ok((done, now))
+            let now = if let Outcome::Saved { saved, .. } = &done { saved.stamp } else { before };
+            Ok((done, now, files))
         });
         self.job.replace(Some(Job { task, path, worker }));
         EnableWindow(self.edit.get().0, 0);
@@ -615,9 +652,9 @@ impl App {
         for a in self.page_areas(self.edit.get().0) { EnableWindow(a.editor.0, 1); }
         let mut then = None;
         let done = worker.join().unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()));
-        let (done, stamp) = match done {
-            Ok((done, stamp)) => (Ok(done), stamp),
-            Err(err) => (Err(err), Default::default()),
+        let (done, stamp, files) = match done {
+            Ok((done, stamp, files)) => (Ok(done), stamp, files),
+            Err(err) => (Err(err), Default::default(), None),
         };
         match done {
             Err(err) if err == crypt::LOCKED || err == crypt::WRONG => {
@@ -696,7 +733,7 @@ impl App {
                     return;
                 }
             }
-            Ok(Outcome::Saved { kept, .. }) if self.in_notebook() && matches!(task, Task::Write(_)) => {
+            Ok(Outcome::Saved { saved, .. }) if self.in_notebook() && matches!(task, Task::Write(_)) => {
                 // A notebook or vault was saved as one document. That is the
                 // document to go on with, so open it: its tabs belong to the
                 // files it came from.
@@ -709,14 +746,14 @@ impl App {
                     }
                     _ => {
                         let password = self.password.borrow().clone();
-                        if !kept {
-                            self.message("Saved. The version history could not take the file that was there before.", MB_ICONWARNING);
+                        if let Some(trouble) = saved.trouble {
+                            self.message(trouble, MB_ICONWARNING);
                         }
                         return self.start(path, Task::Read(password), None);
                     }
                 }
             }
-            Ok(Outcome::Saved { preserved, kept }) => match task {
+            Ok(Outcome::Saved { preserved, saved }) => match task {
                 Task::Write(action) => {
                     self.recent.borrow_mut().remember(&path);
                     self.reset_draft(Some(&path));
@@ -727,7 +764,10 @@ impl App {
                         self.note.replace("Saved with original layout".into());
                         SetTimer(self.hwnd,3,3000,None);
                     }else{self.source.take();}
-                    self.not_kept(kept);
+                    if let Some(trouble) = saved.trouble {
+                        self.note.replace(trouble.into());
+                        SetTimer(self.hwnd, 3, 6000, None);
+                    }
                     self.set_clean();
                     then = action;
                 }
@@ -739,18 +779,11 @@ impl App {
                 _ => {}
             },
         }
+        self.watch.restart(files);
         SetFocus(self.edit.get().0);
         self.update();
         if let Some(action) = then {
             self.perform(action);
-        }
-    }
-    /// Says so when the version history could not take what a file held before
-    /// it was saved over.
-    unsafe fn not_kept(&self, kept: bool) {
-        if !kept {
-            self.note.replace("Saved. The file's previous version could not be kept in Versions.".into());
-            SetTimer(self.hwnd, 3, 6000, None);
         }
     }
     /// "vault" or "md" for an Obsidian vault or a Markdown file, or a
@@ -793,6 +826,138 @@ impl App {
         self.schedule_draft();
         self.update();
     }
+    /// File → Sync: sets it up the first time, and then turns it on and off.
+    unsafe fn toggle_sync(&self) {
+        use sync::Status;
+        match sync::status() {
+            Some(Status::New) => self.sync_window(),
+            Some(Status::On) => sync::turn(false),
+            Some(Status::Off) => sync::turn(true),
+            Some(Status::Unavailable(_, why)) => {
+                self.message(&why, MB_ICONINFORMATION);
+            }
+            Some(Status::Stopped) => {
+                if self.message(sync::START, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    sync::start();
+                }
+            }
+            None => {}
+        }
+        self.watch_sync();
+    }
+    unsafe fn sync_window(&self) {
+        tools::sync(self);
+        self.watch_sync();
+    }
+    /// Tells about a computer that connects while the user works.
+    unsafe fn watch_sync(&self) {
+        if sync::active() {
+            SetTimer(self.hwnd, SYNC_TIMER, 1000, None);
+        }
+    }
+    /// Says something at the bottom of the window for a few seconds, where
+    /// the status bar isn't shown.
+    unsafe fn toast(&self, text: &str) {
+        if IsIconic(self.hwnd) != 0 || !self.rename_box.get().is_null() {
+            return;
+        }
+        let (w, h) = self.dimensions();
+        self.tip_at(text, w / 2, h - 46);
+        SetTimer(self.hwnd, TOAST_TIMER, 6000, None);
+    }
+    /// Says something at the bottom of the window, wherever that is.
+    unsafe fn tell(&self, text: &str) {
+        if !self.status.get() {
+            self.toast(text);
+        }
+        self.note.replace(text.into());
+        SetTimer(self.hwnd, 3, 8000, None);
+        self.redraw();
+    }
+    /// Shows what others changed in the open document, unless the user is in
+    /// the middle of something: then the next time.
+    unsafe fn watch_tick(&self) {
+        use crate::watch::{self, Found};
+        let Some(path) = self.path.borrow().clone() else { return };
+        let busy = self.job.borrow().is_some()
+            || IsWindowEnabled(self.hwnd) == 0
+            || !GetCapture().is_null()
+            || self.drawing.borrow().is_some()
+            || self.float_drag.borrow().is_some()
+            || !self.rename_box.get().is_null();
+        if busy {
+            return;
+        }
+        let open = watch::Open { path: path.clone(), stamp: self.autosave.stamp.get(), password: self.password.borrow().clone() };
+        let Some((found, said)) = self.watch.look(open, read_any) else { return };
+        let news = match found {
+            Found::Changed(Outcome::Open(content, bytes), stamp) if !self.in_notebook() => {
+                let said = said.join(" ");
+                let what = if self.dirty() || self.version.borrow().is_some() {
+                    watch::BOTH
+                } else {
+                    self.refresh_document(path, content, bytes, stamp);
+                    watch::UPDATED
+                };
+                Some(if said.is_empty() { what.into() } else { said })
+            }
+            Found::Changed(Outcome::Notebook(sections), _) if self.in_notebook() && self.vault.borrow().is_none() => {
+                let (pages, both) = self.refresh_notebook(sections, None);
+                if pages == 0 && both.is_empty() {
+                    self.watch.has_all();
+                }
+                watch::news(pages, &both, &said)
+            }
+            Found::Changed(Outcome::Vault(v), _) if self.vault.borrow().is_some() => {
+                let (pages, both) = self.refresh_notebook(v.sections, Some(v.notes));
+                watch::news(pages, &both, &said)
+            }
+            // Not changed, or another kind of file now.
+            found => found.plainly(&said).unwrap_or(Some(watch::BOTH.into())),
+        };
+        if let Some(news) = news {
+            self.tell(&news);
+        }
+    }
+    /// Shows the document as its file has it now, at the same place.
+    unsafe fn refresh_document(&self, path: PathBuf, content: Content, bytes: Option<Vec<u8>>, stamp: autosave::Stamp) {
+        let place = Place::of(self.edit.get());
+        let password = self.password.borrow().clone();
+        let previous = self.edit.get().0;
+        let (finding, focus) = (self.finding.get(), GetFocus());
+        self.install(Some(path), content, bytes);
+        let e = self.edit.get();
+        if e.0 == previous {
+            return;
+        }
+        self.password.replace(password);
+        self.autosave.stamp.set(stamp);
+        if finding {
+            self.finding.set(true);
+            self.layout();
+        }
+        place.give(e);
+        if focus != previous && IsWindow(focus) != 0 {
+            SetFocus(focus);
+        }
+        self.update();
+    }
+    unsafe fn sync_tick(&self) {
+        if let Some(news) = sync::news() {
+            if !self.status.get() {
+                self.toast(&news);
+            }
+            self.note.replace(news);
+            SetTimer(self.hwnd, 3, 6000, None);
+            self.redraw();
+        }
+        if sync::ready() {
+            self.sync_window();
+        }
+        if !sync::active() {
+            KillTimer(self.hwnd, SYNC_TIMER);
+        }
+    }
     /// Shows an earlier version in place of the document at `doc`, as
     /// unsaved changes: saving puts that version back (and is itself kept as
     /// a version).
@@ -820,6 +985,11 @@ impl App {
                 self.message(&err, MB_ICONERROR);
                 return;
             }
+        }
+        if let Content::Rich(rtf) = &data {
+            let (_, paper, columns) = structure::rtf_setup(rtf);
+            objects.rtf_paper = paper;
+            objects.columns = Some(columns).filter(|c| c.count > 1);
         }
         match Editor::create(self.hwnd, data) {
             Err(err) => {
@@ -888,6 +1058,10 @@ impl App {
         if let Content::Document(doc) = &mut content {
             tools::capture_objects(self.edit.get(), doc)?;
             self.objects.borrow().restore(doc)?;
+        } else if let Content::Rich(rtf) = &mut content {
+            let o = self.objects.borrow();
+            let columns = o.columns.or(o.entries.first().and_then(|e| e.columns)).unwrap_or_default();
+            *rtf = structure::with_rtf_setup(std::mem::take(rtf), o.paper.or(o.rtf_paper), columns);
         }
         Ok(content)
     }
@@ -940,7 +1114,7 @@ impl App {
             return self.save_notebook_to(path, after);
         }
         if extension(&path)=="rtf" && (self.objects.borrow().margins.is_some()||!self.objects.borrow().entries.is_empty())
-            && self.message("RTF saves the continuous editing view. Headers, columns and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+            && self.message("RTF saves the continuous editing view. Headers, sections and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
         // Text files of any kind (.txt, .md, .log, ...) save as plain text.
         // Saving a text file back to itself doesn't ask: it is text already.
         let txt = files::is_text(&extension(&path)) && current.as_deref() != Some(path.as_path());
@@ -1254,6 +1428,13 @@ impl App {
             AUTO_COLOR | CLEAR_MARK => self.set_color(id == CLEAR_MARK, None),
             AUTO_SAVE => self.toggle_autosave(),
             ENCRYPT => self.toggle_encryption(),
+            SYNC => self.toggle_sync(),
+            SYNC_CONNECT => self.sync_window(),
+            SYNC_FOLDER => {
+                if let Some(folder) = sync::shown().folder {
+                    windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd, w!("open"), wide(&folder.to_string_lossy()).as_ptr(), null(), null(), SW_SHOW);
+                }
+            }
             SHOW_SCROLL => {
                 self.scrollbar.set(!self.scrollbar.get());
                 prefs::update(|p| p.scrollbar = self.scrollbar.get());
@@ -1376,6 +1557,19 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
     // The main message loop owns the box. Synchronous child notifications can reenter here.
 
     let app = &*p;
+    if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED)
+        && app.track_pointer(msg, w, l)
+    {
+        return 0;
+    }
+    if matches!(msg, WM_CANCELMODE | WM_SIZE | WM_KILLFOCUS) {
+        if app.touch_track.take().is_some() {
+            app.redraw();
+        }
+        if msg == WM_SIZE && app.drag.get().is_some() {
+            app.end_scroll();
+        }
+    }
     match msg {
         WM_MEASUREITEM if l != 0 => return app.measure_item(&mut *(l as *mut MEASUREITEMSTRUCT)),
         WM_DRAWITEM if l != 0 => return app.draw_item(&*(l as *const DRAWITEMSTRUCT)),
@@ -1455,7 +1649,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             }
             if l as HWND == app.edit.get().0
                 && (w >> 16) as u32 == EN_VSCROLL
-                && app.scrollbar.get()
+                && app.track_visible()
             {
                 app.redraw();
             }
@@ -1538,6 +1732,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
                 if id != 0 {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 }
+                let hot = app.on_track(point);
+                if app.track_hover.replace(hot) != hot {
+                    app.redraw();
+                }
                 if app.hover.replace(id) != id {
                     app.hover_changed(id);
                     app.redraw();
@@ -1566,6 +1764,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             }
         }
         WM_MOUSELEAVE => {
+            app.track_hover.set(false);
             app.hover.set(0);
             app.hide_tip();
             app.redraw();
@@ -1577,6 +1776,12 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             1 => app.finish(),
             ui::notebook::TIP_TIMER => app.show_tip(),
             autosave::TIMER => app.draft_tick(),
+            SYNC_TIMER => app.sync_tick(),
+            WATCH_TIMER => app.watch_tick(),
+            TOAST_TIMER => {
+                KillTimer(h, TOAST_TIMER);
+                app.hide_tip();
+            }
             4 => app.repeat_scroll(),
             2 => {
                 KillTimer(h, 2);
@@ -1608,6 +1813,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
         WM_CLOSE => app.request(Action::Close),
         WM_DESTROY => {
             onenote_write::forget_played();
+            sync::leave();
             PostQuitMessage(0)
         }
         _ => return DefWindowProcW(h, msg, w, l),
@@ -1857,6 +2063,7 @@ unsafe fn run() -> files::Result<()> {
         ui::dialogs::set_mode(true);
     }
     let _dialogs = ui::dialogs::watch(&app);
+    SetTimer(h, WATCH_TIMER, crate::watch::EVERY, None);
     DragAcceptFiles(h, 1);
     app.layout();
     app.update();
@@ -1868,6 +2075,9 @@ unsafe fn run() -> files::Result<()> {
     } else {
         app.resume_draft(None);
     }
+    // A code from before that still works.
+    sync::resume();
+    app.watch_sync();
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         if !shortcut(&app, &msg) {

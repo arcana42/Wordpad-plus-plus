@@ -18,6 +18,7 @@ use crate::files::Result;
 use crate::note_tags;
 use crate::odt::{Block, Font, Paragraph, Table};
 use crate::onenote::{Page, Section, Seen};
+use crate::swap::Holds;
 pub use merge::{History, SectionFile, SeenPages, Sources};
 
 // ----- Revision store ---------------------------------------------------------
@@ -137,6 +138,8 @@ struct Store {
     buf: Vec<u8>,
     next_list: u32,
     transactions: Vec<(u32, u32)>,
+    /// A table of contents, which has checksums of its own.
+    toc: bool,
 }
 impl Store {
     fn new() -> Self {
@@ -145,6 +148,7 @@ impl Store {
             buf: vec![0; 1024],
             next_list: 0x10,
             transactions: vec![],
+            toc: false,
         }
     }
     fn align(&mut self) {
@@ -177,7 +181,8 @@ impl Store {
             let size = 4 + if base > 0 { 12 } else { 0 } + n.body.len() as u32;
             debug_assert!(size < 0x2000);
             // Uncompressed references: an 8-byte offset and a 4-byte size.
-            let header = (n.id as u32 & 0x3FF) | (size << 10) | (base << 27);
+            // The last bit means nothing. OneNote always sets it.
+            let header = (n.id as u32 & 0x3FF) | (size << 10) | (base << 27) | (self.toc as u32) << 31;
             b.extend_from_slice(&header.to_le_bytes());
             if let Some(r) = n.target {
                 b.extend_from_slice(&r.stp.to_le_bytes());
@@ -203,7 +208,9 @@ impl Store {
             log.extend_from_slice(&id.to_le_bytes());
             log.extend_from_slice(&count.to_le_bytes());
         }
-        let crc = crc32fast::hash(&log);
+        // With the wrong one OneNote takes a table of contents for damaged:
+        // it doesn't find the notebook, and removes the file.
+        let crc = if self.toc { mso_crc32(&log) } else { crc32fast::hash(&log) };
         log.extend_from_slice(&1u32.to_le_bytes());
         log.extend_from_slice(&crc.to_le_bytes());
         log.extend_from_slice(&NIL_REF.stp.to_le_bytes());
@@ -793,6 +800,7 @@ fn write_store(
 ) -> Result<Vec<u8>> {
     let mut store = Store::new();
     store.note = password.map(Note::new).transpose()?;
+    store.toc = legacy;
     let mut root = vec![];
     let mut b = vec![];
     spaces[0].gosid.bytes(&mut b);
@@ -866,7 +874,8 @@ fn indents() -> Value {
 /// A paragraph's alignment and spacing, which is in half inches.
 fn paragraph_props(l: &crate::odt::Layout) -> [(u32, Value); 3] {
     [
-        (prop::PARAGRAPH_ALIGNMENT, Value::U8(match l.align { 2 => 1, 3 => 2, _ => 0 })),
+        // OneNote: 1 center, 2 right. Here, as in Rich Edit: 2 right, 3 center.
+        (prop::PARAGRAPH_ALIGNMENT, Value::U8(match l.align { 2 => 2, 3 => 1, _ => 0 })),
         (prop::SPACE_BEFORE, float(l.before as f32 / 720.)),
         (prop::SPACE_AFTER, float(l.after as f32 / 720.)),
     ]
@@ -1068,26 +1077,33 @@ impl PageWriter {
         let mut text_all = String::new();
         let mut bounds = vec![];
         let mut formats = vec![];
-        let mut last_link: Option<String> = None;
+        let mut last_link: Option<&str> = None;
+        // Run offsets are UTF-16 units, including hidden hyperlink fields.
+        let mut units = 0usize;
         for (f, t) in runs {
             if f.attachment.is_some() || t.is_empty() {
                 continue;
             }
             if let Some(url) = &f.link {
-                if last_link.as_deref() != Some(url.as_str()) {
+                if last_link != Some(url.as_str()) {
                     let field = format!("\u{fddf}HYPERLINK \"{}\"", url.replace('"', "%22"));
                     if !text_all.is_empty() {
-                        bounds.push(text_all.encode_utf16().count() as u32);
+                        bounds.push(units as u32);
                     }
+                    units += field.encode_utf16().count();
                     text_all.push_str(&field);
                     formats.push(self.run_style(f, true));
                 }
             }
-            last_link = f.link.clone();
+            last_link = f.link.as_deref();
             if !text_all.is_empty() {
-                bounds.push(text_all.encode_utf16().count() as u32);
+                bounds.push(units as u32);
             }
-            text_all.push_str(&t.replace(['\r', '\n'], "\u{000b}"));
+            // CR and LF each become one vertical tab, also one UTF-16 unit.
+            for ch in t.chars() {
+                units += ch.len_utf16();
+                text_all.push(if matches!(ch, '\r' | '\n') { '\u{000b}' } else { ch });
+            }
             formats.push(self.run_style(f, false));
         }
         let mut props = vec![
@@ -1301,8 +1317,9 @@ impl PageWriter {
         let columns = t.rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let widths = column_widths(t, columns);
         let rows: Vec<ExGuid> = t.rows.iter().map(|row| self.row(row, &widths)).collect();
+        let fixed = t.rows.first().and_then(|r| r.first()?.first()).is_some_and(|p| p.extra.placement.fixed);
         let mut locked = vec![columns as u8];
-        locked.extend(std::iter::repeat_n(0, columns.div_ceil(8)));
+        locked.extend((0..columns.div_ceil(8)).map(|i| if fixed { (0xff_u16 >> (8 - (columns - i * 8).min(8))) as u8 } else { 0 }));
         self.add(
             jcid::TABLE,
             vec![
@@ -1802,8 +1819,17 @@ pub enum NotSaved {
 pub struct ChangedPage {
     pub id: Guid,
     pub title: String,
-    /// What the file says for it now.
+    /// What the file says for it now; None if it is no longer there.
     pub now: Option<Seen>,
+}
+/// Asks whether to save these pages anyway: a heading, and what would happen.
+pub fn ask_about(pages: &[ChangedPage]) -> (&'static str, &'static str) {
+    let deleted = pages.iter().filter(|p| p.now.is_none()).count();
+    match deleted {
+        0 => ("Replace the other version?", "Replace what it wrote with your version? The other version stays in File > Versions."),
+        n if n == pages.len() => ("Put it back?", if n == 1 { "Put your version of it back in the notebook?" } else { "Put your versions of them back in the notebook?" }),
+        _ => ("Save your versions?", "Save your versions of all of them? Those that were changed keep the other version in File > Versions, and the deleted ones come back."),
+    }
 }
 impl From<String> for NotSaved {
     fn from(why: String) -> Self {
@@ -1820,9 +1846,19 @@ impl std::fmt::Display for NotSaved {
         match self {
             Self::Failed(why) => f.write_str(why),
             Self::Changed(pages) => {
-                let names: Vec<String> = pages.iter().take(5).map(|p| format!("\u{201c}{}\u{201d}", p.title)).collect();
-                let more = if pages.len() > 5 { format!(" and {} more", pages.len() - 5) } else { String::new() };
-                write!(f, "Another window or program has changed {}{more} since you opened the notebook.", names.join(", "))
+                let (deleted, changed): (Vec<_>, Vec<_>) = pages.iter().partition(|p| p.now.is_none());
+                let names = |pages: &[&ChangedPage]| {
+                    let names: Vec<String> = pages.iter().take(5).map(|p| format!("\u{201c}{}\u{201d}", p.title)).collect();
+                    names.join(", ") + &if pages.len() > 5 { format!(" and {} more", pages.len() - 5) } else { String::new() }
+                };
+                if !changed.is_empty() {
+                    write!(f, "Another window or program has changed {} since you opened the notebook.", names(&changed))?;
+                }
+                if !deleted.is_empty() {
+                    let gap = if changed.is_empty() { "" } else { " " };
+                    write!(f, "{gap}Another window or program has deleted or moved {}, which you have changed.", names(&deleted))?;
+                }
+                Ok(())
             }
         }
     }
@@ -2002,10 +2038,13 @@ fn try_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all
         crate::files::write_bytes(to, data)?;
     }
     if renamed {
-        for (from, to, ..) in &moved {
+        for (from, to, before, _) in &moved {
             if same_file_name(from, to) {
                 let _ = std::fs::rename(from, to);
             } else if !new.iter().any(|n| at(n) == *from) {
+                if !is_still(from, before) {
+                    return Err(format!("Another program changed {} while it was being renamed, so both files were kept.", from.display()).into());
+                }
                 std::fs::remove_file(from).map_err(|e| e.to_string())?;
                 // A section group that is now empty goes with its last section.
                 if let Some(folder) = from.parent().filter(|f| *f != dir) {
@@ -2018,6 +2057,8 @@ fn try_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all
         }
         let list: Vec<_> = new.iter().zip(sections).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.section.color)).collect();
         write_contents(dir, Some(path), &list, None)?;
+    } else {
+        mend_contents(dir, 0);
     }
     Ok(Some(written))
 }
@@ -2044,18 +2085,44 @@ fn replace(files: &[(std::path::PathBuf, Vec<u8>, Vec<u8>)], password: Option<&P
     for (path, ..) in files {
         crate::history::keep_copy(path, password);
     }
-    // Looked at again right before writing.
     if files.iter().any(|(path, before, _)| !is_still(path, before)) {
         return Ok(false);
     }
     for (i, (path, before, data)) in files.iter().enumerate() {
-        let done = crate::files::write_bytes(path, data);
-        if done.is_err() && i == 0 && !is_still(path, before) {
-            return Ok(false);
+        // Looked at again right before writing.
+        match crate::files::replace(path, data, Holds::of(before)) {
+            Ok(true) => {}
+            Ok(false) if i == 0 => return Ok(false),
+            Ok(false) => return Err(format!("Another program changed {} while the notebook was being saved, so that section wasn't written. Save again to add your changes to it.", path.display())),
+            Err(e) => return Err(format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display())),
         }
-        done.map_err(|e| format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display()))?;
     }
     Ok(true)
+}
+/// Writes a section with the pages another device added, in place of `was`.
+/// False if it holds something else by now.
+pub fn replace_section(path: &Path, was: Vec<u8>, mut data: Vec<u8>, password: Option<&Password>) -> Result<bool> {
+    keep_identity(&mut data, &was);
+    replace(&[(path.to_path_buf(), was, data)], password)
+}
+/// Lists the sections that the table of contents `other` has beside those in
+/// `toc`, if their files are there.
+pub fn add_listed(toc: &Path, other: &Path) -> Result<()> {
+    let dir = toc.parent().ok_or("The notebook's folder is missing.")?;
+    let mut all = crate::onenote::import_notebook(toc, None)?;
+    let count = all.len();
+    for s in crate::onenote::import_notebook(other, None)? {
+        if !all.iter().any(|a| a.name == s.name) {
+            all.push(s);
+        }
+    }
+    if all.len() > count {
+        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+        let paths = section_paths(&names);
+        let list: Vec<_> = paths.iter().zip(&all).filter(|(p, _)| path_in(dir, p).is_file()).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.color)).collect();
+        write_contents(dir, Some(toc), &list, None)?;
+    }
+    Ok(())
 }
 const FILE_GUID: std::ops::Range<usize> = 16..32;
 /// The table of contents a section belongs to, then its name's checksum.
@@ -2100,6 +2167,40 @@ fn write_contents(dir: &Path, own: Option<&Path>, list: &[(&[String], &str, Opti
     Ok(())
 }
 
+/// Corrects the checksum in the tables of contents that Wordpad++ made before
+/// 0.9, which keeps OneNote from finding the notebook. Others stay as they
+/// are, and so does one that can't be written now.
+fn mend_contents(dir: &Path, depth: usize) {
+    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
+        if path.is_dir() && depth < 8 {
+            mend_contents(&path, depth + 1);
+        } else if crate::files::extension(&path) == "onetoc2" {
+            let Ok(data) = std::fs::read(&path) else { continue };
+            if let Some(mended) = mended(&data) {
+                let _ = crate::files::replace(&path, &mended, Holds::of(&data));
+            }
+        }
+    }
+}
+/// A table of contents with the right checksum, if it has the wrong one that
+/// Wordpad++ gave it.
+fn mended(data: &[u8]) -> Option<Vec<u8>> {
+    let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().unwrap()));
+    // One transaction, in a log that ends with its checksum.
+    if data.get(..16)? != guid(TOC_FILE) || word(96)? != 1 || word(164)? != 0 {
+        return None;
+    }
+    let (start, size) = (word(160)? as usize, word(168)? as usize);
+    let end = start.checked_add(size.checked_sub(20)?)?;
+    let log = data.get(start..end)?;
+    if word(end)? != 1 || word(end + 4)? != crc32fast::hash(log) {
+        return None;
+    }
+    let mut out = data.to_vec();
+    out[end + 4..end + 8].copy_from_slice(&mso_crc32(log).to_le_bytes());
+    Some(out)
+}
+
 type Basis<'a> = (&'a Sources, Option<&'a [Guid]>);
 /// The files of a notebook: relative path and contents. Sections named
 /// "Group › Section" go in group folders, each with its own table of
@@ -2121,6 +2222,11 @@ fn notebook_files(sections: &[Section], sources: Option<Basis>, password: Option
                         groups.push((group, vec![(path, s)]));
                     }
                 }
+                continue;
+            }
+            if sources.is_some_and(|(from, known)| known.is_some_and(|k| from.lacks(s, k))) {
+                // Another program deleted the section, and nothing was
+                // changed in it here.
                 continue;
             }
             let name = unused_name(path.first().map_or(&s.name, |n| n), &mut used);

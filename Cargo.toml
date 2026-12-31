@@ -1,6 +1,6 @@
 [package]
 name = "wordpad-plus-plus"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Wordpad++ document and OneNote notebook editor for Windows, Linux and macOS"
 
@@ -14,38 +14,50 @@ zip = { version = "6", default-features = false, features = ["deflate-flate2-zli
 cfb = "0.10"
 onenote_parser = { version = "2.1", features = ["onepkg"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
-md-5 = "0.10"
+md-5 = "0.11"
 pulldown-cmark = { version = "0.13", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 cab = "0.6"
 # Encryption (src/crypt.rs).
-aes = "0.8"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
-blowfish = "0.9"
-hmac = "0.12"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-sha1 = "0.10"
-sha2 = "0.10"
-getrandom = "0.2"
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+blowfish = "0.10"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha1 = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+getrandom = "0.4"
 typed-path = "0.12"
 zeroize = "1"
 # Code pages of RTF files, for the reader Linux and macOS use.
 encoding_rs = "0.8"
 # moxcms converts the colors of pictures with an ICC profile.
 jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"] }
+# File > Sync: Syncthing's settings, and this computer's ID for a phone.
+serde_json = "1"
+qrcodegen = "1.8"
+# The page over the internet (src/sync/internet.rs): DTLS and SCTP.
+bytes = "1"
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+sctp-proto = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-# The emoji picker's data; Linux and macOS use the GTK emoji chooser.
-emojis = "0.9"
+# HTTPS to the Syncthing on this computer, as Windows does it.
+schannel = "0.1"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
   "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls",
-  "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime",
-  "Win32_UI_Shell", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Registry", "Win32_System_Time"
+  "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Input_Ime",
+  "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Registry", "Win32_System_Time",
+  "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
+# Every address of this computer (src/sync/network.rs).
+libc = "0.2"
 gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
 pangocairo = "0.20"
 cairo-rs = { version = "0.20", features = ["png"] }
@@ -56,7 +68,7 @@ cairo-rs = { version = "0.20", features = ["png"] }
 sanitize-filename = { path = "vendor/sanitize-filename" }
 
 [profile.release]
-# Built for size, except for the pictures, compression and encryption below.
+# Built for size, except for the compression and encryption below.
 opt-level = "s"
 lto = true
 codegen-units = 1
@@ -72,30 +84,13 @@ fdeflate = { opt-level = 3 }
 flate2 = { opt-level = 3 }
 ghash = { opt-level = 3 }
 hmac = { opt-level = 3 }
-jxl-bitstream = { opt-level = 3 }
-jxl-coding = { opt-level = 3 }
-jxl-color = { opt-level = 3 }
-jxl-frame = { opt-level = 3 }
-jxl-grid = { opt-level = 3 }
-jxl-image = { opt-level = 3 }
-jxl-jbr = { opt-level = 3 }
-jxl-modular = { opt-level = 3 }
-jxl-oxide = { opt-level = 3 }
-jxl-oxide-common = { opt-level = 3 }
-jxl-render = { opt-level = 3 }
-jxl-threadpool = { opt-level = 3 }
-jxl-vardct = { opt-level = 3 }
 lzxd = { opt-level = 3 }
 md-5 = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
-moxcms = { opt-level = 3 }
 pbkdf2 = { opt-level = 3 }
 png = { opt-level = 3 }
 polyval = { opt-level = 3 }
-pxfm = { opt-level = 3 }
 sha1 = { opt-level = 3 }
 sha2 = { opt-level = 3 }
 simd-adler32 = { opt-level = 3 }
-tiny-skia = { opt-level = 3 }
-tiny-skia-path = { opt-level = 3 }
 zlib-rs = { opt-level = 3 }

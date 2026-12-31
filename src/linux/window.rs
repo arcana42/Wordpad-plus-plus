@@ -100,7 +100,7 @@ enum Outcome {
     Notebook(Vec<crate::onenote::Section>),
     Vault(crate::obsidian::Opened),
     /// `kept`: the version history has what the file held before.
-    Saved { preserved: bool, kept: bool },
+    Saved { preserved: bool, saved: crate::files::Saved },
     ConfirmRebuild(Content),
     /// Another program has written the file since it was opened: nothing was
     /// saved yet.
@@ -132,6 +132,10 @@ pub struct App {
     closing: Cell<bool>,
     recent: RefCell<recent::Recent>,
     autosave: autosave::AutoSave,
+    /// Notices changes that others make to the open document.
+    watch: crate::watch::Watch<super::open::Opened>,
+    /// Sync is being watched for news.
+    sync_watch: Cell<bool>,
     /// The open document's password. File → Encryption is on while it has one.
     password: RefCell<Option<Password>>,
     timer: RefCell<Option<glib::SourceId>>,
@@ -459,6 +463,8 @@ impl App {
             closing: Cell::new(false),
             recent: RefCell::new(recent::Recent::load()),
             autosave: autosave::AutoSave::new(),
+            watch: Default::default(),
+            sync_watch: Cell::new(false),
             password: RefCell::default(),
             timer: RefCell::default(),
             ribbon,
@@ -1066,6 +1072,27 @@ impl App {
             35,
             None,
         );
+        // Sync can take a moment to answer, so its row can change once more.
+        let sync = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        left.append(&sync);
+        crate::sync::refresh();
+        let shown = crate::sync::status();
+        self.sync_row(&sync, &pane, shown.clone());
+        if shown.is_none() || matches!(shown, Some(crate::sync::Status::Unavailable("not running", _) | crate::sync::Status::Stopped)) {
+            let (me, pane, weak) = (self.weak(), pane.clone(), sync.downgrade());
+            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                let (Some(app), Some(row)) = (me.upgrade(), weak.upgrade()) else { return glib::ControlFlow::Break };
+                if !row.is_mapped() && row.parent().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                let now = crate::sync::status();
+                if now == shown {
+                    return glib::ControlFlow::Continue;
+                }
+                app.sync_row(&row, &pane, now);
+                glib::ControlFlow::Break
+            });
+        }
         Flyout::row(
             left,
             menus::row(
@@ -1135,6 +1162,33 @@ impl App {
             first.grab_focus();
         }
     }
+    /// Sync in the File menu: grayed without Syncthing, and with a pane of
+    /// its own when it is on.
+    fn sync_row(self: &Rc<Self>, target: &gtk::Box, pane: &Rc<dyn Fn(&str)>, status: Option<crate::sync::Status>) {
+        use crate::sync::Status;
+        Flyout::clear(target);
+        let me = self.weak();
+        let run: menus::Run = Rc::new(move || {
+            if let Some(a) = me.upgrade() {
+                a.toggle_sync();
+            }
+        });
+        let on = status == Some(Status::On);
+        let (detail, why) = match &status {
+            Some(Status::Unavailable(short, why)) => (*short, why.as_str()),
+            Some(Status::Stopped) => ("start…", ""),
+            Some(Status::On) => (crate::sync::idle(), ""),
+            _ => ("", ""),
+        };
+        let mut row = menus::row("Sync", Icon::Named("emblem-synchronizing-symbolic"), detail, on, run);
+        // One that can say why can be chosen.
+        row.enabled = status.is_some() && (why.is_empty() || detail.ends_with('?'));
+        let p = pane.clone();
+        let b = Flyout::row(target, row, 35, on.then(|| -> menus::Run { Rc::new(move || p("sync")) }));
+        if let (false, Some(line)) = (why.is_empty(), b.parent()) {
+            line.set_tooltip_text(Some(why));
+        }
+    }
     fn file_pane(self: &Rc<Self>, right: &gtk::Box, which: &str) {
         Flyout::clear(right);
         right.set_size_request(242, 372);
@@ -1150,12 +1204,13 @@ impl App {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.set_vexpand(true);
         match which {
-            "new" | "save" | "print" => {
+            "new" | "save" | "print" | "sync" => {
                 Flyout::heading(
                     &body,
                     match which {
                         "new" => "New",
                         "save" => "Save as",
+                        "sync" => "Sync",
                         _ => "Print",
                     },
                 );
@@ -1209,11 +1264,19 @@ impl App {
                             })),
                         ),
                         (
-                            "OneNote",
+                            "OneNote notebook",
                             "ONETOC2",
                             "view-tabs",
                             run(Box::new(|a| {
                                 a.save_as(true, false, None, Some("onetoc2".into()))
+                            })),
+                        ),
+                        (
+                            "OneNote package",
+                            "ONEPKG",
+                            "view-tabs",
+                            run(Box::new(|a| {
+                                a.save_as(true, false, None, Some("onepkg".into()))
                             })),
                         ),
                         (
@@ -1224,6 +1287,11 @@ impl App {
                                 a.save_as(true, true, None, Some("pdf".into()))
                             })),
                         ),
+                    ]
+                } else if which == "sync" {
+                    vec![
+                        ("Connect a device…", "", "list-add-symbolic", run(Box::new(|a| a.sync_window()))),
+                        ("Open the synced folder", "", "document-open-symbolic", run(Box::new(|a| a.open_ditto()))),
                     ]
                 } else {
                     vec![
@@ -1762,6 +1830,7 @@ impl App {
         add("page-setup", None, Box::new(|a, _| a.page_setup()));
         add("autosave", None, Box::new(|a, _| a.toggle_autosave()));
         add("encryption", None, Box::new(|a, _| a.toggle_encryption()));
+        add("sync", None, Box::new(|a, _| a.toggle_sync()));
         add("close", None, Box::new(|a, _| a.request(Action::Close)));
         add("about", None, Box::new(|a, _| a.about()));
         add("file-menu", None, Box::new(|a, _| a.file_flyout()));
@@ -2190,6 +2259,14 @@ impl App {
 
     fn connect_window(self: &Rc<Self>, hover: ribbon::Hover) {
         let me = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(crate::watch::EVERY.into()), move || match me.upgrade() {
+            Some(app) => {
+                app.look_at_disk();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+        let me = Rc::downgrade(self);
         self.toc_button.connect_clicked(move |_| {
             if let Some(a) = me.upgrade() {
                 a.set_toc(!a.toc_open.get());
@@ -2229,7 +2306,9 @@ impl App {
                 return glib::Propagation::Proceed;
             }
             app.request(Action::Close);
-            glib::Propagation::Stop
+            // GTK ignores closing the window from in here, so it goes on
+            // closing if nothing had to be asked or saved first.
+            if app.closing.get() { glib::Propagation::Proceed } else { glib::Propagation::Stop }
         });
         let me = Rc::downgrade(self);
         self.file_button.connect_clicked(move |_| {
@@ -2886,6 +2965,9 @@ impl App {
     /// Show a short note in the status bar, or over the page when the
     /// status bar is hidden.
     fn flash(&self, note: &str) {
+        self.flash_for(note, 4);
+    }
+    fn flash_for(&self, note: &str, seconds: u32) {
         self.note.replace(note.into());
         if !self.status_bar.is_visible() {
             self.toast_label.set_text(note);
@@ -2895,7 +2977,7 @@ impl App {
             id.remove();
         }
         let me = self.weak();
-        let id = glib::timeout_add_seconds_local_once(4, move || {
+        let id = glib::timeout_add_seconds_local_once(seconds, move || {
             if let Some(app) = me.upgrade() {
                 app.note_timer.take();
                 app.note.borrow_mut().clear();
@@ -3179,7 +3261,9 @@ impl App {
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let file = path.clone();
-            let result = gio::spawn_blocking(move || -> Result<(Outcome, autosave::Stamp)> {
+            let reads = matches!(task, Task::Read(_));
+            let result = gio::spawn_blocking(move || -> Result<(Outcome, autosave::Stamp, Option<u64>)> {
+                let files = reads.then(|| crate::watch::survey(&file).0);
                 let before = autosave::stamp(Some(&file));
                 let work = move || match data {
                     None => super::open::open_any(&target, password.as_ref()).map(|o| match o {
@@ -3196,19 +3280,23 @@ impl App {
                                 let Some(bytes) = source.save(doc) else {
                                     return Ok(Outcome::ConfirmRebuild(content));
                                 };
-                                let kept = crate::files::write_package(&target, &ext, &bytes, password.as_ref(), was)?;
-                                crate::history::record_save(&target, password.as_ref());
-                                return Ok(Outcome::Saved { preserved: true, kept });
+                                let mut saved = crate::files::write_package(&target, &ext, &bytes, password.as_ref(), was)?;
+                                if !crate::history::record_save(&target, password.as_ref()) {
+                                    saved.trouble = Some(crate::history::OPEN_VERSIONS);
+                                }
+                                return Ok(Outcome::Saved { preserved: true, saved });
                             }
                         }
-                        let kept = crate::files::save_over(&target, &ext, content, password.as_ref(), was)?;
-                        crate::history::record_save(&target, password.as_ref());
-                        Ok(Outcome::Saved { preserved: false, kept })
+                        let mut saved = crate::files::save_over(&target, &ext, content, password.as_ref(), was)?;
+                        if !crate::history::record_save(&target, password.as_ref()) {
+                            saved.trouble = Some(crate::history::OPEN_VERSIONS);
+                        }
+                        Ok(Outcome::Saved { preserved: false, saved })
                     }
                 };
                 let done = work()?;
-                let now = if matches!(done, Outcome::Saved { .. }) { autosave::stamp(Some(&file)) } else { before };
-                Ok((done, now))
+                let now = if let Outcome::Saved { saved, .. } = &done { saved.stamp } else { before };
+                Ok((done, now, files))
             })
             .await
             .unwrap_or_else(|_| Err("The conversion stopped unexpectedly.".into()));
@@ -3218,11 +3306,11 @@ impl App {
         });
     }
     /// `result` has with it what the document's file was when it was read, or
-    /// is now that it is saved.
-    fn finish(self: &Rc<Self>, path: PathBuf, task: Task, result: Result<(Outcome, autosave::Stamp)>) {
-        let (result, stamp) = match result {
-            Ok((done, stamp)) => (Ok(done), stamp),
-            Err(err) => (Err(err), Default::default()),
+    /// is now that it is saved, and what stands for its files.
+    fn finish(self: &Rc<Self>, path: PathBuf, task: Task, result: Result<(Outcome, autosave::Stamp, Option<u64>)>) {
+        let (result, stamp, files) = match result {
+            Ok((done, stamp, files)) => (Ok(done), stamp, files),
+            Err(err) => (Err(err), Default::default(), None),
         };
         self.busy.set(None);
         let quiet = self.quiet.replace(false);
@@ -3338,7 +3426,7 @@ impl App {
                 self.update();
                 return;
             }
-            Ok(Outcome::Saved { kept, .. }) if self.in_notebook() && matches!(task, Task::Write(_)) => {
+            Ok(Outcome::Saved { saved, .. }) if self.in_notebook() && matches!(task, Task::Write(_)) => {
                 // A notebook or vault was saved as one document. That is the
                 // document to go on with, so open it: its tabs belong to the
                 // files it came from.
@@ -3351,14 +3439,14 @@ impl App {
                     }
                     _ => {
                         let password = self.password.borrow().clone();
-                        if !kept {
-                            self.message("Saved. The version history could not take the file that was there before.");
+                        if let Some(trouble) = saved.trouble {
+                            self.message(trouble);
                         }
                         return self.launch(path, Task::Read(password), None, None);
                     }
                 }
             }
-            Ok(Outcome::Saved { preserved, kept }) => match task {
+            Ok(Outcome::Saved { preserved, saved }) => match task {
                 Task::Write(action) => {
                     self.recent.borrow_mut().remember(&path);
                     self.reset_draft(Some(&path));
@@ -3372,8 +3460,8 @@ impl App {
                     } else {
                         self.source.take();
                     }
-                    if !kept {
-                        self.flash("Saved. The file's previous version could not be kept in Versions.");
+                    if let Some(trouble) = saved.trouble {
+                        self.flash(trouble);
                     }
                     self.set_clean();
                     then = action;
@@ -3383,6 +3471,7 @@ impl App {
                 Task::Read(_) | Task::ReadVersion { .. } => {}
             },
         }
+        self.watch.restart(files);
         self.active().view.grab_focus();
         self.update();
         if let Some(action) = then {
@@ -3417,6 +3506,185 @@ impl App {
                 app.password.replace(Some(p));
                 app.encryption_changed("Encryption is on. Save to encrypt the file.");
             }
+        });
+    }
+    /// File → Sync: sets it up the first time, and then turns it on and off.
+    fn toggle_sync(self: &Rc<Self>) {
+        use crate::sync::{self, Status};
+        match sync::status() {
+            Some(Status::New) => return self.sync_window(),
+            Some(Status::On) => sync::turn(false),
+            Some(Status::Off) => sync::turn(true),
+            Some(Status::Unavailable(_, why)) => self.message(&why),
+            Some(Status::Stopped) => {
+                let me = self.weak();
+                dialogs::ask(self.window.upcast_ref(), sync::START, None, &["Start", "Cancel"], 0, move |r| {
+                    if let (Some(app), Some(0)) = (me.upgrade(), r) {
+                        sync::start();
+                        app.watch_sync();
+                    }
+                });
+            }
+            None => {}
+        }
+        self.watch_sync();
+    }
+    /// Shows what others changed in the open document, unless the user is in
+    /// the middle of something: then the next time.
+    fn look_at_disk(self: &Rc<Self>) {
+        use super::open::{open_any, Opened};
+        use crate::watch::{self, Found};
+        let Some(path) = self.path.borrow().clone() else { return };
+        let modal = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .any(|w| w.is_visible() && w.is_modal() && w.transient_for().as_ref() == Some(self.window.upcast_ref()));
+        if self.busy.get().is_some() || modal || self.inking() || self.dragging() {
+            return;
+        }
+        let open = watch::Open { path: path.clone(), stamp: self.autosave.stamp.get(), password: self.password.borrow().clone() };
+        let Some((found, said)) = self.watch.look(open, open_any) else { return };
+        let news = match found {
+            Found::Changed(Opened::File(content, bytes, kind), stamp) if !self.in_notebook() => {
+                let said = said.join(" ");
+                let what = if self.dirty() || self.version.borrow().is_some() {
+                    watch::BOTH
+                } else {
+                    self.refresh_document(path, content, bytes, kind, stamp);
+                    watch::UPDATED
+                };
+                Some(if said.is_empty() { what.into() } else { said })
+            }
+            Found::Changed(Opened::Notebook(sections), _) if self.in_notebook() && self.vault.borrow().is_none() => {
+                let (pages, both) = self.refresh_notebook(sections, None);
+                if pages == 0 && both.is_empty() {
+                    self.watch.has_all();
+                }
+                watch::news(pages, &both, &said)
+            }
+            Found::Changed(Opened::Vault(v), _) if self.vault.borrow().is_some() => {
+                let (pages, both) = self.refresh_notebook(v.sections, Some(v.notes));
+                watch::news(pages, &both, &said)
+            }
+            // Not changed, or another kind of file now.
+            found => found.plainly(&said).unwrap_or(Some(watch::BOTH.into())),
+        };
+        if let Some(news) = news {
+            self.flash_for(&news.replace('>', "→"), 8);
+        }
+    }
+    /// Whether a mouse button is held in the window.
+    fn dragging(&self) -> bool {
+        let Some(surface) = self.window.surface() else { return false };
+        let pointer = surface.display().default_seat().and_then(|s| s.pointer());
+        pointer.and_then(|p| surface.device_position(&p)).is_some_and(|(_, _, m)| m.contains(gdk::ModifierType::BUTTON1_MASK))
+    }
+    /// Goes to a place in the text, and scrolls to where it was.
+    fn go_back_to(&self, e: &Editor, selection: (i32, i32), scroll: f64) {
+        e.select(selection.0, selection.1);
+        let holder = self.holder.clone();
+        let view = e.view.clone();
+        // The new text has no height until it is laid out, and going to the
+        // selection scrolls once it has.
+        let mut tries = 0;
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            tries += 1;
+            if holder.child().as_ref() != Some(view.upcast_ref()) {
+                return glib::ControlFlow::Break;
+            }
+            let v = holder.vadjustment();
+            v.set_value(scroll);
+            if tries >= 8 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+    }
+    /// Shows the document as its file has it now, at the same place.
+    fn refresh_document(self: &Rc<Self>, path: PathBuf, content: Content, bytes: Option<Vec<u8>>, kind: String, stamp: autosave::Stamp) {
+        let before = self.editor.borrow().clone();
+        let (selection, scroll) = (before.selection(), self.holder.vadjustment().value());
+        let (password, finding) = (self.password.borrow().clone(), self.find_bar.reveals_child());
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window).filter(|w| *w != before.view);
+        self.kind.replace(kind);
+        self.install(Some(path), content, bytes);
+        let e = self.editor.borrow().clone();
+        if e.view == before.view {
+            return;
+        }
+        self.password.replace(password);
+        self.autosave.stamp.set(stamp);
+        self.find_bar.set_reveal_child(finding);
+        self.go_back_to(&e, selection, scroll);
+        if let Some(w) = focus {
+            w.grab_focus();
+        }
+        self.update();
+    }
+    /// Shows the notebook as its files have it now. What has changes here
+    /// stays. Returns how many pages changed, and the titles of those that
+    /// have changes here too.
+    fn refresh_notebook(self: &Rc<Self>, sections: Vec<crate::onenote::Section>, notes: Option<Vec<Vec<crate::obsidian::Note>>>) -> (usize, Vec<String>) {
+        let Some((fresh, _)) = book::open::<Editor, ()>(sections, notes, (0, 0)) else { return (0, vec![]) };
+        let before = self.editor.borrow().clone();
+        let (selection, scroll) = (before.selection(), self.holder.vadjustment().value());
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window).filter(|w| *w != before.view);
+        // The editors tell the window when they change, which looks at the
+        // notebook: they are only read while it is changed.
+        let done = {
+            let mut list = self.notebook.borrow_mut();
+            book::refresh(&mut list, fresh, self.section.get())
+        };
+        self.section.set(done.section);
+        let page = self.notebook.borrow().get(done.section).map_or(0, |s| s.current);
+        if let Some(e) = self.page_editor(done.section, page) {
+            if e.view != before.view {
+                self.attach(e.clone());
+                self.go_back_to(&e, selection, scroll);
+                if let Some(w) = focus {
+                    w.grab_focus();
+                }
+            }
+        }
+        self.autosave.stamp.set(autosave::stamp(self.path.borrow().as_deref()));
+        self.build_tabs();
+        self.build_pages();
+        self.show_bars();
+        self.update();
+        (done.changed, done.both)
+    }
+    fn sync_window(self: &Rc<Self>) {
+        let me = self.weak();
+        dialogs::sync(self.window.upcast_ref(), move || {
+            if let Some(app) = me.upgrade() {
+                app.watch_sync();
+            }
+        });
+    }
+    fn open_ditto(&self) {
+        if let Some(folder) = crate::sync::shown().folder {
+            let uri = gio::File::for_path(&folder).uri();
+            if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+                self.message(&format!("{}\n\n{}", folder.display(), e.message()));
+            }
+        }
+    }
+    /// Tells about a computer that connects while the user works.
+    fn watch_sync(self: &Rc<Self>) {
+        if !crate::sync::active() || self.sync_watch.replace(true) {
+            return;
+        }
+        let me = self.weak();
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(app) = me.upgrade() else { return glib::ControlFlow::Break };
+            if let Some(news) = crate::sync::news() {
+                app.flash(&news);
+            }
+            if crate::sync::ready() {
+                app.sync_window();
+            }
+            if crate::sync::active() {
+                return glib::ControlFlow::Continue;
+            }
+            app.sync_watch.set(false);
+            glib::ControlFlow::Break
         });
     }
     fn encryption_changed(self: &Rc<Self>, note: &str) {
@@ -3708,12 +3976,13 @@ impl App {
             (Err(NotSaved::Changed(pages)), after) => {
                 let me = Rc::downgrade(self);
                 let why = NotSaved::Changed(pages.clone()).to_string();
+                let (title, ask) = crate::onenote_write::ask_about(&pages);
                 let rest = RefCell::new(Some((path, after)));
                 dialogs::ask(
                     self.window.upcast_ref(),
-                    "Replace the other version?",
-                    Some(&format!("{why} That version stays in File → Versions if you replace it with yours. To keep both files, choose Cancel and use Save as.")),
-                    &["Replace", "Cancel"],
+                    title,
+                    Some(&format!("{why} {} To leave the file as it is, choose Cancel. Save as keeps yours in another file.", ask.replace(" > ", " → "))),
+                    &["Save", "Cancel"],
                     1,
                     move |r| {
                         if let (Some(app), Some(0), Some((path, after))) = (me.upgrade(), r, rest.take()) {
@@ -3804,14 +4073,19 @@ impl App {
             self.toast.set_reveal_child(false);
         }
     }
-    /// A shown scroll bar is always there; otherwise it overlays the page.
+    /// A shown scroll bar is always there; otherwise it comes over the page
+    /// while that moves or the pointer is near. Where the desktop doesn't have
+    /// such ones, it stays away.
     fn apply_scroll(&self) {
         let on = self.show_scroll.get();
+        let over = gtk::Settings::default().is_none_or(|s| s.is_gtk_overlay_scrolling());
         self.holder.set_overlay_scrolling(!on);
         self.holder.set_policy(
             gtk::PolicyType::Automatic,
             if on {
                 gtk::PolicyType::Always
+            } else if over {
+                gtk::PolicyType::Automatic
             } else {
                 gtk::PolicyType::External
             },
@@ -4457,8 +4731,8 @@ impl App {
                 },
             );
         };
-        if ext == "rtf" && self.editor.borrow().has_layout() {
-            warn("Save as RTF?", "RTF saves the continuous editing view. Headers, columns and nested table layout can be lost.");
+        if ext == "rtf" && self.editor.borrow().rtf_loses() {
+            warn("Save as RTF?", "RTF saves the continuous editing view. Headers and nested table layout can be lost.");
         } else if ext == "txt" && self.path.borrow().as_deref() != Some(path.as_path()) {
             // Saving a text file back to itself doesn't ask: it is text already.
             warn(
@@ -4510,7 +4784,7 @@ impl App {
         }
         self.version.borrow().is_none()
             && (self.password.borrow().is_none() || crypt::supports(&self.format_of(&path)))
-            && !(self.format_of(&path) == "rtf" && self.editor.borrow().has_layout())
+            && !(self.format_of(&path) == "rtf" && self.editor.borrow().rtf_loses())
     }
     /// Writes the recovery copy and leaves it for the next start, then goes on.
     fn stash_changes(self: &Rc<Self>, action: Action) {
@@ -4622,6 +4896,7 @@ impl App {
     }
     fn reset_draft(&self, path: Option<&Path>) {
         self.stop_timer();
+        self.watch.restart(None);
         self.autosave.stamp.set(autosave::stamp(path));
         self.autosave.recovered.take();
         if let Err(err) = self.autosave.clear() {
@@ -5166,5 +5441,8 @@ pub fn open_window(application: &gtk::Application, file: Option<PathBuf>) -> Rc<
         }
     }
     app.window.present();
+    // A code from before that still works.
+    crate::sync::resume();
+    app.watch_sync();
     app
 }

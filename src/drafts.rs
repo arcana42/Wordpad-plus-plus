@@ -53,7 +53,8 @@ pub fn stamp(path: Option<&Path>) -> Stamp {
     // A notebook is its table of contents and all its sections.
     fn sections(dir: &Path, depth: usize, all: &mut Stamp) {
         for p in fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
-            if p.is_dir() && depth < 8 {
+            if crate::watch::left_out(&p.file_name().unwrap_or_default().to_string_lossy()) {
+            } else if p.is_dir() && depth < 8 {
                 sections(&p, depth + 1, all);
             } else if extension(&p) == "one" {
                 let one = file_stamp(Some(&p));
@@ -72,7 +73,7 @@ pub fn stamp(path: Option<&Path>) -> Stamp {
         }
         // The pages of a notebook know what they were (`Origin::seen`).
         Some(_) => {}
-        None if all.size <= SUMMED && path.is_file() => all.sum = fs::read(path).map_or(0, |b| sum(&b)),
+        None if all.size <= SUMMED && path.is_file() => all.sum = crate::swap::Holds::now(path).ok().and_then(crate::swap::Holds::stands_for).map_or(0, |h| h.1),
         None => {}
     }
     all
@@ -83,6 +84,10 @@ pub fn read_stamped(path: &Path) -> std::io::Result<(Vec<u8>, Stamp)> {
     let data = fs::read(path)?;
     let sum = sum(&data);
     Ok((data, Stamp { sum, ..was }))
+}
+/// The stamp of a file that these contents were just written to.
+pub fn stamp_of(path: &Path, data: &[u8]) -> Stamp {
+    Stamp { size: data.len() as u64, sum: sum(data), ..file_stamp(Some(path)) }
 }
 /// Whether another program has written, moved or deleted the document since
 /// it was `was`.
@@ -191,26 +196,32 @@ impl Drop for Slot {
 pub fn turn(path: &Path) -> Option<File> {
     let dir = crate::size_file()?.with_file_name("Saving");
     fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(crate::history::key(path));
+    for _ in 0..400 {
+        let lease = lease(&file);
+        if lease.is_some() {
+            return lease;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+/// Takes the lock file at `path`, unless another window has it. It is given
+/// back when this is dropped, or when Wordpad++ stops.
+pub fn lease(path: &Path) -> Option<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
     #[cfg(not(windows))]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = dir.join(crate::history::key(path));
-    for _ in 0..400 {
-        if let Ok(lease) = options.open(&file) {
-            #[cfg(windows)]
-            return Some(lease);
-            #[cfg(not(windows))]
-            // LOCK_EX | LOCK_NB
-            if unsafe { flock(std::os::unix::io::AsRawFd::as_raw_fd(&lease), 2 | 4) } == 0 {
-                return Some(lease);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+    let lease = options.open(path).ok()?;
+    #[cfg(not(windows))]
+    // LOCK_EX | LOCK_NB
+    if unsafe { flock(std::os::unix::io::AsRawFd::as_raw_fd(&lease), 2 | 4) } != 0 {
+        return None;
     }
-    None
+    Some(lease)
 }
 
 pub struct Snapshot {

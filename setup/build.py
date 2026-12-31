@@ -13,11 +13,14 @@ out = args.out.resolve()
 out.mkdir(exist_ok=True, parents=True)
 exe = args.exe.resolve(strict=True)
 os.chdir(out)
-V = "0.8.0"
+V = "0.9.0"
+S = V.rsplit(".",1)[0]
 def guid(key):
     return "{" + str(uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/arcana42/Wordpad-plus-plus/Setup/" + key)).upper() + "}"
-product = guid("Product-x64-" + V)
+# Each build replaces any other, also one of the same version.
+product = guid("Product-x64-" + V + "-" + hashlib.sha256(exe.read_bytes()).hexdigest())
 upgrade = guid("Upgrade-x64")
+site = "https://github.com/arcana42/Wordpad-plus-plus"
 icon = root/"icons"/"Writer-Blue-Quill.ico"
 lic = root/"LICENSE"
 api = WinDLL("msi")
@@ -48,8 +51,8 @@ def build():
     system = Path(os.environ["WINDIR"])
     version = subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",
         "(Get-Item -LiteralPath $env:WPP_PAYLOAD).VersionInfo.FileVersion"], env=dict(os.environ,WPP_PAYLOAD=str(exe)),text=True).strip()
-    if version not in ["0.8","0.8.0","0.8.0.0"]:
-        raise ValueError("Expected Wordpad++ 0.8, found " + version)
+    if version not in [S,V,V+".0"]:
+        raise ValueError("Expected Wordpad++ "+S+", found " + version)
     msi = "Wordpad.msi"
     ddf = ['.OPTION EXPLICIT','.Set CabinetNameTemplate=Wordpad.cab','.Set DiskDirectoryTemplate=.',
            '.Set MaxDiskSize=0','.Set Cabinet=on','.Set Compress=on','.Set CompressionType=MSZIP',
@@ -59,7 +62,7 @@ def build():
     call("OpenDatabaseW",msi,3,byref(db))
     summary = c_uint()
     call("GetSummaryInformationW",db,None,20,byref(summary))
-    for prop,value in {1:1252,2:"Installation Database",3:"Wordpad++ 0.8",4:"Wordpad++",
+    for prop,value in {1:1252,2:"Installation Database",3:"Wordpad++ "+S,4:"Wordpad++",
                        5:"Installer",7:"x64;1033",9:"{"+str(uuid.uuid4()).upper()+"}",14:500,15:10,18:"Wordpad++ Setup",19:2}.items():
         kind = 30 if isinstance(value,str) else (2 if prop==1 else 3)
         call("SummaryInfoSetPropertyW",summary,prop,kind,0 if kind==30 else value,None,value if kind==30 else None)
@@ -69,6 +72,8 @@ def build():
         ("ProductCode",product),("UpgradeCode",upgrade),("ProductLanguage",1033),("ProductVersion",V),
         ("Manufacturer","Wordpad++"),("ProductName","Wordpad++"),("ARPPRODUCTICON","Quill.ico"),
         ("ARPCOMMENTS","Edit documents, Markdown files and OneNote notebooks."),
+        ("ARPCONTACT","joe@wordpad-plus-plus.com"),("ARPURLINFOABOUT",site),("ARPHELPLINK",site+"#readme"),
+        ("ARPURLUPDATEINFO",site+"/releases"),
         ("ARPNOMODIFY",1),("ARPNOREPAIR",1),("INSTALLLEVEL",1),
         ("SecureCustomProperties","INSTALLDIR;WPPOLDER;WPPNEWER")])
     table("Directory","Directory Directory_Parent DefaultDir","s72 S72 l255","Directory",[
@@ -82,7 +87,7 @@ def build():
           [(k,"",v,"",i+1,1 if k=="Core" else 2,"",0) for i,(k,v) in enumerate(features.items())])
     table("File","File Component_ FileName FileSize Version Language Attributes Sequence",
           "s72 s72 l255 i4 S72 S20 I2 i2","File",[
-        ("ProgramFile","Core","WPP.EXE|Wordpad++.exe",exe.stat().st_size,"0.8.0.0","",512,1),
+        ("ProgramFile","Core","WPP.EXE|Wordpad++.exe",exe.stat().st_size,V+".0","",512,1),
         ("LicenseFile","Core","LICENSE.txt",lic.stat().st_size,"","",512,2)])
     table("Media","DiskId LastSequence DiskPrompt Cabinet VolumeLabel Source","i2 i4 L64 S255 S32 S72","DiskId",
           [(1,2,"","#Wordpad.cab","","")])
@@ -93,14 +98,17 @@ def build():
     app = r"Software\Arcana42\WordpadPlusPlus"
     cap = app + r"\Capabilities"
     classes = "Software\\Classes\\"
-    def add(feature, key, name, value):
-        reg.append(("R"+str(len(reg)),1,key,name,value,feature))
+    def add(component, key, name, value):
+        reg.append(("R"+str(len(reg)),1,key,name,value,component))
     for f in features:
         add(f,app,f,"[INSTALLDIR]" if f=="Core" else "#1")
     add("Core",r"Software\RegisteredApplications","Wordpad++",cap)
     add("Core",cap,"ApplicationName","Wordpad++")
     add("Core",cap,"ApplicationDescription","Edit documents, Markdown files and OneNote notebooks.")
     add("Core",cap,"ApplicationIcon",'"[#ProgramFile]",0')
+    # These open in Wordpad++, also when Word, OneNote or LibreOffice has them
+    # for everyone. A choice made in Windows itself wins, which only the user
+    # can change: Setup tells about those at the end.
     for feature, extensions, idx, kind, label in [
         ("Documents",[".docx",".rtf",".odt"],0,"Document","Wordpad++ Document"),
         ("Notes",[".one",".onepkg",".onetoc2"],3,"Note","Wordpad++ OneNote notebook"),
@@ -113,10 +121,7 @@ def build():
             add(feature,cap+r"\FileAssociations",ext,prog)
             # An unset private property formats to an empty REG_SZ.
             add(feature,classes+ext+r"\OpenWithProgids",prog,"[WordpadEmpty]")
-            # These open in Wordpad++ unless another program was chosen for
-            # them in Windows; Setup never changes such a choice.
-            if ext in (".onetoc2",".md"):
-                add(feature,classes+ext,"",prog)
+            add(feature,classes+ext,"",prog)
     # Open with: every file type lists Wordpad++, which opens UTF-8 text
     # files (.log, .ini, .csv, ...) as plain text.
     text = "Arcana42.WordpadPlusPlus.Text"
@@ -124,6 +129,10 @@ def build():
     add("Documents", classes+text+r"\DefaultIcon", "", '"[#ProgramFile]",0')
     add("Documents", classes+text+r"\shell\open\command", "", '"[#ProgramFile]" "%1"')
     add("Documents", classes+r"*\OpenWithProgids", text, "[WordpadEmpty]")
+    # Named here so that Windows Default apps lists them for Wordpad++ too.
+    for ext in (".txt",".log",".csv",".tsv",".ini",".json",".xml",".yaml",".yml",".toml"):
+        add("Documents", cap+r"\FileAssociations", ext, text)
+        add("Documents", classes+ext+r"\OpenWithProgids", text, "[WordpadEmpty]")
     application = classes+r"Applications\Wordpad++.exe"
     add("Documents", application, "FriendlyAppName", "Wordpad++")
     add("Documents", application+r"\shell\open\command", "", '"[#ProgramFile]" "%1"')
@@ -143,7 +152,7 @@ def build():
            for f,d in [("Start","ProgramMenuFolder"),("Desktop","DesktopFolder")]])
     table("Upgrade","UpgradeCode VersionMin VersionMax Language Attributes Remove ActionProperty",
           "s38 S20 S20 S255 i4 S255 s72","UpgradeCode VersionMin VersionMax Language Attributes",
-          [(upgrade,"",V,"",1,"","WPPOLDER"),(upgrade,V,"","",2,"","WPPNEWER")])
+          [(upgrade,"",V,"",1|512,"","WPPOLDER"),(upgrade,V,"","",2,"","WPPNEWER")])
     table("LaunchCondition","Condition Description","s255 l255","Condition",[
         ("VersionNT64","Wordpad++ requires 64-bit Windows."),("NOT WPPNEWER","A newer version is already installed.")])
     actions = [("FindRelatedProducts",25),("LaunchConditions",100),("ValidateProductID",700),
@@ -163,9 +172,9 @@ def build():
     Path("Identity.cs").write_text('static class Identity { public const string Product="'+product+'", Upgrade="'+upgrade+'", Hash="'+digest+'"; }')
     csc = system/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(csc),"/nologo","/target:winexe","/platform:x64","/optimize+","/codepage:65001",
-        "/out:Wordpad-plus-plus-0.8-installer.exe","/win32icon:"+str(icon),"/win32manifest:"+str(here/"Setup.manifest"),
+        "/out:Wordpad-plus-plus-"+S+"-installer.exe","/win32icon:"+str(icon),"/win32manifest:"+str(here/"Setup.manifest"),
         "/resource:Wordpad.msi,Package","/resource:"+str(lic)+",License","/resource:"+str(icon.with_suffix(".png"))+",Blue",
-        "/resource:"+str(root/"icons"/"Writer-Purple-Quill.png")+",Purple",str(here/"Setup.cs"),"Identity.cs"],check=True)
+        "/resource:"+str(root/"icons"/"Writer-Purple-Quill.png")+",Purple",str(here/"Setup.cs"),str(here/"Syncthing.cs"),"Identity.cs"],check=True)
     print(product,digest)
 db = c_uint()
 if __name__ == "__main__":

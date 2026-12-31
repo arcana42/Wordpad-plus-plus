@@ -104,6 +104,13 @@ pub struct Paper {
     pub top: i32,
     pub bottom: i32,
 }
+impl Paper {
+    /// How wide a column of text is.
+    pub fn column(&self, c: Columns) -> usize {
+        let text = (self.width - self.left - self.right).max(1440) as usize;
+        (text.saturating_sub((c.count - 1) * c.gap.max(0) as usize) / c.count).max(300)
+    }
+}
 impl Default for Paper {
     fn default() -> Self {
         Self {
@@ -134,6 +141,19 @@ pub struct Drawing {
     pub chain: Option<u32>,
     pub seq: usize,
 }
+/// The lines at the top, left, bottom and right of a table cell: how thick, in
+/// eighths of a point, and the color.
+pub type Edges = [Option<(u8, u32)>; 4];
+/// The lines Wordpad++ draws when a table has none of its own.
+pub const GRID: (u8, u32) = (6, 0x849abd);
+/// The lines around each cell of a table; `None` when all are Wordpad++'s own.
+/// Cells that were added get the lines of the others.
+pub fn edges(t: &odt::Table) -> Option<Vec<Vec<Edges>>> {
+    let own = |c: &Vec<odt::Paragraph>| c.first().and_then(|p| p.extra.placement.edges);
+    let first = t.rows.iter().flatten().find_map(own)?;
+    let new = [first.iter().flatten().next().copied(); 4];
+    Some(t.rows.iter().map(|r| r.iter().map(|c| own(c).unwrap_or(new)).collect()).collect())
+}
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Placement {
     pub drawings: Vec<Drawing>,
@@ -143,8 +163,12 @@ pub struct Placement {
     pub vertical_merge: i8,
     pub table_width: i32,
     pub centered_table: bool,
+    /// Where a table's left line is, from the edge of the text.
+    pub table_left: i32,
     pub no_border: bool,
     pub border: Option<u32>,
+    /// The lines around a table cell, if they aren't Wordpad++'s own.
+    pub edges: Option<Edges>,
     pub leading: Option<odt::Leading>,
     pub offsets: Vec<(i32, i32)>,
     pub page_image: Option<(i32, i32, usize)>,
@@ -157,6 +181,9 @@ pub struct Placement {
     pub padding: Option<i32>,
     pub empty_size: i32,
     pub cell_width: usize,
+    /// On a table's first cell: its columns keep their width, whatever is in
+    /// them. Without it, OneNote fits them to the text.
+    pub fixed: bool,
     pub tracking: i32,
     pub inline: bool,
     pub split_picture: bool,
@@ -324,6 +351,8 @@ fn marked_slot(p: &mut Paragraph, store: &Objects) -> Option<i16> {
 #[derive(Default)]
 pub struct Objects {
     pub paper: Option<Paper>,
+    /// The paper of an RTF file, which Rich Edit doesn't keep.
+    pub rtf_paper: Option<Paper>,
     paragraph_count: usize,
     positions: Vec<(usize, Placement, usize)>,
     pub margins: Option<Arc<margins::Parts>>,
@@ -332,9 +361,10 @@ pub struct Objects {
     pub entries: Vec<Extra>,
     pub columns: Option<Columns>,
     expanded: Vec<(i16, usize, Table)>,
-    // Rich Edit sometimes drops explicit cell colors during RTF import.
-    // Reuse the source palette only while the table structure still matches.
-    fills: Vec<Vec<Option<u32>>>,
+    // Rich Edit sometimes drops explicit cell colors during RTF import, and
+    // has no place for a table's lines and sizes. Reuse those of the source
+    // only while the table structure still matches.
+    looks: Vec<Vec<(Option<u32>, Placement)>>,
 }
 
 // A nested grid normally has a compact text representation. If it contains
@@ -356,6 +386,23 @@ fn illustrated(t: &Table) -> bool {
         .flatten()
         .any(|p| !p.extra.images.is_empty() || p.extra.nested.as_deref().is_some_and(illustrated))
 }
+/// What a table looks like, as its cells keep it.
+fn look(p: &Placement) -> Placement {
+    Placement {
+        table_width: p.table_width,
+        centered_table: p.centered_table,
+        table_left: p.table_left,
+        no_border: p.no_border,
+        border: p.border,
+        edges: p.edges,
+        row_height: p.row_height,
+        exact: p.exact,
+        padding: p.padding,
+        cell_width: p.cell_width,
+        fixed: p.fixed,
+        ..Default::default()
+    }
+}
 impl Objects {
     pub fn store(&mut self, extra: Extra) -> Result<i16> {
         if self.entries.len() >= 30000 {
@@ -376,6 +423,15 @@ impl Objects {
             .first_mut()
             .and_then(head_mut)
             .and_then(|p| p.extra.placement.paper.take());
+        self.looks = doc
+            .iter()
+            .filter_map(|b| match b {
+                Block::Table(t) => Some(&t.rows),
+                _ => None,
+            })
+            .flatten()
+            .map(|row| row.iter().map(|cell| cell.first().map(|p| (p.layout.cell_fill, look(&p.extra.placement))).unwrap_or_default()).collect())
+            .collect();
         self.positions.clear();
         let mut index = 0;
         each(doc, |p, _| {
@@ -390,19 +446,6 @@ impl Objects {
             Ok(())
         })?;
         self.paragraph_count = index;
-        self.fills = doc
-            .iter()
-            .filter_map(|b| match b {
-                Block::Table(t) => Some(&t.rows),
-                _ => None,
-            })
-            .flatten()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| cell.first().and_then(|p| p.layout.cell_fill))
-                    .collect()
-            })
-            .collect();
         self.page_count = None;
         self.header = self.margins.as_ref().and_then(|m| m.summary());
         let mut flow = vec![];
@@ -595,7 +638,7 @@ impl Objects {
                 _ => None,
             })
             .flatten();
-        if rows.map(Vec::len).eq(self.fills.iter().map(Vec::len)) {
+        if rows.map(Vec::len).eq(self.looks.iter().map(Vec::len)) {
             let rows = doc
                 .iter_mut()
                 .filter_map(|b| match b {
@@ -603,9 +646,12 @@ impl Objects {
                     _ => None,
                 })
                 .flatten();
-            for (cell, fill) in rows.flatten().zip(self.fills.iter().flatten()) {
+            for (cell, (fill, look)) in rows.flatten().zip(self.looks.iter().flatten()) {
                 if let Some(p) = cell.first_mut() {
                     p.layout.cell_fill = p.layout.cell_fill.or(*fill);
+                    if p.extra.placement == Placement::default() {
+                        p.extra.placement = look.clone();
+                    }
                 }
             }
         }

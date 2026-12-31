@@ -12,9 +12,9 @@ const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 pub(crate) const DRAW: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const MIME: &str = "application/vnd.oasis.opendocument.text";
 pub(crate) const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
-const STYLE: &str = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
+pub(crate) const STYLE: &str = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
 pub(crate) const TEXT: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
-const FO: &str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
+pub(crate) const FO: &str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
 const SVG: &str = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -96,6 +96,18 @@ pub struct Table {
     pub widths: Vec<usize>,
 }
 impl Table {
+    /// How wide the table is where there is room for `room`: as wide as it was,
+    /// or all of it if its widths only say how the columns compare.
+    pub fn total(&self, room: usize) -> usize {
+        let own = self.rows.first().and_then(|r| r.first()?.first()).map_or(0, |p| p.extra.placement.table_width);
+        let sum: usize = self.widths.iter().sum();
+        match own {
+            1.. => own as usize,
+            _ if self.widths.iter().all(|&w| w > 0) && (2001..=room).contains(&sum) => sum,
+            _ => room,
+        }
+        .max(100)
+    }
     pub fn columns(&self, count: usize, width: usize) -> Vec<usize> {
         if count == 0 {
             return vec![];
@@ -124,6 +136,39 @@ impl Table {
 pub enum Block {
     Para(Paragraph),
     Table(Table),
+}
+/// Plain text with tab-separated table cells.
+#[cfg(not(windows))]
+pub fn plain_text(doc: &[Block]) -> String {
+    fn para(p: &Paragraph) -> String {
+        if let Some(t) = &p.extra.nested {
+            return table(t);
+        }
+        p.runs
+            .iter()
+            .map(|r| r.1.as_str())
+            .collect::<String>()
+            .replace('\u{b}', "\n")
+    }
+    fn table(t: &Table) -> String {
+        t.rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.iter().map(para).collect::<Vec<_>>().join(" "))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    doc.iter()
+        .map(|b| match b {
+            Block::Para(p) => para(p),
+            Block::Table(t) => table(t),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 pub type Text = Vec<Block>;
 
@@ -175,6 +220,10 @@ fn escaped(s: &str, out: &mut String) -> Result<()> {
     Ok(())
 }
 
+/// Beside the text of a cell, as Word has it; none above and below.
+const PADDING: &str = r#" fo:padding-top="0in" fo:padding-bottom="0in" fo:padding-left="0.075in" fo:padding-right="0.075in""#;
+/// Where a list's marker stands. The indents of the paragraph count.
+const LABEL: &str = r#"<style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:text-indent="-0.25in" fo:margin-left="0.25in"/></style:list-level-properties>"#;
 pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     let mut styles = String::new();
     let mut body = String::new();
@@ -184,7 +233,12 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     let mut pics = Vec::new();
     let mut attachments = Vec::new();
     let mut emit = |p: &Paragraph, body: &mut String, list: &mut u16| -> Result<()> {
-        let l = &p.layout;
+        // A list item without indents gets the usual ones.
+        let mut l = p.layout.clone();
+        if l.list != 0 && l.left == 0 && l.first == 0 {
+            (l.left, l.first) = (360, -360);
+        }
+        let l = &l;
         let id = paragraphs.len();
         let page = p.extra.page_before;
         let pid=paragraphs.entry((l.clone(), page)).or_insert_with(||{
@@ -258,8 +312,11 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
             }
             let n = fonts.len();
             let id=fonts.entry(f.clone()).or_insert_with(||{
-                write!(styles,r#"<style:style style:name="T{n}" style:family="text"><style:text-properties fo:font-family="{}" fo:font-size="{}pt""#,xml(&f.face),f.size as f64/20.).unwrap();
-                for (bit,a) in [(1,r#" fo:font-weight="bold""#),(2,r#" fo:font-style="italic""#),(4,r#" style:text-underline-style="solid""#),(8,r#" style:text-line-through-style="solid""#)]{
+                // Asian and right-to-left text has its own.
+                let size=f.size as f64/20.;
+                write!(styles,r#"<style:style style:name="T{n}" style:family="text"><style:text-properties fo:font-family="{}" fo:font-size="{size}pt" style:font-size-asian="{size}pt" style:font-size-complex="{size}pt""#,xml(&f.face)).unwrap();
+                if !crate::shared::latin(&f.face){write!(styles,r#" style:font-family-asian="{}""#,xml(&f.face)).unwrap();}
+                for (bit,a) in [(1,r#" fo:font-weight="bold" style:font-weight-asian="bold" style:font-weight-complex="bold""#),(2,r#" fo:font-style="italic" style:font-style-asian="italic" style:font-style-complex="italic""#),(4,r#" style:text-underline-style="solid""#),(8,r#" style:text-line-through-style="solid""#)]{
                     if f.effects&bit!=0 {styles.push_str(a);}
                 }
                 for (attr,color) in [("color",f.color),("background-color",f.back)]{
@@ -302,7 +359,13 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         let idx = *serial;
         let rows = &table.rows;
         let width = rows.iter().map(Vec::len).max().unwrap_or(1);
-        write!(body, r#"<table:table table:name="Table{idx}">"#).unwrap();
+        let total = table.total(total);
+        let edges = crate::layout::edges(table);
+        let mut looks = HashMap::<String, usize>::new();
+        let align = if rows.first().and_then(|r| r.first()?.first()).is_some_and(|p| p.extra.placement.centered_table) { "center" } else { "left" };
+        let left = rows.first().and_then(|r| r.first()?.first()).map_or(0, |p| p.extra.placement.table_left);
+        write!(columns, r#"<style:style style:name="Grid{idx}" style:family="table"><style:table-properties style:width="{}pt" fo:margin-left="{}pt" table:align="{align}" table:border-model="collapsing"/></style:style>"#, total as f64 / 20., left as f64 / 20.).unwrap();
+        write!(body, r#"<table:table table:name="Table{idx}" table:style-name="Grid{idx}">"#).unwrap();
         for (i, w) in table.columns(width, total).into_iter().enumerate() {
             write!(columns,r#"<style:style style:name="C{idx}_{i}" style:family="table-column"><style:table-column-properties style:column-width="{}pt" style:rel-column-width="{w}*"/></style:style>"#,w as f64/20.).unwrap();
             write!(
@@ -312,16 +375,35 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
             .unwrap();
         }
         let mut list = 0;
-        for row in rows {
+        for (i, row) in rows.iter().enumerate() {
             body.push_str("<table:table-row>");
-            for (cell, w) in row.iter().zip(table.columns(width, total)) {
-                let style = if let Some(fill) = cell.first().and_then(|p| p.layout.cell_fill) {
-                    *serial += 1;
-                    let key = format!("Tint{serial}");
-                    write!(columns,r##"<style:style style:name="{key}" style:family="table-cell"><style:table-cell-properties fo:background-color="#{fill:06x}" fo:border="0.75pt solid #849abd" fo:padding="0.06in"/></style:style>"##).unwrap();
-                    key
-                } else {
+            for (j, (cell, w)) in row.iter().zip(table.columns(width, total)).enumerate() {
+                let head = cell.first();
+                let fill = head.and_then(|p| p.layout.cell_fill);
+                let padding = head.and_then(|p| p.extra.placement.padding);
+                let lines = edges.as_ref().map(|e| e[i][j]);
+                let style = if fill.is_none() && padding.is_none() && lines.is_none() {
                     "GridCell".into()
+                } else {
+                    let mut look = String::new();
+                    if let Some(fill) = fill { write!(look, r##" fo:background-color="#{fill:06x}""##).unwrap() }
+                    for (name, line) in ["top", "left", "bottom", "right"].iter().zip(lines.unwrap_or([Some(crate::layout::GRID); 4])) {
+                        match line {
+                            Some((size, color)) => write!(look, r##" fo:border-{name}="{}pt solid #{color:06x}""##, size as f64 / 8.).unwrap(),
+                            None => write!(look, r#" fo:border-{name}="none""#).unwrap(),
+                        }
+                    }
+                    match padding {
+                        Some(v) => write!(look, r#" fo:padding="{}pt""#, v as f64 / 20.).unwrap(),
+                        None => look.push_str(PADDING),
+                    }
+                    // Cells that look the same share a style.
+                    let n = looks.len();
+                    let n = *looks.entry(look.clone()).or_insert_with(|| {
+                        write!(columns, r#"<style:style style:name="Cell{idx}_{n}" style:family="table-cell"><style:table-cell-properties{look}/></style:style>"#).unwrap();
+                        n
+                    });
+                    format!("Cell{idx}_{n}")
                 };
                 write!(
                     body,
@@ -358,6 +440,11 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         body.push_str("</table:table>");
         Ok(())
     }
+    let paper = doc
+        .first()
+        .and_then(crate::layout::head)
+        .and_then(|p| p.extra.placement.paper)
+        .unwrap_or_default();
     let mut list = 0;
     let mut serial = 0;
     let mut section = crate::layout::Columns::default();
@@ -389,9 +476,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
                 }
                 write_grid(
                     t,
-                    (9000usize.saturating_sub((section.count - 1) * section.gap as usize)
-                        / section.count)
-                        .max(300),
+                    paper.column(section),
                     &mut serial,
                     &mut columns,
                     &mut body,
@@ -426,7 +511,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
                                 master.push_str("</text:list>");
                                 list = 0
                             }
-                            write_grid(t, 9000, &mut serial, &mut columns, &mut master, &mut emit)?;
+                            write_grid(t, paper.column(Default::default()), &mut serial, &mut columns, &mut master, &mut emit)?;
                         }
                     }
                 }
@@ -453,26 +538,24 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         }
     }
     for (i, fmt) in ["1", "a", "A", "i", "I"].iter().enumerate() {
-        write!(styles,r#"<text:list-style style:name="L{}"><text:list-level-style-number text:level="1" style:num-format="{fmt}" style:num-suffix="."><style:list-level-properties text:space-before="0.25in" text:min-label-width="0.25in"/></text:list-level-style-number></text:list-style>"#,i+2).unwrap();
+        write!(styles,r#"<text:list-style style:name="L{}"><text:list-level-style-number text:level="1" style:num-format="{fmt}" style:num-suffix=".">{LABEL}</text:list-level-style-number></text:list-style>"#,i+2).unwrap();
     }
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content xmlns:draw="{DRAW}" xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:office="{OFFICE}" xmlns:table="{TABLE}" xmlns:text="{TEXT}" xmlns:style="{STYLE}" xmlns:fo="{FO}" office:version="1.4">
-<office:automatic-styles><style:style style:name="GridCell" style:family="table-cell"><style:table-cell-properties fo:border="0.75pt solid #849abd" fo:padding="0.06in"/></style:style><text:list-style style:name="L1"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:space-before="0.25in" text:min-label-width="0.25in"/></text:list-level-style-bullet></text:list-style>{columns}{styles}</office:automatic-styles>
+<office:automatic-styles><style:style style:name="GridCell" style:family="table-cell"><style:table-cell-properties fo:border="0.75pt solid #849abd"{PADDING}/></style:style><text:list-style style:name="L1"><text:list-level-style-bullet text:level="1" text:bullet-char="•">{LABEL}<style:text-properties fo:font-family="OpenSymbol"/></text:list-level-style-bullet></text:list-style>{columns}{styles}</office:automatic-styles>
 <office:body><office:text>{body}</office:text></office:body></office:document-content>"#
     );
     if content.len() > LIMIT {
         return Err("ODT content exceeds 64 MiB.".into());
     }
-    let paper = doc
-        .first()
-        .and_then(crate::layout::head)
-        .and_then(|p| p.extra.placement.paper);
-    let style_part = if master.is_empty() && paper.is_none() {
-        None
-    } else {
+    let style_part = {
         manifest_media.push_str(r#"<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>"#);
-        let paper = paper.unwrap_or_default();
+        // Only headers need these there too.
+        if master.is_empty() {
+            columns.clear();
+            styles.clear();
+        }
         let geometry = format!(
             r#"fo:page-width="{}pt" fo:page-height="{}pt" fo:margin-left="{}pt" fo:margin-right="{}pt" fo:margin-top="{}pt" fo:margin-bottom="{}pt""#,
             paper.width as f64 / 20.,
@@ -482,13 +565,13 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
             paper.top as f64 / 20.,
             paper.bottom as f64 / 20.
         );
-        Some(format!(
+        format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-styles xmlns:draw="{DRAW}" xmlns:svg="{SVG}" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:office="{OFFICE}" xmlns:table="{TABLE}" xmlns:text="{TEXT}" xmlns:style="{STYLE}" xmlns:fo="{FO}" office:version="1.4">
 <office:automatic-styles><style:page-layout style:name="Letter"><style:page-layout-properties {geometry}/></style:page-layout>
-<style:style style:name="GridCell" style:family="table-cell"><style:table-cell-properties fo:border="0.75pt solid #849abd" fo:padding="0.06in"/></style:style>{columns}{styles}
+<style:style style:name="GridCell" style:family="table-cell"><style:table-cell-properties fo:border="0.75pt solid #849abd"{PADDING}/></style:style>{columns}{styles}
 </office:automatic-styles><office:master-styles><style:master-page style:name="Standard" style:page-layout-name="Letter">{master}</style:master-page></office:master-styles></office:document-styles>"#
-        ))
+        )
     };
     let manifest = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -501,6 +584,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     for (part, s, mode) in [
         ("mimetype", MIME, CompressionMethod::Stored),
         ("content.xml", content.as_str(), CompressionMethod::Deflated),
+        ("styles.xml", style_part.as_str(), CompressionMethod::Deflated),
         (
             "META-INF/manifest.xml",
             manifest.as_str(),
@@ -510,14 +594,6 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
         zip.start_file(part, SimpleFileOptions::default().compression_method(mode))
             .map_err(|e| e.to_string())?;
         zip.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
-    }
-    if let Some(xml) = style_part {
-        zip.start_file(
-            "styles.xml",
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
-        )
-        .map_err(|e| e.to_string())?;
-        zip.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
     }
     for (i, p) in pics.iter().enumerate() {
         for (ext, _, data) in p.stored_as() {
@@ -560,10 +636,42 @@ fn color(s: &str) -> Option<u32> {
         .filter(|h| h.len() == 6)
         .and_then(|h| u32::from_str_radix(h, 16).ok())
 }
+/// A level of a list: its marker (0 none, 1 bullet, 2 1., 3 a., 4 A., 5 i.,
+/// 6 I.) and its indents.
+#[derive(Clone, Copy)]
+struct Level {
+    kind: u16,
+    left: i32,
+    first: i32,
+}
+impl Level {
+    fn read(n: Node) -> Self {
+        let kind = match (n.tag_name().name(), n.attribute((STYLE, "num-format")).unwrap_or("")) {
+            ("list-level-style-number", "") => 0,
+            ("list-level-style-number", "a") => 3,
+            ("list-level-style-number", "A") => 4,
+            ("list-level-style-number", "i") => 5,
+            ("list-level-style-number", "I") => 6,
+            ("list-level-style-number", _) => 2,
+            _ => 1,
+        };
+        let size = |n: Option<Node>, key: (&str, &str)| n.and_then(|n| n.attribute(key)).and_then(|v| length(v, 0)).unwrap_or(0).clamp(-30000, 30000);
+        let props = n.children().find(|c| c.has_tag_name((STYLE, "list-level-properties")));
+        let label = props.and_then(|p| p.children().find(|c| c.has_tag_name((STYLE, "list-level-label-alignment"))));
+        let (left, first) = match label {
+            Some(_) => (size(label, (FO, "margin-left")), size(label, (FO, "text-indent"))),
+            None => {
+                let width = size(props, (TEXT, "min-label-width"));
+                (size(props, (TEXT, "space-before")) + width, -width)
+            }
+        };
+        Self { kind, left, first: if kind == 0 { 0 } else { first } }
+    }
+}
 #[derive(Default)]
 struct Styles<'a> {
     media: crate::layout::Media,
-    lists: HashMap<&'a str, u16>,
+    lists: HashMap<&'a str, [Option<Level>; 10]>,
     faces: HashMap<&'a str, &'a str>,
     nodes: HashMap<(&'a str, &'a str), Node<'a, 'a>>,
 }
@@ -573,19 +681,13 @@ impl<'a> Styles<'a> {
             .descendants()
             .filter(|e| e.has_tag_name((TEXT, "list-style")))
         {
-            let fmt = el
-                .children()
-                .find_map(|child| child.attribute((STYLE, "num-format")));
-            if let (Some(name), Some(fmt)) = (el.attribute((STYLE, "name")), fmt) {
-                let id = match fmt {
-                    "a" => 3,
-                    "A" => 4,
-                    "i" => 5,
-                    "I" => 6,
-                    _ => 2,
-                };
-                self.lists.insert(name, id);
+            let Some(name) = el.attribute((STYLE, "name")) else { continue };
+            let mut levels = [None; 10];
+            for n in el.children().filter(|n| n.tag_name().name().starts_with("list-level-style-")) {
+                let i = n.attribute((TEXT, "level")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+                if let Some(level) = levels.get_mut(i.wrapping_sub(1)) { *level = Some(Level::read(n)) }
             }
+            self.lists.insert(name, levels);
         }
         for el in doc
             .descendants()
@@ -606,6 +708,21 @@ impl<'a> Styles<'a> {
                 _ => {}
             }
         }
+    }
+    /// The list a paragraph's style, or one it is based on, puts it in.
+    fn list_of(&self, mut name: &'a str) -> Option<&'a str> {
+        for _ in 0..32 {
+            let node = self.nodes.get(&("paragraph", name))?;
+            if let Some(list) = node.attribute((STYLE, "list-style-name")) { return Some(list) }
+            name = node.attribute((STYLE, "parent-style-name"))?;
+        }
+        None
+    }
+    /// Whether a paragraph's own style says where it begins.
+    fn indented(&self, name: &str) -> bool {
+        self.nodes.get(&("paragraph", name)).is_some_and(|n| {
+            n.children().any(|c| c.has_tag_name((STYLE, "paragraph-properties")) && ["margin-left", "margin", "text-indent"].iter().any(|k| c.attribute((FO, *k)).is_some()))
+        })
     }
     fn apply(&self, family: &str, name: &str, font: &mut Font, layout: &mut Layout) {
         let mut name = name;
@@ -1167,26 +1284,36 @@ fn excluded(n: Node) -> Result<bool> {
     }
     Ok(false)
 }
-fn read_para(n: Node, styles: &Styles, left: &mut usize) -> Result<Paragraph> {
+fn read_para<'a>(n: Node<'a, 'a>, styles: &Styles<'a>, left: &mut usize) -> Result<Paragraph> {
     let mut p = Paragraph::default();
-    if let Some(list) = n.ancestors().find(|a| a.has_tag_name((TEXT, "list"))) {
+    // How deep in a list it is, and the list's style: of the list it is in, the
+    // ones around that, or its own.
+    let named = n.attribute((TEXT, "style-name")).unwrap_or("");
+    let around = || n.ancestors().take_while(|a| !a.has_tag_name((TABLE, "table"))).filter(|a| a.has_tag_name((TEXT, "list")));
+    let depth = around().count();
+    let mut level = None;
+    if depth > 0 {
         p.layout.list_start = n
             .parent_element()
             .filter(|a| a.has_tag_name((TEXT, "list-item")) && a.first_element_child() == Some(n))
             .and_then(|a| a.attribute((TEXT, "start-value")))
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        p.layout.list = list
-            .attribute((TEXT, "style-name"))
+        level = around()
+            .find_map(|l| l.attribute((TEXT, "style-name")))
+            .or_else(|| styles.list_of(named))
             .and_then(|name| styles.lists.get(name))
-            .copied()
-            .unwrap_or(1);
+            .and_then(|levels| levels[depth.min(10) - 1]);
+        p.layout.list = level.map_or(1, |l| l.kind);
     }
     p.layout.align = 1;
     let mut font = Font::default();
     styles.apply("paragraph", "", &mut font, &mut p.layout);
-    if let Some(name) = n.attribute((TEXT, "style-name")) {
-        styles.apply("paragraph", name, &mut font, &mut p.layout);
+    if !named.is_empty() {
+        styles.apply("paragraph", named, &mut font, &mut p.layout);
+    }
+    if let Some(level) = level.filter(|_| !styles.indented(named)) {
+        (p.layout.left, p.layout.first) = (level.left, level.first);
     }
 
     if n.descendants()
@@ -1314,6 +1441,16 @@ fn read_para(n: Node, styles: &Styles, left: &mut usize) -> Result<Paragraph> {
     }
     Ok(p)
 }
+/// The lines around a cell; `None` when they are Wordpad++'s own.
+fn cell_edges(props: Node) -> Option<crate::layout::Edges> {
+    let edges = ["border-top", "border-left", "border-bottom", "border-right"].map(|key| {
+        let line = props.attribute((FO, key)).or_else(|| props.attribute((FO, "border")))?;
+        let size = line.split_whitespace().find_map(|w| w.strip_suffix("pt").and_then(|n| n.parse::<f64>().ok()).or_else(|| length(w, 0).filter(|_| !w.ends_with('%')).map(|n| n as f64 / 20.)));
+        if line.split_whitespace().any(|w| matches!(w, "none" | "hidden")) { return None }
+        Some(((size.unwrap_or(0.5) * 8.).round().clamp(2., 96.) as u8, line.split_whitespace().find_map(color).unwrap_or(0)))
+    });
+    (edges != [Some(crate::layout::GRID); 4]).then_some(edges)
+}
 fn repeat(n: Node, attr: &str, max: usize) -> Result<usize> {
     n.attribute((TABLE, attr))
         .unwrap_or("1")
@@ -1325,7 +1462,7 @@ fn repeat(n: Node, attr: &str, max: usize) -> Result<usize> {
 /// How deep tables may be nested. Real documents stay well inside this;
 /// files nested deeper are refused rather than read at great cost.
 const MAX_NESTING: u8 = 8;
-fn read_table(n: Node, styles: &Styles, budget: &mut Budget, depth: u8) -> Result<Table> {
+fn read_table<'a>(n: Node<'a, 'a>, styles: &Styles<'a>, budget: &mut Budget, depth: u8) -> Result<Table> {
     if depth > MAX_NESTING {
         return Err("Tables can be nested up to eight levels.".into());
     }
@@ -1403,13 +1540,19 @@ fn read_table(n: Node, styles: &Styles, budget: &mut Budget, depth: u8) -> Resul
                     })
                 })
                 .filter(|&v| v != 0x849abd);
+            paras[0].extra.placement.edges = cell
+                .attribute((TABLE, "style-name"))
+                .and_then(|s| styles.nodes.get(&("table-cell", s)))
+                .and_then(|st| st.children().find(|n| n.has_tag_name((STYLE, "table-cell-properties"))))
+                .and_then(cell_edges);
             paras[0].extra.placement.no_border = cell
                 .attribute((TABLE, "style-name"))
                 .and_then(|s| styles.nodes.get(&("table-cell", s)))
                 .is_some_and(|st| {
                     st.descendants()
                         .any(|n| n.attribute((FO, "border")) == Some("none"))
-                });
+                })
+                || paras[0].extra.placement.edges == Some([None; 4]);
             paras[0].extra.placement.padding = cell
                 .attribute((TABLE, "style-name"))
                 .and_then(|s| styles.nodes.get(&("table-cell", s)))
@@ -1447,6 +1590,9 @@ fn read_table(n: Node, styles: &Styles, budget: &mut Budget, depth: u8) -> Resul
                         .and_then(|v| length(v, 0))
                         .unwrap_or(0);
                     placement.centered_table = style.attribute((TABLE, "align")) == Some("center");
+                    if !placement.centered_table && style.attribute((TABLE, "align")) != Some("right") && depth == 1 {
+                        placement.table_left = style.attribute((FO, "margin-left")).and_then(|v| length(v, 0)).unwrap_or(0).clamp(-10000, 10000);
+                    }
                 }
             }
             if row
@@ -1512,6 +1658,7 @@ fn read_table(n: Node, styles: &Styles, budget: &mut Budget, depth: u8) -> Resul
         }
         widths.extend(std::iter::repeat_n(w, count));
     }
+    table[0][0][0].extra.placement.fixed = !widths.is_empty() && !widths.contains(&0);
     Ok(Table {
         rows: table,
         widths,

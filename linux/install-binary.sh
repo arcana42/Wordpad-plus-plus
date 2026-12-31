@@ -6,15 +6,24 @@ case "$prefix" in /*) ;; *) echo "PREFIX must be an absolute path." >&2; exit 1 
 bin="$prefix/bin/wordpad-plus-plus"
 entry="$prefix/share/applications/WordpadPlusPlus.desktop"
 icons="$prefix/share/icons/hicolor"
+mime="$prefix/share/mime"
+types="$prefix/share/applications/mimeapps.list"
 case "${1:-}" in
     --uninstall)
-        rm -f -- "$bin" "$entry"
-        for image in "$base"/icons/hicolor/*/apps/io.github.arcana42.WordpadPlusPlus.png; do
+        rm -f -- "$bin" "$entry" "$mime/packages/wordpad-plus-plus.xml"
+        for image in "$base"/icons/hicolor/*/*/*.png; do
             rm -f -- "$icons/${image#"$base"/icons/hicolor/}"
         done
+        rm -f -- "$prefix"/share/icons/Yaru/*/mimetypes/wordpad-plus-plus-*.png
+        "$base/file-types.sh" remove "$types"
         echo "Removed Wordpad++. Your settings and drafts are unchanged."
         ;;
     "")
+        if [ -x /lib64/ld-linux-x86-64.so.2 ] && /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v2' &&
+            ! /lib64/ld-linux-x86-64.so.2 --help | grep -q 'x86-64-v3 (supported'; then
+            echo "Wordpad++ needs a processor with x86-64-v3 (AVX2), which this computer doesn't have." >&2
+            exit 1
+        fi
         install -Dm755 "$base/wordpad-plus-plus" "$bin"
         install -Dm644 "$base/WordpadPlusPlus.desktop" "$entry"
         # Quote the executable path for the desktop file, including spaces.
@@ -25,13 +34,26 @@ case "${1:-}" in
                 *) printf '%s\n' "$line" ;;
             esac
         done < "$base/WordpadPlusPlus.desktop" > "$entry"
-        for image in "$base"/icons/hicolor/*/apps/io.github.arcana42.WordpadPlusPlus.png; do
+        for image in "$base"/icons/hicolor/*/*/*.png; do
             install -Dm644 "$image" "$icons/${image#"$base"/icons/hicolor/}"
         done
+        # Ubuntu's icon theme has its own pictures for some of these files.
+        if [ -e /usr/share/icons/Yaru/index.theme ]; then
+            for size in 16 24 32 48 256; do
+                for image in "$base/icons/hicolor/${size}x$size"/mimetypes/*.png; do
+                    install -Dm644 "$image" "$prefix/share/icons/Yaru/${size}x$size/mimetypes/${image##*/}"
+                done
+            done
+        fi
+        install -Dm644 "$base/wordpad-plus-plus.xml" "$mime/packages/wordpad-plus-plus.xml"
+        "$base/file-types.sh" add "$types"
         echo "Installed Wordpad++ at $bin"
         ;;
     *) echo "Usage: sh install.sh [--uninstall]" >&2; exit 2 ;;
 esac
+if command -v update-mime-database >/dev/null && [ -d "$mime/packages" ]; then
+    update-mime-database "$mime" || true
+fi
 if command -v update-desktop-database >/dev/null; then
     update-desktop-database -q "$prefix/share/applications" || true
 fi

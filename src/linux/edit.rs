@@ -1686,6 +1686,8 @@ impl Editor {
             || m.paper.is_some()
             || !self.slots.borrow().is_empty()
     }
+    /// Whether RTF can't hold all of the layout. It has paper and columns.
+    pub fn rtf_loses(&self) -> bool { self.meta.borrow().margins.is_some() || !self.slots.borrow().is_empty() }
     /// The editor that has keyboard focus: this one or a table cell inside it.
     pub fn active(&self) -> Editor {
         self.focus
@@ -2814,43 +2816,10 @@ impl Editor {
 /// A document in the form saved as `ext`.
 pub fn content_for(doc: Vec<Block>, ext: &str) -> Content {
     match ext {
-        "txt" => Content::Plain(plain_text(&doc)),
+        "txt" => Content::Plain(crate::odt::plain_text(&doc)),
         "rtf" => Content::Rich(crate::linux::rtf::encode(&doc)),
         _ => Content::Document(doc),
     }
-}
-
-/// Plain text with tab-separated table cells.
-pub fn plain_text(doc: &[Block]) -> String {
-    fn para(p: &Paragraph) -> String {
-        if let Some(t) = &p.extra.nested {
-            return table(t);
-        }
-        p.runs
-            .iter()
-            .map(|r| r.1.as_str())
-            .collect::<String>()
-            .replace('\u{b}', "\n")
-    }
-    fn table(t: &Table) -> String {
-        t.rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| cell.iter().map(para).collect::<Vec<_>>().join(" "))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-    doc.iter()
-        .map(|b| match b {
-            Block::Para(p) => para(p),
-            Block::Table(t) => table(t),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 impl TableBox {

@@ -53,7 +53,10 @@ pub(super) unsafe fn follow(e: Editor, blocks: &[odt::Block]) {
     FOLLOWED.with(|all| {
         let mut all = all.borrow_mut();
         all.retain(|h, _| IsWindow(*h as HWND) != 0 && *h != e.0 as usize);
-        let (false, Ok(text)) = (files.is_empty(), e.raw_text()) else { return };
+        if files.is_empty() {
+            return;
+        }
+        let Ok(text) = e.raw_text() else { return };
         let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
         let found = places(&text, &names);
         // Which of the names in the text is which file's: as the page has

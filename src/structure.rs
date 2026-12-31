@@ -164,3 +164,74 @@ pub fn table(cols: usize, rows: usize) -> Block {
         widths: vec![],
     })
 }
+
+/// Where the text of an RTF file begins, and its page setup before that: the
+/// paper, if it says one, and the columns. A file can have no mark for its
+/// first paragraph: then the text itself is what begins.
+pub fn rtf_setup(rtf: &[u8]) -> (usize, Option<layout::Paper>, layout::Columns) {
+    // Groups that aren't text, and words that are.
+    const APART: [&[u8]; 22] = [b"fonttbl", b"colortbl", b"stylesheet", b"info", b"listtable", b"listoverridetable", b"filetbl", b"revtbl", b"rsidtbl", b"generator", b"header", b"headerl", b"headerr", b"headerf", b"footer", b"footerl", b"footerr", b"footerf", b"xmlnstbl", b"themedata", b"mmathPr", b"pntext"];
+    const TEXT: [&[u8]; 17] = [b"pard", b"par", b"trowd", b"intbl", b"plain", b"u", b"tab", b"line", b"page", b"sect", b"bullet", b"emdash", b"endash", b"lquote", b"rquote", b"ldblquote", b"rdblquote"];
+    let word_at = |i: usize| &rtf[i..i + rtf[i..].iter().take_while(|c| c.is_ascii_alphabetic()).count()];
+    let (mut paper, mut said, mut columns) = (layout::Paper::default(), false, layout::Columns::default());
+    let (mut depth, mut i) = (0, 0);
+    while i < rtf.len() {
+        match rtf[i] {
+            b'{' => {
+                let inside = rtf[i + 1..].iter().position(|c| !c.is_ascii_whitespace()).map_or(rtf.len(), |n| i + 1 + n);
+                if depth == 1 && !(rtf[inside..].starts_with(b"\\*") || rtf[inside..].starts_with(b"\\") && APART.contains(&word_at(inside + 1))) {
+                    break;
+                }
+                depth += 1;
+            }
+            // The end of a file without any text.
+            b'}' if depth <= 1 => break,
+            b'}' => depth -= 1,
+            b'\\' if depth == 1 => {
+                let word = word_at(i + 1);
+                let end = i + 1 + word.len();
+                if word.is_empty() || TEXT.contains(&word) {
+                    break;
+                }
+                let digits = rtf[end..].iter().take_while(|c| c.is_ascii_digit() || **c == b'-').count();
+                let n = std::str::from_utf8(&rtf[end..end + digits]).ok().and_then(|n| n.parse::<i32>().ok()).unwrap_or(1).clamp(0, 31680);
+                match word {
+                    b"paperw" => (paper.width, said) = (n.max(1440), true),
+                    b"paperh" => (paper.height, said) = (n.max(1440), true),
+                    b"margl" => paper.left = n,
+                    b"margr" => paper.right = n,
+                    b"margt" => paper.top = n,
+                    b"margb" => paper.bottom = n,
+                    b"cols" => columns = layout::Columns::new(n as usize, columns.gap),
+                    b"colsx" => columns = layout::Columns::new(columns.count, n),
+                    _ => {}
+                }
+                i = end + digits;
+                // A space after a word belongs to it.
+                if rtf.get(i) == Some(&b' ') {
+                    i += 1;
+                }
+                continue;
+            }
+            b'\\' => i += 1,
+            b'\r' | b'\n' => {}
+            _ if depth == 1 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    (i.min(rtf.len()), said.then_some(paper), columns)
+}
+/// An RTF file with this page setup, which Rich Edit doesn't write.
+pub fn with_rtf_setup(mut rtf: Vec<u8>, paper: Option<layout::Paper>, columns: layout::Columns) -> Vec<u8> {
+    let (at, had, _) = rtf_setup(&rtf);
+    let mut out = String::new();
+    if let Some(p) = paper.filter(|_| had.is_none()) {
+        out = format!("\\paperw{}\\paperh{}\\margl{}\\margr{}\\margt{}\\margb{}", p.width, p.height, p.left, p.right, p.top, p.bottom);
+        if p.width > p.height { out.push_str("\\landscape") }
+    }
+    if columns.count > 1 { out += &format!("\\cols{}\\colsx{}", columns.count, columns.gap) }
+    // The space keeps a number that the text can begin with apart.
+    if !out.is_empty() { rtf.splice(at..at, (out + " ").into_bytes()); }
+    rtf
+}

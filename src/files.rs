@@ -1,11 +1,10 @@
 //! Native file operations.
 use std::{
     fs,
-    io::{self, Cursor, Read, Write},
+    io::{Cursor, Read},
     path::Path,
 };
-use crate::{crypt::Password, drafts::Stamp};
-use tempfile::NamedTempFile;
+use crate::{crypt::Password, drafts::Stamp, swap::Holds};
 use zip::ZipArchive;
 
 const LIMIT: u64 = 64 * 1024 * 1024;
@@ -125,13 +124,16 @@ pub(crate) fn decode(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8
 }
 
 /// Saves `content` in format `ext`, whatever the file is called, encrypted
-/// when there is a password. Returns whether the version history has what the
-/// file held before.
+/// when there is a password.
 /// Nothing is written if another program has changed the file since it was
 /// `was`.
-pub fn save_over(path: &Path, ext: &str, content: Content, password: Option<&Password>, was: Stamp) -> Result<bool> {
+pub fn save_over(path: &Path, ext: &str, content: Content, password: Option<&Password>, was: Stamp) -> Result<Saved> {
     let bytes = match (ext, content) {
-        ("pdf", Content::Document(doc)) => return write_bytes(path, &crate::pdf::encode(&doc, password)?).map(|_| true),
+        ("pdf", Content::Document(doc)) => {
+            let data = crate::pdf::encode(&doc, password)?;
+            write_bytes(path, &data)?;
+            return Ok(Saved { trouble: None, stamp: crate::drafts::stamp_of(path, &data) });
+        },
         ("odt" | "docx", Content::Document(doc)) => {
             let data = if ext == "odt" { crate::odt::encode(&doc) } else { crate::docx::encode(&doc) }?;
             validate_package(&data, ext, true)?;
@@ -144,68 +146,65 @@ pub fn save_over(path: &Path, ext: &str, content: Content, password: Option<&Pas
     write_locked(path, ext, &bytes, password, was)
 }
 /// Writes a finished package of format `ext`, and returns what `save_over` does.
-pub fn write_package(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>, was: Stamp) -> Result<bool> {
+pub fn write_package(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>, was: Stamp) -> Result<Saved> {
     validate_package(bytes, ext, false)?;
     write_locked(path, ext, bytes, password, was)
 }
-fn write_locked(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>, was: Stamp) -> Result<bool> {
+fn write_locked(path: &Path, ext: &str, bytes: &[u8], password: Option<&Password>, was: Stamp) -> Result<Saved> {
     // Refuses formats that can't be encrypted, so nothing is ever written
     // readable by mistake.
     let locked = password.map(|p| crate::crypt::lock(bytes, ext, p)).transpose()?;
+    let bytes = locked.as_deref().unwrap_or(bytes);
+    let _turn = crate::drafts::turn(path);
+    // What the version history gets is what is replaced.
+    let now = Holds::at(path).map_err(|e| e.to_string())?;
     let kept = crate::history::keep_before(path);
-    // It was the same when saving began, which can be a while ago.
-    if crate::drafts::changed_since(path, was) {
+    if differs(path, now, was) {
         return Err(CHANGED.into());
     }
-    write_bytes(path, locked.as_deref().unwrap_or(bytes))?;
-    Ok(kept)
+    write_over(path, bytes, now)?;
+    Ok(Saved { trouble: (!kept).then_some("Saved. The file's previous version could not be kept in Versions."), stamp: crate::drafts::stamp_of(path, bytes) })
+}
+/// A document that was written.
+#[derive(Debug)]
+pub struct Saved {
+    /// What went wrong with the version history, to be told.
+    pub trouble: Option<&'static str>,
+    /// What the file is now. Another program can write it right after, so
+    /// this comes from what was written.
+    pub stamp: Stamp,
 }
 const CHANGED: &str = "Another program changed the file while it was being saved, so nothing was written. Save again to choose what to keep.";
-/// Whether a file can't be replaced only because another window or program has
-/// it open. Windows says "access denied" for that, and also for a file that is
-/// read-only, which waiting doesn't help.
-fn in_use(path: &Path, err: &io::Error) -> bool {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    const LOCK_VIOLATION: i32 = 33;
-    cfg!(windows)
-        && matches!(err.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
-        && fs::metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
-}
-/// Replaces a file. One that another window or program is reading is waited
-/// for, up to two seconds.
+/// Replaces a file, or makes it, unless another program writes it in the
+/// meantime.
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_over(path, bytes, Holds::at(path).map_err(|e| e.to_string())?)
+}
+/// The same for a file that has to be as it was when it was `was`.
+pub(crate) fn write_known(path: &Path, bytes: &[u8], was: Stamp) -> Result<()> {
+    let _turn = crate::drafts::turn(path);
+    let now = Holds::at(path).map_err(|e| e.to_string())?;
+    if differs(path, now, was) {
+        return Err(CHANGED.into());
+    }
+    write_over(path, bytes, now)
+}
+fn write_over(path: &Path, bytes: &[u8], was: Holds) -> Result<()> {
+    if replace(path, bytes, was)? { Ok(()) } else { Err(CHANGED.into()) }
+}
+/// Replaces a file that holds `was`; false, with nothing written, if it holds
+/// something else.
+pub(crate) fn replace(path: &Path, bytes: &[u8], was: Holds) -> Result<bool> {
     if bytes.len() as u64 > LIMIT {
         return Err("This document exceeds the 64 MiB editor limit.".into());
     }
-    let written = || fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
-    let was = written();
-    // Keep the original intact until the replacement is ready on the same volume.
-    let write = || -> io::Result<()> {
-        let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        // Temporary files are private. Give the document the permissions of
-        // the file it replaces, or the usual ones for a new document.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o7777);
-            tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        tmp.write_all(bytes)?;
-        tmp.as_file().sync_all()?;
-        for wait in 0.. {
-            match tmp.persist(path) {
-                Ok(_) => break,
-                Err(e) if wait < 80 && in_use(path, &e.error) => tmp = e.file,
-                Err(e) => return Err(e.error),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            // The other program can have been writing it.
-            if written() != was {
-                return Err(io::Error::other(CHANGED));
-            }
-        }
-        Ok(())
-    };
-    write().map_err(|e| e.to_string())
+    crate::swap::replace(path, bytes, was).map_err(|e| e.to_string())
+}
+/// Whether a file, which holds `now`, isn't what it was. Nothing is known of
+/// one that wasn't opened.
+fn differs(path: &Path, now: Holds, was: Stamp) -> bool {
+    match now.stands_for() {
+        Some(now) if was.sum != 0 => now != (was.size, was.sum),
+        _ => crate::drafts::changed_since(path, was),
+    }
 }

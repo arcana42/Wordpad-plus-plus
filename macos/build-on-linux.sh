@@ -18,7 +18,7 @@ if [ ! -f "$prefix/lib/libgtk-4.1.dylib" ]; then
 fi
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig
 export MACOSX_DEPLOYMENT_TARGET=11.0 RUSTC_BOOTSTRAP=1
-export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-Wl,-rpath,@executable_path/../Resources/lib"
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-Zlocation-detail=none -C link-arg=-Wl,-rpath,@executable_path/../Resources/lib"
 cargo zigbuild --release --locked --target aarch64-apple-darwin -Zbuild-std=std,panic_abort --target-dir "$work/target"
 python3 macos/make-app.py "$work/target/aarch64-apple-darwin/release/wordpad-plus-plus" "$prefix" "$src" "$work" "$version"
 (cd "$work" && rm -f "Wordpad-plus-plus-$version-macos-arm64.zip" && python3 -c '

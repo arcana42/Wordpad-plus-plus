@@ -14,11 +14,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Wordpad++ Setup - Document and OneNote notebook editor")]
-[assembly: AssemblyDescription("Install Wordpad++ 0.8 for documents, Markdown and OneNote notebooks on Windows x64")]
+[assembly: AssemblyDescription("Install Wordpad++ 0.9 for documents, Markdown and OneNote notebooks on Windows x64")]
 [assembly: AssemblyProduct("Wordpad++")]
 [assembly: AssemblyCompany("Wordpad++")]
-[assembly: AssemblyVersion("0.8.0.0")]
-[assembly: AssemblyFileVersion("0.8.0.0")]
+[assembly: AssemblyVersion("0.9.0.0")]
+[assembly: AssemblyFileVersion("0.9.0.0")]
 
 sealed class Setup : Form {
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
@@ -34,7 +34,7 @@ sealed class Setup : Form {
     readonly Panel page = new Panel();
     readonly Button back = new Button(), next = new Button(), cancel = new Button();
     readonly TextBox directory = new TextBox();
-    readonly CheckBox start = new CheckBox(), desktop = new CheckBox(), docs = new CheckBox(), notes = new CheckBox();
+    readonly CheckBox start = new CheckBox(), desktop = new CheckBox(), docs = new CheckBox(), notes = new CheckBox(), sync = new CheckBox();
     readonly CheckBox run = new CheckBox(), defaults = new CheckBox();
     readonly RadioButton repair = new RadioButton(), remove = new RadioButton();
     readonly bool installed;
@@ -44,6 +44,26 @@ sealed class Setup : Form {
     int step;
     bool busy, removed, restart;
     string problem;
+    // Setup never touches a Syncthing that is here already.
+    readonly bool? syncs=Syncthing.Present();
+    bool synced;
+    string syncProblem;
+    Label working;
+    // File types that Windows opens with another program because the user
+    // chose it there. Only the user can change that, in Windows.
+    static List<string> Chosen(bool docs,bool notes) {
+        var list=new List<string>();
+        foreach (string ext in ((docs?".docx .rtf .odt ":"")+(notes?".one .onepkg .onetoc2 .md":"")).Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries)) {
+            try {
+                string prog=null;
+                foreach (string key in new[]{@"UserChoiceLatest\ProgId","UserChoice"})
+                    prog=prog ?? Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\"+ext+@"\"+key,"ProgId",null) as string;
+                if (!String.IsNullOrEmpty(prog) && !prog.StartsWith("Arcana42.",StringComparison.OrdinalIgnoreCase) &&
+                    !prog.Equals(@"Applications\Wordpad++.exe",StringComparison.OrdinalIgnoreCase)) list.Add(ext);
+            } catch (Exception) {}
+        }
+        return list;
+    }
     [STAThread] static void Main() {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -51,7 +71,7 @@ sealed class Setup : Form {
     }
 
     public Setup() {
-        Text = "Wordpad++ 0.8 Setup";
+        Text = "Wordpad++ 0.9 Setup";
         Icon = Icon.ExtractAssociatedIcon(typeof(Setup).Assembly.Location);
         Font = new Font("Segoe UI",9.5f);
         ForeColor = ink;
@@ -138,7 +158,7 @@ sealed class Setup : Form {
             g.DrawImage(blue,S(27),S(81),S(128),S(128));
             using(Font f=new Font("Segoe UI",14,FontStyle.Bold))
                 TextRenderer.DrawText(g,"Wordpad++",f,new Rectangle(0,S(213),S(183),S(33)),Color.White,TextFormatFlags.HorizontalCenter);
-            TextRenderer.DrawText(g,"0.8   /   x64",Font,new Rectangle(0,S(249),S(183),S(28)),Color.White,TextFormatFlags.HorizontalCenter);
+            TextRenderer.DrawText(g,"0.9   /   x64",Font,new Rectangle(0,S(249),S(183),S(28)),Color.White,TextFormatFlags.HorizontalCenter);
         };
     }
     void Choice(CheckBox c,string text,int y,Bitmap image) {
@@ -150,7 +170,7 @@ sealed class Setup : Form {
         step=p;
         page.SuspendLayout();
         // Keep selections when navigating back from the component page.
-        foreach(Control c in new Control[]{start,desktop,docs,notes,run,defaults,repair,remove,directory})
+        foreach(Control c in new Control[]{start,desktop,docs,notes,sync,run,defaults,repair,remove,directory})
             page.Controls.Remove(c);
         while(page.Controls.Count>0) {
             Control c=page.Controls[0];
@@ -167,14 +187,14 @@ sealed class Setup : Form {
         if (p==0) {
             Artwork();
             if (installed) {
-                Say("Change Wordpad++ 0.8",210,37,360,61,16,true);
+                Say("Change Wordpad++ 0.9",210,37,360,61,16,true);
                 Say("Wordpad++ is already installed for this account. Close the editor before continuing.",212,106,349,72);
                 Put(page,repair,214,195,347,27).Text="Repair the current installation";
                 Put(page,remove,214,230,347,27).Text="Uninstall Wordpad++";
                 next.Text="&Continue";
             } else {
                 Say("Welcome to the Wordpad++\r\nSetup Wizard",210,35,367,86,16,true);
-                Say("Install Wordpad++ 0.8 to edit documents, Markdown files and OneNote notebooks.",212,135,341,64,10);
+                Say("Install Wordpad++ 0.9 to edit documents, Markdown files and OneNote notebooks.",212,135,341,64,10);
                 Say("You can choose where to install the editor, create shortcuts and select the file types to open with Wordpad++.",212,206,343,85,10);
                 Say("Click Next to continue.",212,305,345,28);
             }
@@ -202,22 +222,26 @@ sealed class Setup : Form {
                             d.SelectedPath:Path.Combine(d.SelectedPath,"Wordpad++");
                 }
             };
-            Say("Space required on disk  •  approximately 5 MB",27,269,530,28);
+            Say("Space required on disk  •  approximately 8 MB",27,269,530,28);
         } else if (p==3) {
-            Banner("Choose Components","Choose shortcuts and file associations for Wordpad++.");
-            var core=Put(page,new CheckBox(),32,93,450,26);
-            core.Text="Wordpad++ 0.8  (required)"; core.Checked=true; core.Enabled=false;
-            Choice(start,"Create a Start menu shortcut",123,null);
-            Choice(desktop,"Create a desktop shortcut",153,null);
-            Put(page,new Panel(),28,192,536,1).BackColor=Color.Gainsboro;
-            Choice(docs,"Documents     .docx, .rtf, .odt",204,blue);
-            Choice(notes,"OneNote and notes     .one, .onepkg, .onetoc2, .md",242,purple);
-            Say("Notebooks (.onetoc2) and Markdown (.md) will open in Wordpad++. The other types list it under Open with. Defaults you chose in Windows stay as they are.",32,295,523,56);
+            Banner("Choose Components","Choose shortcuts, file associations and syncing for Wordpad++.");
+            var core=Put(page,new CheckBox(),32,85,450,26);
+            core.Text="Wordpad++ 0.9  (required)"; core.Checked=true; core.Enabled=false;
+            Choice(start,"Create a Start menu shortcut",110,null);
+            Choice(desktop,"Create a desktop shortcut",135,null);
+            Put(page,new Panel(),28,167,536,1).BackColor=Color.Gainsboro;
+            Choice(docs,"Documents and text     .docx, .rtf, .odt, .txt",176,blue);
+            Choice(notes,"OneNote and notes     .one, .onepkg, .onetoc2, .md",211,purple);
+            Say("These open in Wordpad++, also if you have Word, OneNote or LibreOffice. Text files keep the program they have and list it under Open with.",32,242,528,38);
+            Put(page,new Panel(),28,286,536,1).BackColor=Color.Gainsboro;
+            Choice(sync,"Syncthing, for File > Sync     "+(syncs==true?"already on this computer":syncs==null?"can't tell if it is here already":"downloads about 19 MB"),291,null);
+            if(syncs!=false) sync.Enabled=sync.Checked=false;
+            Say("A separate free program that keeps a folder the same on your devices. It is installed by its own setup and starts when you sign in.",50,316,510,38);
         } else if (p==4) {
             Banner(removed?"Uninstalling Wordpad++":installed?"Repairing Wordpad++":"Installing Wordpad++","Please wait while Windows Installer finishes.");
             var bar=Put(page,new ProgressBar(),27,162,538,21);
             bar.Style=ProgressBarStyle.Marquee;
-            Say(directory.Text,27,199,539,70);
+            working=Say(directory.Text,27,199,539,70);
             next.Text="Please wait";
         } else {
             Artwork();
@@ -234,10 +258,18 @@ sealed class Setup : Form {
                 Say("Your documents and notebooks have been kept. Click Finish to close Setup.",212,145,343,97,10);
             } else {
                 Say("Wordpad++ is ready",210,43,363,70,16,true);
-                Say("Setup has finished. Click Finish to close the wizard.",212,127,342,71,10);
+                if (syncProblem!=null) Say("Syncthing couldn't be set up: "+syncProblem+" You can get it from syncthing.net.",212,113,350,92);
+                else Say(synced?"Syncthing is ready too. To use it, choose Sync in the File menu of Wordpad++.":
+                    "Setup has finished. Click Finish to close the wizard.",212,127,342,71,10);
                 Put(page,run,212,207,348,28).Text="Run Wordpad++";
-                if (docs.Checked || notes.Checked)
-                    Put(page,defaults,212,245,353,34).Text="Open Windows Default apps settings";
+                if (docs.Checked || notes.Checked) {
+                    Put(page,defaults,212,240,353,28).Text="Open Windows Default apps settings";
+                    List<string> chosen=Chosen(docs.Checked,notes.Checked);
+                    if (chosen.Count>0) {
+                        defaults.Checked=true;
+                        Say("You chose another program in Windows for "+String.Join(", ",chosen)+". Only you can change that, in these settings: choose Wordpad++ there.",230,270,335,76);
+                    }
+                }
             }
         }
         page.ResumeLayout(false);
@@ -272,7 +304,7 @@ sealed class Setup : Form {
         if (step==5) {
             if (!removed && !restart && problem==null) {
                 if (run.Checked) Launch(Path.Combine(directory.Text,"Wordpad++.exe"));
-                if (defaults.Checked) Launch("ms-settings:defaultapps");
+                if (defaults.Checked) Launch("ms-settings:defaultapps?registeredAppUser=Wordpad%2B%2B");
             }
             Close(); return;
         }
@@ -291,6 +323,11 @@ sealed class Setup : Form {
             await Task.Run(() => Apply(dir,selected));
             SHChangeNotify(0x08000000,0,IntPtr.Zero,IntPtr.Zero);
         } catch(Exception ex) { problem=ex.Message; }
+        if (problem==null && !installed && sync.Checked) {
+            working.Text="Wordpad++ is installed. Downloading and setting up Syncthing. This can take a few minutes.";
+            try { await Task.Run(() => Syncthing.Install()); synced=true; }
+            catch(Exception ex) { syncProblem=ex.Message; }
+        }
         busy=false;
         ShowPage(5);
     }

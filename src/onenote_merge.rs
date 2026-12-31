@@ -394,6 +394,10 @@ impl SectionFile {
     /// and when, and without the IDs they have. A program that writes the
     /// same page again gives it other ones.
     fn seen(&self, page: PageId, files: &HashMap<Guid, (usize, u32)>) -> Option<Seen> {
+        self.seen_in(page, ExGuid::NIL, files)
+    }
+    /// The same for one of its versions, by context.
+    fn seen_in(&self, page: PageId, context: ExGuid, files: &HashMap<Guid, (usize, u32)>) -> Option<Seen> {
         const NOT_SAID: [u32; 8] = [
             prop::LAST_MODIFIED_TIME,
             prop::LAST_MODIFIED_TIME_STAMP,
@@ -405,11 +409,31 @@ impl SectionFile {
             HAS_VERSIONS,
         ];
         use std::fmt::Write;
-        struct Digest(md5::Md5);
-        impl Write for Digest {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                md5::Digest::update(&mut self.0, s.as_bytes());
-                Ok(())
+        /// What there is so far, and text that is still to be added to it.
+        struct Digest(md5::Md5, String);
+        impl Digest {
+            fn add(&mut self) {
+                md5::Digest::update(&mut self.0, self.1.as_bytes());
+                self.1.clear();
+            }
+            /// The same text as `{:?}` of `Value::Bytes` gives, which takes
+            /// many times as long. Drafts keep these digests, so it stays.
+            fn bytes(&mut self, bytes: &[u8]) {
+                self.1.push_str("Bytes([");
+                for (i, b) in bytes.iter().enumerate() {
+                    if i > 0 {
+                        self.1.push_str(", ");
+                    }
+                    for (least, unit) in [(100, 100), (10, 10), (0, 1)] {
+                        if *b >= least {
+                            self.1.push((b'0' + b / unit % 10) as char);
+                        }
+                    }
+                    if self.1.len() > 1 << 16 {
+                        self.add();
+                    }
+                }
+                self.1.push_str("])");
             }
         }
         /// An object is named by when it is first come to.
@@ -424,45 +448,48 @@ impl SectionFile {
             }
             fn props(&mut self, props: &[(u32, Value)], to: &mut Digest) -> std::fmt::Result {
                 for (id, v) in props.iter().filter(|p| !NOT_SAID.contains(&p.0)) {
-                    write!(to, "{id:x}=")?;
+                    write!(to.1, "{id:x}=")?;
                     match v {
-                        Value::Object(o) => write!(to, "#{}", self.of(*o))?,
-                        Value::Objects(l) => l.iter().try_for_each(|o| write!(to, "#{}", self.of(*o)))?,
+                        Value::Bytes(b) => to.bytes(b),
+                        Value::Object(o) => write!(to.1, "#{}", self.of(*o))?,
+                        Value::Objects(l) => l.iter().try_for_each(|o| write!(to.1, "#{}", self.of(*o)))?,
                         Value::Sets(_, l) => {
                             for p in l {
-                                to.write_str("[")?;
+                                to.1.push('[');
                                 self.props(p, to)?;
                             }
                         }
                         Value::Set(p) => self.props(p, to)?,
-                        v => write!(to, "{v:?}")?,
+                        v => write!(to.1, "{v:?}")?,
                     }
-                    to.write_str(";")?;
+                    to.1.push(';');
                 }
                 Ok(())
             }
         }
-        let state = self.look(page.0, ExGuid::NIL)?;
+        let state = self.look(page.0, context)?;
         let (objects, roots) = &*state;
-        let mut digest = Digest(Default::default());
+        let mut digest = Digest(Default::default(), String::new());
         let mut order = Order(HashMap::new(), vec![]);
         order.of(*roots.get(&1)?);
         let mut at = 0;
         while let Some(id) = order.1.get(at).copied() {
             at += 1;
             let Some(o) = objects.get(&id) else { continue };
-            write!(digest, "{}:", o.jcid).ok()?;
+            write!(digest.1, "{}:", o.jcid).ok()?;
             if let Some((name, ext)) = &o.file {
                 // A stored file is what is in it, and others are their name.
                 match stored_as(name).and_then(|id| files.get(&id)) {
-                    Some(file) => write!(digest, "{file:?}{ext}").ok()?,
-                    None => write!(digest, "{name}{ext}").ok()?,
+                    Some(file) => write!(digest.1, "{file:?}{ext}").ok()?,
+                    None => write!(digest.1, "{name}{ext}").ok()?,
                 }
             }
             order.props(&o.props, &mut digest).ok()?;
+            digest.add();
         }
-        let (_, title, level) = self.listed(page.0);
-        write!(digest, "{title:?}{level}").ok()?;
+        let (_, title, level) = roots.get(&2).and_then(|id| objects.get(id)).map_or_else(|| self.listed(page.0), |o| titled(page.0, Some(o)));
+        write!(digest.1, "{title:?}{level}").ok()?;
+        digest.add();
         Some(md5::Digest::finalize(digest.0).into())
     }
     /// The size and checksum of each stored file.
@@ -714,9 +741,7 @@ impl SectionFile {
     }
     /// A page with its title and level, for `arrange`.
     fn listed(&self, page: ExGuid) -> (ExGuid, String, u32) {
-        let title = self.meta(page, |o| o.text(prop::CACHED_TITLE_STRING));
-        let level = self.meta(page, |o| if let Some(Value::U32(l)) = o.get(prop::PAGE_LEVEL) { Some(*l) } else { None });
-        (page, title.unwrap_or_default(), level.unwrap_or(1))
+        self.meta(page, |o| Some(titled(page, Some(o)))).unwrap_or_else(|| titled(page, None))
     }
     /// Leaves a page with this revision alone, without its versions: for
     /// reading, not to be kept.
@@ -1006,6 +1031,86 @@ impl SectionFile {
     }
 }
 
+/// A page with the title and level in this object.
+fn titled(page: ExGuid, o: Option<&Object>) -> (ExGuid, String, u32) {
+    let level = o.and_then(|o| if let Some(Value::U32(l)) = o.get(prop::PAGE_LEVEL) { Some(*l) } else { None });
+    (page, o.and_then(|o| o.text(prop::CACHED_TITLE_STRING)).unwrap_or_default(), level.unwrap_or(1))
+}
+
+// ----- Two copies of a section ----------------------------------------------
+
+/// What came of bringing another copy of a section into it.
+#[derive(Debug, Default)]
+pub struct Settled {
+    /// The section with the pages of both. None if it had it all.
+    pub data: Option<Vec<u8>>,
+    /// Pages that only the copy had, or had changed.
+    pub taken: usize,
+    /// Titles of pages that both had changed: the copy's is a subpage.
+    pub both: Vec<String>,
+}
+/// Brings the pages of `other`, a copy of the section `main` that another
+/// device went on with, into it. `when` names what both changed.
+pub fn settle(main: &[u8], other: &[u8], password: Option<&Password>, when: &str) -> Result<Settled> {
+    let mut file = SectionFile::read(main.to_vec(), password)?;
+    let other = SectionFile::read(other.to_vec(), password)?;
+    let (ours, theirs) = (file.index().ok_or(NOT_READ)?, other.index().ok_or(NOT_READ)?);
+    let (our_files, their_files) = (file.stored_files(), other.stored_files());
+    let mut out = Settled::default();
+    let mut pages: Vec<ExGuid> = ours.iter().map(|p| p.1 .0).collect();
+    // The page that the next one comes after.
+    let mut above: Option<ExGuid> = None;
+    for (id, page) in &theirs {
+        let place = |pages: &[ExGuid], above: Option<ExGuid>| above.map_or(0, |a| pages.iter().position(|p| *p == a).map_or(pages.len(), |i| i + 1));
+        let Some((_, own)) = ours.iter().find(|o| o.0 == *id) else {
+            // It isn't known which device made or deleted it: it stays.
+            let at = place(&pages, above);
+            above = Some(file.add_page_of(&other, *page).ok_or(NOT_READ)?);
+            pages.insert(at, page.0);
+            out.taken += 1;
+            continue;
+        };
+        above = Some(own.0);
+        let (a, b) = (file.seen(*own, &our_files).ok_or(NOT_READ)?, other.seen(*page, &their_files).ok_or(NOT_READ)?);
+        let went_on_from = |f: &SectionFile, p: PageId, files: &HashMap<Guid, (usize, u32)>, from: Seen| {
+            f.versions(p).iter().any(|v| f.seen_in(p, v.context, files) == Some(from))
+        };
+        if a == b || went_on_from(&file, *own, &our_files, b) {
+            continue;
+        }
+        if own.0 == page.0 && went_on_from(&other, *page, &their_files, a) {
+            // Only the copy changed it. Its versions come along.
+            file.add_page_of(&other, *page).ok_or(NOT_READ)?;
+            out.taken += 1;
+            continue;
+        }
+        // Whichever device does this, the page gets the same GUID, so it is
+        // there once.
+        let new: Guid = <md5::Md5 as md5::Digest>::digest([&id[..], &b].concat()).into();
+        if ours.iter().any(|o| o.0 == new) {
+            continue;
+        }
+        let mut alone = other.clone();
+        alone.keep_pages(&[*page])?;
+        let mut copy = crate::onenote::import_page(alone.write(None)?, *id)?;
+        let title = format!("{} (other version {when})", copy.title);
+        crate::tabs::retitle(&mut copy.blocks, &copy.title, &title);
+        out.both.push(std::mem::replace(&mut copy.title, title));
+        copy.level = (copy.level + 1).clamp(2, 3);
+        copy.origin = crate::onenote::Origin { id: Some(new), ..Default::default() };
+        let at = place(&pages, above);
+        above = Some(file.add_written(write_page(&copy)));
+        pages.extend(above);
+        pages[at..].rotate_right(1);
+    }
+    if out.taken > 0 || !out.both.is_empty() {
+        let arranged: Vec<_> = pages.iter().map(|p| file.listed(*p)).collect();
+        file.arrange(&arranged).ok_or(NOT_READ)?;
+        out.data = Some(file.write(password)?);
+    }
+    Ok(out)
+}
+
 /// What the pages of a section file say.
 struct Held {
     pages: Vec<(Guid, Seen)>,
@@ -1016,9 +1121,22 @@ struct Held {
 }
 impl Held {
     fn of(data: &[u8], file: Option<&SectionFile>) -> Self {
+        Self::some(data, file, |_| true)
+    }
+    /// The same with only the pages that are `wanted`. The others still have
+    /// to be there to read.
+    fn some(data: &[u8], file: Option<&SectionFile>, wanted: impl Fn(Guid) -> bool) -> Self {
         let pages = file.and_then(|f| {
             let files = f.stored_files();
-            f.index()?.into_iter().map(|(id, p)| Some((id, f.seen(p, &files)?))).collect::<Option<Vec<_>>>()
+            let mut out = vec![];
+            for (id, p) in f.index()? {
+                if wanted(id) {
+                    out.push((id, f.seen(p, &files)?));
+                } else {
+                    f.look(p.0, ExGuid::NIL)?.1.get(&1)?;
+                }
+            }
+            Some(out)
         });
         Self { whole: pages.is_none(), pages: pages.unwrap_or_default(), file: <md5::Md5 as md5::Digest>::digest(data).into() }
     }
@@ -1037,15 +1155,30 @@ pub struct SeenPages {
 }
 impl SeenPages {
     pub fn of(path: &Path, password: Option<&Password>) -> Self {
-        let held = section_files(path)
-            .into_iter()
-            .map(|(p, data)| {
+        Self::while_reading(path, password, || ()).0
+    }
+    /// The same beside `read`, which reads the notebook. The files are read
+    /// first, so a change made meanwhile is noticed when the pages are saved.
+    pub fn while_reading<T>(path: &Path, password: Option<&Password>, read: impl FnOnce() -> T) -> (Self, T) {
+        let files = section_files(path);
+        let tell = || {
+            let held = files.iter().map(|(p, data)| {
                 let file = SectionFile::read(data.clone(), password).ok();
-                (p, Held::of(&data, file.as_ref()))
-            })
-            .collect();
+                (p.clone(), Held::of(data, file.as_ref()))
+            });
+            held.collect()
+        };
+        #[cfg(target_family = "wasm")]
+        let (held, out) = (tell(), read());
+        #[cfg(not(target_family = "wasm"))]
+        let (held, out) = std::thread::scope(|s| {
+            // If no thread can be had, it is done afterwards.
+            let beside = std::thread::Builder::new().spawn_scoped(s, tell).ok();
+            let out = read();
+            (beside.map_or_else(tell, |t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))), out)
+        });
         let folder = path.parent().filter(|_| crate::onenote::format(path) == Some("onetoc2"));
-        Self { held, folder: folder.map(Path::to_path_buf) }
+        (Self { held, folder: folder.map(Path::to_path_buf) }, out)
     }
     /// Gives each page of the notebook, just read, what its file says.
     pub fn give(&self, sections: &mut [Section]) {
@@ -1065,6 +1198,10 @@ impl SeenPages {
         }
     }
 }
+/// Whether the user chose to put back a page that another program deleted.
+fn put_back(page: &Page) -> bool {
+    page.origin.replaced && page.origin.seen.is_none()
+}
 /// Which of these section files a section's pages are in: the one that has
 /// most of them, or the only one.
 fn home(files: usize, count: impl Fn(usize) -> usize) -> Option<usize> {
@@ -1077,7 +1214,7 @@ fn section_files(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
             paths.sort();
             for p in paths {
                 if p.is_dir() {
-                    if depth < 8 && p.file_name().is_none_or(|n| n != "OneNote_RecycleBin") {
+                    if depth < 8 && !crate::watch::left_out(&p.file_name().unwrap_or_default().to_string_lossy()) {
                         folder(&p, depth + 1, out);
                     }
                 } else if crate::files::extension(&p) == "one" {
@@ -1141,9 +1278,9 @@ impl Sources {
     /// the editor shows, which saving a change to them has to tell.
     pub fn wrote(&self, data: &[u8], section: &Section, all: bool, password: Option<&Password>) {
         let file = SectionFile::read(data.to_vec(), password).ok();
-        let held = Held::of(data, file.as_ref());
-        let pages = section.pages.iter().filter(|p| all || !p.origin.clean).filter_map(|p| p.origin.id);
-        self.written.borrow_mut().extend(pages.map(|id| (id, held.get(id))));
+        let pages: HashSet<Guid> = section.pages.iter().filter(|p| all || !p.origin.clean).filter_map(|p| p.origin.id).collect();
+        let held = Held::some(data, file.as_ref(), |id| pages.contains(&id));
+        self.written.borrow_mut().extend(pages.into_iter().map(|id| (id, held.get(id))));
     }
     /// Whether the files hold what the editor read and no more, so that
     /// writing the section from what the editor has loses nothing of theirs.
@@ -1151,9 +1288,19 @@ impl Sources {
         let same = section.pages.iter().all(|p| {
             let Some(id) = p.origin.id else { return true };
             let now = self.held.iter().find_map(|h| h.get(id));
-            !p.origin.replaced && (now.is_none() || now == p.origin.seen) && (self.unread.is_empty() || p.origin.seen.is_none_or(|s| now == Some(s) || self.unread.contains(&s)))
+            // One that is gone would come back.
+            let there = now.is_some() || !known.contains(&id) || p.origin.seen.is_some_and(|s| self.unread.contains(&s));
+            there && !p.origin.replaced && (now.is_none() || now == p.origin.seen) && (self.unread.is_empty() || p.origin.seen.is_none_or(|s| now == Some(s) || self.unread.contains(&s)))
         });
         same && self.held.iter().flat_map(|h| &h.pages).all(|p| known.contains(&p.0) || section.pages.iter().any(|q| q.origin.id == Some(p.0)))
+    }
+    /// Whether another program has deleted a whole section, that has no
+    /// changes here. `known` are the pages the notebook had.
+    pub fn lacks(&self, section: &Section, known: &[Guid]) -> bool {
+        self.unread.is_empty()
+            && !self.held.is_empty()
+            && !section.pages.is_empty()
+            && section.pages.iter().all(|p| p.origin.clean && p.origin.id.is_some_and(|id| known.contains(&id) && self.held.iter().all(|h| h.get(id).is_none())))
     }
     /// Whether a section has none of these pages.
     pub fn has_others(&self, pages: &HashSet<Guid>) -> bool {
@@ -1199,9 +1346,16 @@ impl Sources {
                         }
                     }
                 }
-                if found.is_none() && page.origin.clean && home.is_some() && known.is_some_and(|k| k.contains(&id)) {
-                    // Another program deleted it, and nothing was changed in
-                    // it here: it stays deleted.
+                if found.is_none() && known.is_some_and(|k| k.contains(&id)) && !put_back(page) {
+                    if !self.unread.is_empty() {
+                        // It can be in the file that can't be read.
+                        return Err(NOT_READ.into());
+                    }
+                    // Another program deleted it, and it stays deleted. If it
+                    // was changed here, that is for the user to say.
+                    if !page.origin.clean {
+                        changed.push(ChangedPage { id, title: page.title.clone(), now: None });
+                    }
                     continue;
                 }
             } else if page.origin.id.is_some() {
@@ -1364,10 +1518,13 @@ impl Gist {
         let long = a.len().max(b.len()) as f32;
         let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+        let ends = (start + end) as f32 / long;
+        // Short texts share pairs by chance, and pairs give 0.9 at most.
+        if long < 12. || ends >= 0.9 {
+            return ends.min(0.99);
+        }
         let shared: u32 = self.pairs.iter().zip(&other.pairs).map(|(x, y)| *x.min(y) as u32).sum();
-        // Short texts share pairs by chance.
-        let shared = if long < 12. { 0. } else { shared as f32 / long * 0.9 };
-        ((start + end) as f32 / long).max(shared).min(0.99)
+        ends.max(shared as f32 / long * 0.9).min(0.99)
     }
 }
 pub fn alike(a: &str, b: &str) -> f32 {
@@ -1417,28 +1574,31 @@ pub fn align(was: usize, now: usize, like: impl Fn(usize, usize) -> f32) -> Vec<
         }
         return out;
     }
-    // The best total match of everything from (i, j) on.
-    let mut best = vec![0f32; (n + 1) * (m + 1)];
-    let mut pair = vec![0f32; n * m];
-    let at = |i: usize, j: usize| i * (m + 1) + j;
+    // Only the next row of scores is needed. Keep the chosen step for
+    // reconstruction. Resolve ties in the original order: pair, skip, advance.
+    let mut scores = vec![0f32; m + 1];
+    let mut steps = vec![0u8; n * m];
     for i in (0..n).rev() {
+        let mut diagonal = 0.;
         for j in (0..m).rev() {
             let l = like(start + i, start + j);
-            pair[i * m + j] = l;
-            let both = if l > 0. { l + best[at(i + 1, j + 1)] } else { 0. };
-            best[at(i, j)] = both.max(best[at(i + 1, j)]).max(best[at(i, j + 1)]);
+            let both = if l > 0. { l + diagonal } else { 0. };
+            let below = scores[j];
+            let best = both.max(below).max(scores[j + 1]);
+            steps[i * m + j] = if l > 0. && best == both { 0 } else if best == below { 1 } else { 2 };
+            scores[j] = best;
+            diagonal = below;
         }
     }
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        let l = pair[i * m + j];
-        if l > 0. && best[at(i, j)] == l + best[at(i + 1, j + 1)] {
-            out[start + j] = Some(start + i);
-            (i, j) = (i + 1, j + 1);
-        } else if best[at(i, j)] == best[at(i + 1, j)] {
-            i += 1;
-        } else {
-            j += 1;
+        match steps[i * m + j] {
+            0 => {
+                out[start + j] = Some(start + i);
+                (i, j) = (i + 1, j + 1);
+            }
+            1 => i += 1,
+            _ => j += 1,
         }
     }
     out
@@ -1757,7 +1917,11 @@ impl Merge<'_> {
                 self.contents(id, places[i].1, &was[i], &now[j])?;
             }
         }
-        let gone: Vec<usize> = (0..was.len()).filter(|i| !pairs.contains(&Some(*i))).collect();
+        let mut kept = vec![false; was.len()];
+        for &i in pairs.iter().flatten() {
+            kept[i] = true;
+        }
+        let gone: Vec<usize> = (0..was.len()).filter(|&i| !kept[i]).collect();
         let moved = pairs.iter().enumerate().any(|(j, i)| i.is_none_or(|i| was[i].depth != now[j].depth));
         if gone.is_empty() && !moved {
             return Some(());

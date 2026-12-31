@@ -1,6 +1,6 @@
 # Wordpad++
 
-[Release notes for 0.8](Wordpad-0.8-Release-Notes.md) · [Windows setup wizard](setup/README.md)
+[Release notes for 0.9](Wordpad-0.9-Release-Notes.md) · [Windows setup wizard](setup/README.md)
 
 Wordpad++ is a document and OneNote notebook editor for Windows 10/11 x64, Linux and macOS (Apple silicon), written in Rust. On Windows it uses the Rich Edit control for editing and Windows dialogs for file selection and printing. On Linux it uses GTK 4, Cairo and Pango. Both versions share the native Rust code for DOCX, OpenDocument Text, page layout and PDF export. No office suite or PDF printer is required. The [older WordPad sample](https://github.com/pmachapman/WordPad) served as a feature reference. This project does not include its MFC source.
 
@@ -25,9 +25,9 @@ and install the application and its Blue Quill icons. The prebuilt Linux archive
 
 ## Run
 
-Run Wordpad-plus-plus-0.8-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.8.exe directly. On Linux, build and install it as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
+On Windows, run Wordpad-plus-plus-0.9-installer.exe for the setup wizard or launch Wordpad-plus-plus-0.9.exe directly. On Linux, unpack the archive and run it, as described in [Linux](#linux). Use **File → Open** to load a document, drag one file onto the window, or pass the file path as the first command-line argument. Use **File → Save as** to choose a format. New documents default to **OpenDocument Text**.
 
-Any file of UTF-8 text opens as plain text: logs, `.ini`, `.csv`, `.json`, source code or files without an extension. Saving writes it back as UTF-8 text under its own name. A file that isn't UTF-8 text gets a message saying so. The Windows installer, the Linux desktop entry and the macOS app list Wordpad++ under **Open with** for every file type.
+Any file of UTF-8 text opens as plain text: logs, `.ini`, `.csv`, `.json`, source code or files without an extension. Saving writes it back as UTF-8 text under its own name. A file that isn't UTF-8 text gets a message saying so. The Windows installer and the macOS app list Wordpad++ under **Open with** for every file type, and the Linux packages for every kind of text file.
 
 ## Auto save
 
@@ -39,6 +39,14 @@ Any file of UTF-8 text opens as plain text: logs, `.ini`, `.csv`, `.json`, sourc
 - A OneNote notebook or Obsidian vault is kept whole: it comes back with its section and page tabs and its placed pictures. If a OneNote notebook's files haven't changed since, Save writes to them as usual; otherwise it is a **Recovered copy of …** and saving it asks where, with OneNote section as the suggested format.
 - To discard a draft, turn off Auto save, choose **File → New** and answer **No** to the Save prompt. Opening a different document also prompts before replacing the current work. Turning off Auto save removes the active recovery copy and keeps the editor contents. The setting is remembered on this PC.
 - Drafts are stored locally under `%LOCALAPPDATA%\Wordpad++\Drafts`. They contain document data. The draft of an [encrypted document](#encryption) is encrypted with its password; others are not encrypted. The 64 MiB document limit applies to recovery, too. If the title shows **Auto save failed**, save manually before closing.
+
+## Changes made elsewhere
+
+While a document is open, Wordpad++ notices when another program or device changes its file, and shows the change at the same place in the text.
+
+- **With unsaved changes here,** yours stay. A message says the file changed, and **Save** asks before it replaces the other version, which goes to **File → Versions**.
+- **In a notebook or vault,** only the pages that changed are read again. The others, and pages with unsaved changes, stay as they are.
+- Undo starts over in a document or page that was read again.
 
 ## Encryption
 
@@ -60,6 +68,53 @@ Wordpad++ always saves with AES-256:
 - The first encrypted save also encrypts the versions already in the document's [version history](#version-history). Copies you made elsewhere, backups and printouts are not affected.
 - Password-protected OneNote sections open with their password and are decrypted in memory only. In a notebook, all sections are saved with one password. A section that has a different one than you entered shows a page saying so: **Save** leaves its file as it is, and **Save as** leaves it out. As in OneNote, the section names, colors and order stay readable.
 - File names, sizes, dates, the recent documents list and the version history's folder names are not hidden.
+
+## Sync
+
+**File → Sync**, under Encryption, keeps a folder named **Ditto** the same on your computers and phones. [Syncthing](https://syncthing.net) does the syncing. It is a separate program that every device needs. The Windows installer can set it up for you. On Linux, install the package `syncthing`; on a phone, a Syncthing app. While Wordpad++ can't find it, Sync is grayed out and says why. If it is installed but not running, choosing Sync offers to start it.
+
+Choose the folder and select **Create code**. Wordpad++ tries the local network, then this computer. Entering a STUN server adds a first attempt via that server. Refreshing a code replaces the previous invitation. **Disable LAN access** stops LAN sharing through the desktop browser listener. If Windows asks, allow access only on a trusted network.
+
+With a STUN server set, a code stays one for the Internet. While that server can't be reached, the window shows the same code for the local network, or for this computer if LAN access is off, and says why. The secret is the same, so what you shared before works again as soon as the server is back and the mapped address is unchanged. The code still connects one device only, whichever way it comes.
+
+The 13 emojis encode all 128 bits of the pairing secret. On a LAN the desktop shows the host separately. Select **Copy emojis + IP** to include the @address, or enter the 13 emojis in row order followed by that address. Without an address the receiver looks on this computer. The older 16-emoji invitations remain readable. For browser-created invitations use the QR or full code.
+
+**Desktop to HTML over the Internet (experimental)**
+
+1. Enter a STUN server you trust in the desktop Sync window and select **Create code**.
+2. When the route says Internet, use **Copy 18 emojis**. Share the entire code privately. The grid has three rows of six symbols.
+3. Open Sync in the matching HTML build. Paste the emojis in row order and choose **Connect**. The browser can use its own optional STUN setting. The 18 symbols do not include a server name.
+4. Keep the desktop open. If direct contact fails, copy the full code for the manual reply workflow. If the mapped port changes, use a fresh invitation.
+
+The 18 symbols include the entire 128-bit secret, the mapped IPv4 address, the UDP port and four version bits. There is no separate checksum on the emoji secret. The temporary certificate allows only the authenticated identity lookup. The browser reconnects with the permanent certificate fingerprint before starting Sync. There is no central pairing registry or relay. STUN still provides address discovery. Some networks block the direct route. Older HTML builds can use the full code.
+
+With a current HTML build, the smaller desktop QR lets the browser retrieve the desktop identity and expiry after authenticated contact. If a firewall prevents this, use **Copy full code** to access the previous connection flow and any manual reply it offers. Use the full code for older clients as well. Keep the emojis and codes private.
+
+On a phone, open the sync-enabled Wordpad++ HTML page and select **File → Sync → Scan QR**. Aim at the other device’s invitation, include the white border and confirm the device. If the camera is unavailable, choose **QR from photo**. For an HTTPS page on the local network, scan the desktop QR so the browser also gets the local WebRTC details. Live capture requires browser permission and a secure context. Some phones only preview local HTML files. Open the page in a browser that runs JavaScript and supports persistent storage.
+
+A code is for the folder as you approved it. If the folder is moved, paused or shared differently in Syncthing before the code is used, the code is taken back and nobody is connected.
+
+Paste the code on the other device, or scan it there in the HTML version. After pairing, the two devices trust each other and share Ditto. The code works once, for 4 hours, and says itself where this computer is: at all its addresses, or only here. Treat it like a password: whoever uses it first gets the folder. **Cancel code** stops it sooner. You can close the window meanwhile, but keep Wordpad++ open. If you close it, it goes on waiting the next time it is open.
+
+- **A phone.** While no code shows, scan the square with the phone's Syncthing app, choose **Allow** in Wordpad++, and accept the folder Ditto on the phone. Wordpad++ shows the phone's whole ID, to compare with the one in its app.
+- **A third computer, and more.** Give each one a code of its own from any computer that has Ditto. It syncs with that computer, which passes changes on to the others while it is on. To have two of them sync directly too, use a code between those two.
+
+After that, choosing Sync turns syncing off and on again. The files stay on every device. The arrow beside it has **Connect a device…** and **Open the synced folder**. It says **waiting** when Sync is on but no other device can sync now, and the Sync window shows how each one is doing. Turning Sync off only pauses it: to stop sharing with a device, take it out of the folder Ditto in Syncthing. What it has already stays on it.
+
+- Ditto is in your user folder (`C:\Users\you\Ditto` or `~/Ditto`) unless you choose another place before it is made. If Syncthing already has a folder with the ID `Ditto`, that one is used where it is. If it was there before or has files in it, Wordpad++ first says what is in it and who has it, and asks. It asks again if the folder is shared differently since, and always before it resumes a paused one. It can't be in OneDrive, in another folder that Syncthing syncs, or where the two programs keep their settings.
+- Only what you save in Ditto syncs. Drafts, version history and settings stay on each computer.
+- In a Ditto that Wordpad++ made, what another device deletes or replaces is kept in its folder `.stversions`: the last 10 versions of each file, each for up to 30 days. They are as they were, so those from before you encrypted a document aren't encrypted. A Ditto that was there before keeps what it is set to in Syncthing. This is no backup.
+- **Several networks, and addresses that change.** The code has all of this computer's addresses, IPv4 and IPv6, and its name. Those of cable and Wi-Fi come first, then a VPN's and those for virtual machines. A browser tries them together, keeps the ones that worked, and asks for the current ones while it is connected. So it finds this computer again when the router gives it another address, by itself within a minute or so. If that happened while the browser was closed and nothing it knows works any more, make a new code here: it stays the same device. IPv6 calls are only taken from your own network.
+- **Browsers over the internet.** Most routers let a browser in only after this computer has sent something to it: then the browser shows a reply, and you paste that where a code goes. To never need one, and for a browser that is closed and opened again, forward UDP port 22080 on the router to this computer.
+- Your other Syncthing folders, who has them and their settings stay as they are, and so do your devices. If one of the folders changes while a computer is being connected, Wordpad++ says so.
+- Wordpad++ only talks to the Syncthing on the same computer, through its control page, also when that uses HTTPS. With a STUN server set it also asks that for this computer's address, and lets browsers in that have a code. It makes no other connections.
+- A document that is open when a change comes in shows it within a few seconds, at the same place (see [Changes made elsewhere](#changes-made-elsewhere)).
+- If two devices change a file at the same time, the newer one keeps the name, and Syncthing puts the other beside it with `.sync-conflict-` in its name. In Ditto, Wordpad++ takes that copy in when you open the file or have it open:
+  - **A document:** the other version goes to **File → Versions**, marked **From another device**. The other computers list it there too, from what Syncthing keeps in `.stversions`.
+  - **A OneNote section:** pages that only the other device changed or added are brought in. A page both changed keeps the newer version, and the other becomes a subpage below it.
+  - **A note in a vault, or a OneNote package:** the other version becomes a file of its own, such as `Groceries (other version 2026-12-26 14.05).md`.
+  - The device that made the copy does this, so that it happens once. If it hasn't after 5 to 15 minutes, as with a phone, another one with Wordpad++ does. Until then, Wordpad++ says that the copy is there and what it is called.
+  - A copy that can't be taken in stays where it is, and Wordpad++ says why and tries again. That happens if only one of two OneNote sections has a password, or with files in a vault that aren't notes.
 
 ## File and View
 
@@ -144,7 +199,7 @@ OneNote sections (`.one`), notebooks (the `.onetoc2` table of contents, with the
 
 **Placing pictures anywhere.** On a notebook page, press a picture in the text and drag it: it leaves the text and stays wherever you drop it on the page, over the text, as pictures do in OneNote. Click a placed picture to select it (it is outlined), drag it to move it, press Delete to remove it, and Ctrl+Z to undo. Placed pictures scroll and zoom with the page, and the OneNote formats save them at their place on the page. Pictures that OneNote itself placed on a page open where OneNote put them. Other formats keep a placed picture with the page's first paragraph; an Obsidian vault keeps it at the top of its note.
 
-**File → Save as → OneNote** saves any document as a OneNote notebook (`.onetoc2`): an ordinary document becomes one section with one page, both named after it, and then opens as a notebook. The file dialog offers the OneNote formats below for any document.
+**File → Save as → OneNote notebook** or **OneNote package** saves any document as a notebook, with its files in a folder (`.onetoc2`) or all in one file (`.onepkg`): an ordinary document becomes one section with one page, both named after it, and then opens as a notebook. The file dialog offers the OneNote formats below for any document.
 
 **File → Save** writes a notebook back to the files it was opened from, without asking where. In a notebook folder only the sections with changes are written, and renamed sections keep their place. Only what you changed on a page is written anew. Everything else in the section stays as it was, including what Wordpad++ doesn't show, such as handwriting recognition, text found in pictures, authors and dates, and each page's history. Pages added to the file elsewhere since you opened it stay too. A few sections use a file layout Wordpad++ can't change in place, such as ones downloaded from OneDrive's website; those are written anew from what Wordpad++ shows. As a further safeguard, the file's previous contents are kept in a folder for each file under `History` beside `settings.txt` (not when a password is being added, so that no readable copy stays). Close the notebook in OneNote while you save it in Wordpad++. Use **Save as** to keep the original and make a new file; saving in a OneNote format takes along what Wordpad++ doesn't show.
 
@@ -168,7 +223,7 @@ The OneNote sections, notebooks and packages Wordpad++ writes open in Microsoft 
 
 ## Windows installer and Markdown
 
-The [Windows installer](setup/README.md) registers Wordpad++ under **Open with**. DOCX, RTF and ODT use the blue quill. OneNote files (.one, .onepkg and .onetoc2) and Markdown (.md) use the purple quill, and .onetoc2 and .md files open in Wordpad++ with a double click unless you chose another program for them in Windows. A Markdown file in an Obsidian vault opens the vault (see below). Any other one opens as editable UTF-8 source. **Save as** saves it in any other format, with its text as you see it, Markdown syntax included. Other documents can't be saved as Markdown.
+The [Windows installer](setup/README.md) registers Wordpad++ under **Open with**. DOCX, RTF and ODT use the blue quill. OneNote files (.one, .onepkg and .onetoc2) and Markdown (.md) use the purple quill, and all of these open in Wordpad++ with a double click, also when Word, OneNote or LibreOffice is installed. Only a program you chose yourself in Windows comes first; the installer's last page tells you which types that concerns and opens the settings to change it. A Markdown file in an Obsidian vault opens the vault (see below). Any other one opens as editable UTF-8 source. **Save as** saves it in any other format, with its text as you see it, Markdown syntax included. Other documents can't be saved as Markdown.
 
 ## Obsidian vaults
 
@@ -221,6 +276,7 @@ Open **Cedar Ridge.docx** or **Cedar Ridge.odt**, then select **File → Print �
 - For compatible text changes in the same format, Wordpad++ updates text inside the original package, including text inside table cells. This keeps existing page settings, sections, styles, images, headers, footers, links and other package parts, including metadata you may not see in the editor. When enabled, the status bar reports **Saved with original layout**. Text can still reflow. Unchanged documents keep their original package bytes.
 - Changing structure or formatting, introducing a different font, or editing text that cannot be matched to the original XML may require a rebuild. Wordpad++ asks before saving a simplified version of an imported file in its original format. Choose **No** to cancel. Use **Save As** with a new name to leave the original intact.
 - Converting between formats also rebuilds the document. A rebuild can drop unsupported content including unsupported drawings and image formats, fields, comments, revisions, unsupported hyperlink targets, and advanced page or section settings. Complex list levels and custom markers can be simplified. When a document is rebuilt, interrupted lists use explicit starting numbers, so inserting items in an earlier section may require renumbering later sections.
+- A rebuild keeps the fonts that a DOCX names through its theme, the lines around each table cell (their color and thickness, or none), table widths, row heights, and no space between list items where the original has none.
 - Preview and PDF approximate Office layout. Images are positioned to the left or right of their text column. Exact anchor offsets, overlapping objects, advanced wrapping, unequal page columns, manual page breaks and original page sizes can differ or be omitted. RTF and TXT saves use the continuous text view. Use DOCX or ODT for the new layout features. OpenDocument support covers word-processing files only. Password-protected documents are unsupported.
 
 The editor limits file and RTF stream sizes to 64 MiB and checks Office packages for a maximum declared expanded size of 256 MiB. Individual pictures are limited to 32 MiB and 50 megapixels. Saves use a temporary file in the destination folder and replace the destination after conversion and writing succeed.
@@ -229,7 +285,7 @@ The editor limits file and RTF stream sizes to 64 MiB and checks Office packages
 
 - On first launch, the editor opens at US Letter width (816 logical pixels) and fits the available screen height. Drag any edge to resize. Wordpad++ remembers the normal window size in `%LOCALAPPDATA%\Wordpad++\window-size.txt`. Remove that settings file while the app is closed to reset it.
 - Wordpad++ remembers the ruler, status bar, scroll bar and dark mode settings, and the last font and size you choose from the ribbon or the font dialog, in `%LOCALAPPDATA%\Wordpad++\settings.txt`. Each change is saved right away, and the next window starts with it. New documents, plain text files, Markdown, new notebooks, new notebook pages and new notebook text boxes start in the remembered font. Documents with their own fonts keep them, and **Clear formatting** still returns to Calibri 12. Remove `settings.txt` while the app is closed to return to the defaults: everything hidden, light mode and Calibri 12.
-- **View → Scroll bar** toggles the slim vertical scroll bar. It starts hidden the first time and remains active in the narrow strip just inside the right window border. The outer resize border still resizes the window. Click the top or bottom of the strip for one line. Click above or below the current scroll position for one page. Hold to repeat, or drag from the current position. Shift-click to jump, or right-click for a scroll menu. The mouse wheel, touchpad, Page Up, Page Down and arrow keys also work.
+- **View → Scroll bar** toggles the slim vertical scroll bar. It starts hidden the first time and remains active in the narrow strip just inside the right window border: it shows when the pointer comes there. With a touchscreen the strip is wider. Tap it for one page, or drag a finger along it to go through the document. The outer resize border still resizes the window. Click the top or bottom of the strip for one line. Click above or below the current scroll position for one page. Hold to repeat, or drag from the current position. Shift-click to jump, or right-click for a scroll menu. The mouse wheel, touchpad, Page Up, Page Down and arrow keys also work.
 - Wordpad++ edits one document per window. **File** and **View** are at the upper left. The document title shows an asterisk for unsaved changes. **New**, **Open** and **Close** prompt you to save changes.
 - Light mode combines a white page with a sapphire title bar, toolbar, menus, table picker, dialogs and status bar. Link, Paragraph, Drawing and prompts use the same palette. Windows manages the inner file browser, driver-specific controls and some common dialog surfaces. Caption coloring depends on Windows support. Dark mode uses charcoal gray with brighter text and lighter colored ink for improved contrast. It follows Windows colors for the title bar. **View → Dark mode** changes the editor and is remembered for next time. This does not change document colors.
 - Turn on the optional ruler under **View**. Find paragraph settings under View or line spacing. Color resets are in the highlight and text color palettes.
@@ -257,7 +313,16 @@ Wordpad++ supports ordinary DOCX and ODT tables with empty cells and multiple pa
 
 ## Linux
 
-The [prebuilt package](linux/README-binary.md) includes a Linux x86-64 executable and an optional installer. Extract wordpad-plus-plus-0.8-linux-x86_64.tar.xz and run ./wordpad-plus-plus. To create that archive from a Linux release build, run `python3 linux/package.py` from the source root. The toolchain requirements below apply to source builds.
+The download for Linux is the [archive](linux/README-binary.md) `wordpad-plus-plus-0.9-linux-x86_64.tar.xz`, which runs from any folder and has an `./install.sh` for the menu. It needs a processor with x86-64-v3 (AVX2): Intel since about 2013, AMD since about 2015. On an older one, build the program yourself with `RUSTFLAGS="-C target-cpu=x86-64" ./linux/install.sh`.
+
+You can also build a `.deb` and an `.rpm`. `python3 linux/package.py` makes them and the archive from a Linux release build. The toolchain requirements below apply to source builds. To install a package:
+
+- **Debian 12, Ubuntu 24.04 or later:** `sudo apt install ./wordpad-plus-plus_0.9_amd64.deb`, or open the file with the App Center.
+- **Fedora:** `sudo dnf install ./wordpad-plus-plus-0.9.x86_64.rpm`. **openSUSE:** `sudo zypper install --allow-unsigned-rpm ./wordpad-plus-plus-0.9.x86_64.rpm`.
+
+If you installed the archive before, run its `./install.sh --uninstall` first: its menu entry would hide the one from a package. The packages refuse to install on a processor without x86-64-v3.
+
+The `.deb` and `.rpm` set up file types as the Windows installer does. DOCX, ODT and RTF have the blue quill, and OneNote files and Markdown the purple one. They open in Wordpad++, also when LibreOffice is installed; a program you choose for them in your file manager still wins. Other text files keep the program they have and list Wordpad++ under **Open with**. The packages recommend Syncthing for [Sync](#sync), so it is installed along with them. To leave it out, use `apt install --no-install-recommends`, `dnf install --setopt=install_weak_deps=False` or `zypper install --no-recommends`.
 
 The Linux version is a native GTK 4 application with the same look and layout as the Windows version. It opens and saves the same DOCX, ODT, RTF and TXT files, exports the same PDF and uses the same page preview layout as the Windows version. Each window edits one document, and each start of the program opens one window.
 
@@ -306,7 +371,7 @@ Settings and drafts follow the XDG base directories instead of `%LOCALAPPDATA%`:
 
 ## macOS
 
-Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 or later, using the same GTK 4 interface as the Linux version. The macOS app isn't published on GitHub; once you have `Wordpad-plus-plus-0.8-macos-arm64.zip`, open it and move **Wordpad++** to Applications. The app is not notarized by Apple: after the first attempt to open it, choose **Open Anyway** in **System Settings → Privacy & Security**. Shortcuts use Command instead of Ctrl, and settings, recent documents and drafts are kept in `~/Library/Application Support/Wordpad++`. See [macos/README.md](macos/README.md) for printing, fonts and how the app is built.
+Wordpad++ runs on Macs with Apple silicon (M1 or later) and macOS 11 or later, using the same GTK 4 interface as the Linux version. The macOS app isn't published on GitHub; once you have `Wordpad-plus-plus-0.9-macos-arm64.zip`, open it and move **Wordpad++** to Applications. The app is not notarized by Apple: after the first attempt to open it, choose **Open Anyway** in **System Settings → Privacy & Security**. Shortcuts use Command instead of Ctrl, and settings, recent documents and drafts are kept in `~/Library/Application Support/Wordpad++`. See [macos/README.md](macos/README.md) for printing, fonts and how the app is built.
 
 ## Running the Windows version in Wine
 
@@ -326,6 +391,14 @@ cargo build --release --locked
 ```
 
 The output executable is `target\release\wordpad-plus-plus.exe`. Rust is only required for development.
+
+The released programs are about a tenth smaller, since Rust's own library is built for size with them. For that, with the library's source installed (`rustup component add rust-src`):
+
+```sh
+RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zlocation-detail=none" cargo build --release --locked -Zbuild-std=std,panic_unwind --target <target>
+```
+
+`RUSTFLAGS` takes the place of what `.cargo/config.toml` sets for Linux, so there add `-C target-cpu=x86-64-v3 -C link-arg=-Wl,--icf=all`.
 
 The optional PowerShell helper `.\build.ps1` copies the release executable into this folder as `Wordpad++.exe` and uses `version.cs` to set the product name and version shown in Windows Explorer. It uses Cargo on PATH or the workspace-local Rust installation in the sibling .build-rust directory.
 
@@ -353,9 +426,9 @@ Each download has a detached signature beside it (`.sig`), and `SHA256SUMS` list
 
 ```sh
 gpg --import RELEASE-KEY.asc
-gpg --verify Wordpad-plus-plus-0.8-installer.exe.sig Wordpad-plus-plus-0.8-installer.exe
+gpg --verify Wordpad-plus-plus-0.9-installer.exe.sig Wordpad-plus-plus-0.9-installer.exe
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-"Good signature from Wordpad++ release signing" with the fingerprint above means the file is the one that was released. On Windows, Gpg4win provides `gpg`, and `Get-FileHash Wordpad-plus-plus-0.8.exe` shows the SHA-256 checksum to compare with `SHA256SUMS`.
+"Good signature from Wordpad++ release signing" with the fingerprint above means the file is the one that was released. On Windows, Gpg4win provides `gpg`, and `Get-FileHash Wordpad-plus-plus-0.9.exe` shows the SHA-256 checksum to compare with `SHA256SUMS`.

@@ -262,11 +262,6 @@ impl App {
     pub unsafe fn refresh_rules(&self) {
         let e = self.edit.get();
         let mut rules = Vec::new();
-        let raw = e.raw_text().unwrap_or_default();
-        let positions = raw
-            .iter()
-            .enumerate()
-            .filter_map(|(n, &v)| (v == 0xfffc).then_some(n));
         let extents = self
             .objects
             .borrow()
@@ -275,14 +270,19 @@ impl App {
             .flat_map(|o| &o.images)
             .map(|p| p.display_size())
             .collect::<Vec<_>>();
+        // The text itself only matters where there are pictures or borders.
+        let raw = std::cell::LazyCell::new(|| e.raw_text().unwrap_or_default());
+        let text: &[u16] = if extents.is_empty() { &[] } else { &raw };
         self.pictures.replace(
-            positions
+            text.iter()
+                .enumerate()
+                .filter_map(|(n, &v)| (v == 0xfffc).then_some(n))
                 .zip(extents)
                 .map(|(n, (w, h))| (n, w, h))
                 .collect(),
         );
         if let Ok(Content::Rich(rtf)) = e.rtf(3) {
-            if rtf.windows(6).any(|v| v == br"\brdrb" || v == br"\brdrt") {
+            if rtf.split(|b| *b == b'\\').skip(1).any(|v| v.starts_with(b"brdrb") || v.starts_with(b"brdrt")) {
                 rules = border_positions(&rtf, &raw);
             }
         }

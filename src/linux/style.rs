@@ -168,6 +168,7 @@ const SHARED: &str = r#"
 {p} .wordpad-dialog .problem, {p}.wordpad-dialog .problem { color: @ink; font-weight: 600; }
 {p} .wordpad-dialog .dim-label, {p}.wordpad-dialog .dim-label { color: @dim; }
 
+popover.wordpad-menu button:disabled, .wordpad-dialog button:disabled { opacity: 0.45; }
 .wordpad-toast { background: rgba(23,35,53,0.92); color: white; padding: 6px 14px; border-radius: 14px; }
 .wordpad-preview { background: #5d6b80; }
 .wordpad-color-bar { min-height: 3px; min-width: 16px; border: 1px solid alpha(currentColor, 0.5); }

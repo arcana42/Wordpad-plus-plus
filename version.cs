@@ -44,6 +44,7 @@ public static class WordpadFileVersion {
             Block("StringFileInfo",true,empty,
                 Block("040904B0",true,empty,
                     Field("Comments","Free software under the GNU General Public License, version 2"),
+                    Field("CompanyName","Wordpad++"),
                     Field("FileDescription","Wordpad++ - Document and OneNote notebook editor"),
                     Field("FileVersion",version),
                     Field("OriginalFilename",Path.GetFileName(path)),

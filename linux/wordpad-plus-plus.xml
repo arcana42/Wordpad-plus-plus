@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OneNote files, which shared-mime-info doesn't know, and the icons of the
+     files that open in Wordpad++, as on Windows: the blue quill for documents,
+     the purple one for OneNote files and Markdown notes. It is the generic icon
+     too, since GTK prefers any of a file's icons in the current theme to one
+     that only the default theme has. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/onenote">
+    <comment>OneNote notebook</comment>
+    <icon name="wordpad-plus-plus-note"/>
+    <generic-icon name="wordpad-plus-plus-note"/>
+    <alias type="application/msonenote"/>
+    <magic priority="80">
+      <match type="string" offset="0" value="\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3"/>
+      <match type="string" offset="0" value="\xa1\x2f\xff\x43\xd9\xef\x76\x4c\x9e\xe2\x10\xea\x57\x22\x76\x5f"/>
+    </magic>
+    <glob pattern="*.one"/>
+    <glob pattern="*.onetoc2"/>
+    <glob pattern="*.onepkg"/>
+  </mime-type>
+  <mime-type type="text/markdown">
+    <icon name="wordpad-plus-plus-note"/>
+    <generic-icon name="wordpad-plus-plus-note"/>
+  </mime-type>
+  <mime-type type="application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+    <icon name="wordpad-plus-plus-document"/>
+    <generic-icon name="wordpad-plus-plus-document"/>
+  </mime-type>
+  <mime-type type="application/vnd.oasis.opendocument.text">
+    <icon name="wordpad-plus-plus-document"/>
+    <generic-icon name="wordpad-plus-plus-document"/>
+  </mime-type>
+  <mime-type type="application/rtf">
+    <icon name="wordpad-plus-plus-document"/>
+    <generic-icon name="wordpad-plus-plus-document"/>
+  </mime-type>
+</mime-info>

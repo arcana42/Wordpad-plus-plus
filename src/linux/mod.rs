@@ -185,5 +185,7 @@ pub fn run() -> glib::ExitCode {
         let path = files.first().and_then(|f| f.path());
         window::open_window(app, path);
     });
-    app.run()
+    let code = app.run();
+    crate::sync::leave();
+    code
 }

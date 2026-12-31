@@ -4,7 +4,7 @@
 //! PNG and JPEG pictures and simple tables.
 use crate::{
     files::Result,
-    layout::{self, Picture},
+    layout::{self, Columns, Extra, Paper, Picture},
     links,
     odt::{Block, Font, Layout, Leading, Paragraph, TabAlign, TabStop, Table, Text},
 };
@@ -12,6 +12,8 @@ use std::{collections::HashMap, fmt::Write};
 
 const SUB: u32 = crate::edit::SUBSCRIPT;
 const SUPER: u32 = crate::edit::SUPERSCRIPT;
+
+const SYMBOL: &str = "Symbol";
 
 // ----- writer ---------------------------------------------------------------
 
@@ -41,7 +43,13 @@ impl Writer {
         }
     }
     fn text(&mut self, s: &str) {
+        let mut last = '\0';
         for c in s.chars() {
+            // LibreOffice makes narrower spaces of two that stand together.
+            if c == ' ' && last == ' ' {
+                self.body.push_str("{}");
+            }
+            last = c;
             match c {
                 '\\' | '{' | '}' => {
                     self.body.push('\\');
@@ -123,10 +131,12 @@ impl Writer {
             } else {
                 String::new()
             };
+            // The bullet is a character of the Symbol font: in others, the
+            // same byte is a small dot in the middle.
             let text = if l.list == 1 {
-                "{\\pntxtb\\'b7}"
+                format!("\\pnf{}{{\\pntxtb\\u-3913\\'b7}}", self.font(SYMBOL))
             } else {
-                "{\\pntxta.}"
+                "{\\pntxta.}".to_owned()
             };
             write!(self.body, "{{\\*\\pn{kind}{start}\\pnindent360{text}}}").unwrap();
         }
@@ -265,20 +275,40 @@ pub fn encode(doc: &Text) -> Vec<u8> {
             p.width, p.height, p.left, p.right, p.top, p.bottom
         )
         .unwrap();
+        if p.width > p.height {
+            w.body.push_str("\\landscape\n");
+        }
     }
+    let of = |b: &Block| layout::head(b).and_then(|p| p.extra.columns);
+    let mut section = (paper.unwrap_or_default(), doc.first().and_then(of).unwrap_or_default());
+    let cols = |c: Columns| if c.count > 1 { format!("\\cols{}\\colsx{}", c.count, c.gap) } else { String::new() };
+    if section.1.count > 1 {
+        writeln!(w.body, "{}", cols(section.1)).unwrap();
+    }
+    // Where the paper or the columns change, a new section starts.
+    let next = |b: &Block, now: (Paper, Columns)| {
+        let new = (layout::head(b).and_then(|p| p.extra.placement.paper).unwrap_or(now.0), of(b).unwrap_or(now.1));
+        (new != now).then_some(new)
+    };
+    let mut starts = false;
     for (i, block) in doc.iter().enumerate() {
+        let after = doc.get(i + 1).and_then(|b| next(b, section));
         match block {
             Block::Para(p) => {
-                w.paragraph(p, false);
-                if i + 1 < doc.len() {
+                // The section's own break says it.
+                let plain = Paragraph { extra: Extra { page_before: false, ..p.extra.clone() }, ..p.clone() };
+                w.paragraph(if starts { &plain } else { p }, false);
+                if i + 1 < doc.len() && after.is_none() {
                     w.body.push_str("\\par\n");
                 }
             }
             Block::Table(t) => {
-                let width = paper.map_or(9360, |p| (p.width - p.left - p.right).max(1440)) as usize;
-                for row in &t.rows {
-                    w.body.push_str("\\trowd\\trgaph108\\trleft0");
-                    let mut x = 0;
+                let width = if paper.is_some() || section.1.count > 1 { section.0.column(section.1) } else { 9360 };
+                let edges = layout::edges(t);
+                let left = layout::head(block).map_or(0, |p| p.extra.placement.table_left);
+                for (i, row) in t.rows.iter().enumerate() {
+                    write!(w.body, "\\trowd\\trgaph108\\trleft{left}").unwrap();
+                    let mut x = left;
                     let exact = t.widths.len() == row.len()
                         && t.widths.iter().all(|&v| v > 0 && v <= 31680);
                     let cols = if exact {
@@ -286,15 +316,21 @@ pub fn encode(doc: &Text) -> Vec<u8> {
                     } else {
                         t.columns(row.len(), width)
                     };
-                    for (cell, cw) in row.iter().zip(cols) {
+                    for (j, (cell, cw)) in row.iter().zip(cols).enumerate() {
                         if let Some(c) = cell.first().and_then(|p| p.layout.cell_fill) {
                             let i = w.color(c);
                             write!(w.body, "\\clcbpat{i}").unwrap();
                         }
-                        for edge in ['t', 'l', 'b', 'r'] {
-                            write!(w.body, "\\clbrdr{edge}\\brdrs\\brdrw10").unwrap();
+                        let lines = edges.as_ref().map_or([Some(layout::GRID); 4], |e| e[i][j]);
+                        for (edge, line) in ['t', 'l', 'b', 'r'].iter().zip(lines) {
+                            let Some((size, color)) = line else { continue };
+                            write!(w.body, "\\clbrdr{edge}\\brdrs\\brdrw{}", size as i32 * 5 / 2).unwrap();
+                            if color != 0 {
+                                let i = w.color(color);
+                                write!(w.body, "\\brdrcf{i}").unwrap();
+                            }
                         }
-                        x += cw;
+                        x += cw as i32;
                         write!(w.body, "\\cellx{x}").unwrap();
                     }
                     w.body.push('\n');
@@ -309,10 +345,20 @@ pub fn encode(doc: &Text) -> Vec<u8> {
                     }
                     w.body.push_str("\\row\n");
                 }
-                if i + 1 == doc.len() {
+                if i + 1 == doc.len() || after.is_some() {
                     w.body.push_str("\\pard ");
                 }
             }
+        }
+        starts = after.is_some();
+        if let Some((p, c)) = after {
+            let page = p != section.0 || layout::head(&doc[i + 1]).is_some_and(|p| p.extra.page_before);
+            write!(w.body, "\\sect\\sectd{}", if page { "\\sbkpage" } else { "\\sbknone" }).unwrap();
+            if paper.is_some() || p != Paper::default() {
+                write!(w.body, "\\pgwsxn{}\\pghsxn{}\\marglsxn{}\\margrsxn{}\\margtsxn{}\\margbsxn{}", p.width, p.height, p.left, p.right, p.top, p.bottom).unwrap();
+            }
+            writeln!(w.body, "{}", cols(c)).unwrap();
+            section = (p, c);
         }
     }
     let mut out = String::from("{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1\n{\\fonttbl");
@@ -326,7 +372,8 @@ pub fn encode(doc: &Text) -> Vec<u8> {
             body: String::new(),
         };
         name.text(f);
-        write!(out, "{{\\f{i}\\fnil {};}}", name.body).unwrap();
+        let set = if f == SYMBOL { "\\fcharset2" } else { "" };
+        write!(out, "{{\\f{i}\\fnil{set} {};}}", name.body).unwrap();
     }
     out.push_str("}\n{\\colortbl;");
     for c in &w.colors {
@@ -406,6 +453,22 @@ struct Reader<'a> {
     page_before: bool,
     paper: layout::Paper,
     has_paper: bool,
+    /// The section being read: its own paper, columns, and whether it starts
+    /// on a new page; whether its first paragraph is still to come; and how
+    /// the one before was.
+    own_paper: Option<layout::Paper>,
+    columns: Columns,
+    new_page: bool,
+    fresh: bool,
+    before: (Option<layout::Paper>, Columns),
+    /// The lines of the cells of a row, those of the cell being described,
+    /// which of them, and where the row starts.
+    lines: Vec<layout::Edges>,
+    line: layout::Edges,
+    side: Option<usize>,
+    lined: Vec<Vec<layout::Edges>>,
+    row_left: i32,
+    left: i32,
     skip_chars: usize,
     object: Option<(usize, String)>,
     /// The code page of text whose font has none of its own.
@@ -464,6 +527,17 @@ pub fn decode(data: &[u8]) -> Result<Text> {
         page_before: false,
         paper: layout::Paper::default(),
         has_paper: false,
+        own_paper: None,
+        columns: Columns::default(),
+        new_page: false,
+        fresh: true,
+        before: (None, Columns::default()),
+        lines: vec![],
+        line: [None; 4],
+        side: None,
+        lined: vec![],
+        row_left: 0,
+        left: 0,
         skip_chars: 0,
         object: None,
         page: 1252,
@@ -484,7 +558,7 @@ pub fn decode(data: &[u8]) -> Result<Text> {
     let mut out = std::mem::take(&mut r.out);
     if r.has_paper {
         if let Some(p) = out.first_mut().and_then(layout::head_mut) {
-            p.extra.placement.paper = Some(r.paper);
+            p.extra.placement.paper.get_or_insert(r.paper);
         }
     }
     if out.is_empty() {
@@ -1029,6 +1103,33 @@ impl Reader<'_> {
                 self.paragraph();
                 self.page_before = true;
             }
+            "sect" if !self.in_table => {
+                if !self.para.runs.is_empty() || !self.para.extra.images.is_empty() {
+                    self.paragraph();
+                }
+                self.flush_table();
+                self.fresh = true;
+                self.new_page = true;
+            }
+            "sectd" => {
+                self.own_paper = None;
+                self.columns = Columns::default();
+            }
+            "sbknone" | "sbkcol" => self.new_page = false,
+            "cols" => self.columns = Columns::new(p.max(1) as usize, self.columns.gap),
+            "colsx" => self.columns = Columns::new(self.columns.count, p),
+            "pgwsxn" | "pghsxn" | "marglsxn" | "margrsxn" | "margtsxn" | "margbsxn" => {
+                let own = self.own_paper.get_or_insert(self.paper);
+                let (size, edge) = (p.clamp(1440, 31680), p.clamp(0, 15840));
+                match word.as_str() {
+                    "pgwsxn" => own.width = size,
+                    "pghsxn" => own.height = size,
+                    "marglsxn" => own.left = edge,
+                    "margrsxn" => own.right = edge,
+                    "margtsxn" => own.top = edge,
+                    _ => own.bottom = edge,
+                }
+            }
             "emdash" => self.push_char('—'),
             "endash" => self.push_char('–'),
             "bullet" => self.push_char('•'),
@@ -1082,8 +1183,25 @@ impl Reader<'_> {
                     });
                 }
             }
-            "brdrt" => self.layout.rule |= 1,
-            "brdrb" => self.layout.rule |= 2,
+            "brdrt" | "brdrb" => {
+                self.side = None;
+                self.layout.rule |= if word == "brdrt" { 1 } else { 2 };
+            }
+            // The lines around a cell.
+            "clbrdrt" | "clbrdrl" | "clbrdrb" | "clbrdrr" => {
+                let side = ["clbrdrt", "clbrdrl", "clbrdrb", "clbrdrr"].iter().position(|s| *s == word);
+                self.side = side;
+                self.line[side.unwrap_or(0)] = Some((4, 0));
+            }
+            "brdrnone" | "brdrnil" => {
+                if let Some(side) = self.side { self.line[side] = None }
+            }
+            "brdrw" => {
+                if let Some(e) = self.side.and_then(|s| self.line[s].as_mut()) { e.0 = (p * 2 / 5).clamp(2, 96) as u8 }
+            }
+            "brdrcf" => {
+                if let Some(e) = self.side.and_then(|s| self.line[s].as_mut()) { e.1 = self.colors.get(p as usize).copied().flatten().unwrap_or(0) }
+            }
             "pnlvlblt" => self.layout.list = 1,
             "pndec" => self.layout.list = 2,
             "pnlcltr" => self.layout.list = 3,
@@ -1096,8 +1214,17 @@ impl Reader<'_> {
             "cbpat" => self.layout.cell_fill = self.colors.get(p as usize).copied().flatten(),
             "trowd" => {
                 self.cellx.clear();
+                self.lines.clear();
+                self.line = [None; 4];
+                self.side = None;
+                self.row_left = 0;
             }
-            "cellx" => self.cellx.push(p),
+            "trleft" => self.row_left = p.clamp(-10000, 10000),
+            "cellx" => {
+                self.cellx.push(p);
+                self.lines.push(std::mem::take(&mut self.line));
+                self.side = None;
+            }
             "cell" | "nestcell" => {
                 self.end_paragraph(false);
                 let paras = std::mem::take(&mut self.cell_paras);
@@ -1112,7 +1239,9 @@ impl Reader<'_> {
                 if !row.is_empty() {
                     let table = self.table.get_or_insert_with(Table::default);
                     if table.rows.is_empty() {
-                        let mut last = 0;
+                        let mut last = self.row_left;
+                        self.left = self.row_left;
+                        self.lined.clear();
                         self.widths = self
                             .cellx
                             .iter()
@@ -1127,6 +1256,7 @@ impl Reader<'_> {
                         }
                     }
                     table.rows.push(row);
+                    self.lined.push(self.lines.clone());
                 }
                 self.in_table = false;
             }
@@ -1188,11 +1318,33 @@ impl Reader<'_> {
         }
         self.flush_table();
         self.out.push(Block::Para(p));
+        self.section();
+    }
+    /// Gives the first paragraph of a section what the section has.
+    fn section(&mut self) {
+        if !std::mem::take(&mut self.fresh) { return }
+        let first = self.out.len() == 1;
+        let now = (self.own_paper.or(self.has_paper.then_some(self.paper)), self.columns);
+        let Some(p) = self.out.last_mut().and_then(layout::head_mut) else { return };
+        if now.0 != self.before.0 { p.extra.placement.paper = now.0 }
+        if now.1 != self.before.1 { p.extra.columns = Some(now.1) }
+        p.extra.page_before |= self.new_page && !first;
+        self.before = now;
     }
     fn flush_table(&mut self) {
-        if let Some(t) = self.table.take() {
+        if let Some(mut t) = self.table.take() {
             if !t.rows.is_empty() {
+                for (row, lines) in t.rows.iter_mut().zip(&self.lined).filter(|(r, l)| r.len() == l.len()) {
+                    for (cell, edges) in row.iter_mut().zip(lines) {
+                        let Some(m) = cell.first_mut().map(|p| &mut p.extra.placement) else { continue };
+                        m.no_border = *edges == [None; 4];
+                        m.edges = Some(*edges).filter(|e| *e != [Some(layout::GRID); 4]);
+                        m.border = edges.iter().flatten().next().map(|e| e.1);
+                    }
+                }
+                if let Some(p) = t.rows[0].first_mut().and_then(|c| c.first_mut()) { p.extra.placement.table_left = self.left }
                 self.out.push(Block::Table(t));
+                self.section();
             }
         }
     }

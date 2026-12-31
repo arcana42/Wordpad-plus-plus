@@ -19,6 +19,7 @@ impl App {
     }
     pub unsafe fn reset_draft(&self, path: Option<&Path>) {
         KillTimer(self.hwnd, TIMER);
+        self.watch.restart(None);
         self.autosave.stamp.set(stamp(path));
         self.autosave.recovered.take();
         if let Err(err) = self.autosave.clear() {

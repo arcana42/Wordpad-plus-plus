@@ -117,16 +117,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     if !state.is_null() && msg == WM_PAINT {
         let mut ps = zeroed();
         let dc = BeginPaint(h, &mut ps);
-        let mem = CreateCompatibleDC(dc);
         let app = (*state).app;
-        let (width, height) = (app.px(WIDTH), app.px(HEIGHT));
-        let bmp = CreateCompatibleBitmap(dc, width, height);
-        let old = SelectObject(mem, bmp);
-        (*state).draw(mem);
-        BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        buffered(dc, app.px(WIDTH), app.px(HEIGHT), |dc| (*state).draw(dc));
         EndPaint(h, &ps);
         return 0;
     }

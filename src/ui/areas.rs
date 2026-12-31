@@ -199,7 +199,7 @@ impl App {
         ScreenToClient(self.hwnd, &mut origin);
         let (w, h) = self.dimensions();
         let paper = self.page(w, h);
-        let right = self.px(w - if self.scrollbar.get() { 18 } else { 1 });
+        let right = self.px(w - self.track_width());
         let top = self.px(paper.1);
         let bottom = self.px(paper.1 + paper.3);
         let left = self.px(paper.0);

@@ -263,6 +263,203 @@ pub fn password(
     w
 }
 
+/// File → Sync: connects computers and phones. `closed` runs when it closes.
+pub fn sync(parent: &gtk::Window, closed: impl Fn() + 'static) {
+    use crate::sync::{self, Shown};
+    let (w, body, buttons) = dialog(parent, "Sync");
+    sync::watch(true);
+    let label = |t: &str, width: i32| {
+        let l = gtk::Label::new(Some(t));
+        l.set_xalign(0.);
+        l.set_wrap(true);
+        l.set_max_width_chars(width);
+        l
+    };
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    let left = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    left.set_hexpand(true);
+    columns.append(&left);
+    columns.append(&right);
+    body.append(&columns);
+
+    left.append(&label("Folder", 50));
+    let folder = gtk::Entry::new();
+    folder.set_text(&sync::usual_folder().to_string_lossy());
+    folder.set_width_chars(40);
+    left.append(&folder);
+    let code = label("", 46);
+    code.set_selectable(true);
+    code.set_justify(gtk::Justification::Center);
+    // Its rows stay as they are.
+    code.set_wrap(false);
+    code.set_height_request(146);
+    let make = gtk::Button::with_label("Create code");
+    let emoji = gtk::Button::with_label("Copy emojis");
+    let copy = gtk::Button::with_label("Copy full code");
+    let cancel = gtk::Button::with_label("Cancel code");
+    let actions = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    for button in [&make, &copy, &emoji, &cancel] { actions.append(button); }
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    row.append(&code);
+    row.append(&actions);
+    left.append(&row);
+    left.append(&label("Creating a code allows local network access.",50));
+    left.append(&label(sync::STUN, 50));
+    let stun = gtk::Entry::new();
+    stun.set_placeholder_text(Some(sync::STUN_LIKE));
+    stun.set_text(&sync::shown().stun);
+    let left_it = gtk::EventControllerFocus::new();
+    let e = stun.downgrade();
+    left_it.connect_leave(move |_| if let Some(e) = e.upgrade() { sync::stun(&e.text()) });
+    stun.add_controller(left_it);
+    left.append(&stun);
+    let network = gtk::Button::with_label(sync::KEEP_OUT);
+    left.append(&network);
+    left.append(&label(sync::OTHER, 50));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let typed = gtk::Entry::new();
+    typed.set_hexpand(true);
+    let connect = gtk::Button::with_label("Connect");
+    connect.add_css_class("suggested-action");
+    row.append(&typed);
+    row.append(&connect);
+    left.append(&row);
+
+    let square = gtk::DrawingArea::new();
+    square.set_content_width(208);
+    square.set_content_height(208);
+    let dots: Rc<RefCell<Option<(Vec<bool>, i32)>>> = Rc::default();
+    let d = dots.clone();
+    square.set_draw_func(move |_, cr, width, height| {
+        let Some((dots, n)) = &*d.borrow() else { return };
+        // Always dark on white, which phones need, with an empty border of
+        // four dots, as the standard asks.
+        cr.set_source_rgb(1., 1., 1.);
+        let _ = cr.paint();
+        cr.set_source_rgb(0., 0., 0.);
+        let dot = (width.min(height) / (n + 8)) as f64;
+        let edge = (width.min(height) as f64 - dot * *n as f64) / 2.;
+        for (i, _) in dots.iter().enumerate().filter(|d| *d.1) {
+            let (x, y) = (i as i32 % n, i as i32 / n);
+            cr.rectangle(edge.floor() + x as f64 * dot, edge.floor() + y as f64 * dot, dot, dot);
+        }
+        let _ = cr.fill();
+    });
+    right.append(&square);
+    let below = label(sync::PHONE, 24);
+    right.append(&below);
+
+    let line = label("", 72);
+    line.set_height_request(40);
+    line.set_yalign(0.);
+    body.append(&line);
+    let allow = gtk::Button::with_label("Allow");
+    let close = gtk::Button::with_label("Close");
+    buttons.append(&allow);
+    buttons.append(&close);
+
+    // Who `Allow` is for: the one whose name and ID can be read above it.
+    let caller = Rc::new(RefCell::new(None));
+    let update = {
+        let caller = caller.clone();
+        let (folder, code, cancel, copy, typed, connect, line, allow, network, stun) = (folder.clone(), code.clone(), cancel.clone(), copy.clone(), typed.clone(), connect.clone(), line.clone(), allow.clone(), network.clone(), stun.clone());
+        let (make,emoji) = (make.clone(),emoji.clone());
+        let had = RefCell::new(sync::shown().stun);
+        let drawn = RefCell::new(String::new());
+        Rc::new(move |s: &Shown| {
+            network.set_visible(s.network);
+            // One that is being typed, or can't be used, stays to be put right.
+            let was = std::mem::replace(&mut *had.borrow_mut(), s.stun.clone());
+            if was != s.stun && stun.text() != s.stun {
+                stun.set_text(&s.stun);
+            }
+            let (text, words) = s.square();
+            if *drawn.borrow() != text {
+                dots.replace(sync::picture(&text));
+                drawn.replace(text);
+                below.set_text(words);
+                square.queue_draw();
+            }
+            if let Some(at) = s.folder.as_ref().map(|f| f.to_string_lossy()).filter(|f| folder.text() != **f) {
+                folder.set_text(&at);
+            }
+            folder.set_sensitive(s.folder.is_none());
+            let tiles = s.tiles();
+            let tiles = if tiles.is_empty() { "▫".repeat(13) } else {tiles};
+            let host = s.tile_host().unwrap_or_default();
+            let row = |start,count| tiles.chars().skip(start).take(count).collect::<String>();
+            let internet = tiles.chars().count()==18;
+            let rows = if internet { format!("{}\n{}\n{}",row(0,6),row(6,6),row(12,6)) }
+                else { format!("{}\n{}\n{}",row(0,4),row(4,5),row(9,4)) };
+            if code.text() != format!("{rows}\n{host}") {
+                code.set_markup(&format!("<span size='xx-large'>{rows}</span>\n{host}"));
+            }
+            emoji.set_label(if internet {"Copy 18 emojis"} else if host.is_empty() {"Copy emojis"} else {"Copy emojis + IP"});
+            make.set_label(if s.code.is_some() {"Refresh code"} else {"Create code"});
+            cancel.set_visible(s.code.is_some());
+            copy.set_visible(s.code.as_ref().is_some_and(|v| !v.0.is_empty()));
+            emoji.set_visible(s.tile_host().is_some());
+            typed.set_sensitive(!s.joining);
+            connect.set_label(if s.joining { "Stop" } else { "Connect" });
+            line.set_text(&s.line());
+            allow.set_visible(s.caller.is_some());
+            caller.replace(s.caller.clone());
+        })
+    };
+    update(&sync::shown());
+    let place = move || std::path::PathBuf::from(folder.text().trim());
+    let act = |b: &gtk::Button, f: Box<dyn Fn(Shown)>| {
+        let update = update.clone();
+        b.connect_clicked(move |_| {
+            f(sync::shown());
+            update(&sync::shown());
+        });
+    };
+    let p = place.clone();
+    let server = stun.clone();
+    act(&make, Box::new(move |_| sync::invite(server.text().into(), p())));
+    let c = emoji.clipboard();
+    act(&emoji, Box::new(move |s| c.set_text(&s.tile_copy())));
+    let b = make.clone();
+    stun.connect_activate(move |_| b.emit_clicked());
+    act(&cancel, Box::new(|_| sync::cancel_invite()));
+    act(&network, Box::new(|_| sync::keep_out()));
+    let c = copy.clipboard();
+    act(&copy, Box::new(move |s| if let Some((code, _)) = s.code { c.set_text(&code) }));
+    let (p, t) = (place.clone(), typed.clone());
+    act(&connect, Box::new(move |s| if s.joining { sync::stop_joining() } else { sync::join(t.text().into(), p()) }));
+    act(&allow, Box::new(move |_| if let Some((id, name)) = caller.take() { sync::allow(id, name, place()) }));
+    let b = connect.clone();
+    typed.connect_activate(move |_| b.emit_clicked());
+    let ww = w.clone();
+    close.connect_clicked(move |_| ww.close());
+    let weak = w.downgrade();
+    let asking = Rc::new(Cell::new(false));
+    glib::timeout_add_local(std::time::Duration::from_millis(400), move || {
+        let Some(w) = weak.upgrade().filter(|w| w.is_visible()) else { return glib::ControlFlow::Break };
+        let s = sync::shown();
+        update(&s);
+        if let (Some(question), false) = (&s.question, asking.replace(true)) {
+            let asking = asking.clone();
+            ask(w.upcast_ref(), question, None, &["Use this folder", "Cancel"], 1, move |r| {
+                asking.set(false);
+                sync::answer(r == Some(0));
+            });
+        } else if s.question.is_none() {
+            asking.set(false);
+        }
+        glib::ControlFlow::Continue
+    });
+    w.connect_close_request(move |_| {
+        sync::watch(false);
+        closed();
+        glib::Propagation::Proceed
+    });
+    w.present();
+    make.grab_focus();
+}
+
 /// Indents and spacing in points; tab stops as a comma-separated list.
 pub fn paragraph(
     parent: &gtk::Window,

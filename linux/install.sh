@@ -13,8 +13,10 @@ entry="$prefix/share/applications/WordpadPlusPlus.desktop"
 old_entry="$prefix/share/applications/$id.desktop"
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$prefix/bin/wordpad-plus-plus" "$entry" "$old_entry"
-    find "$prefix/share/icons/hicolor" -name "$id.png" -delete 2>/dev/null || true
+    rm -f "$prefix/bin/wordpad-plus-plus" "$entry" "$old_entry" "$prefix/share/mime/packages/wordpad-plus-plus.xml"
+    find "$prefix/share/icons/hicolor" \( -name "$id.png" -o -name 'wordpad-plus-plus-*.png' \) -delete 2>/dev/null || true
+    "$root/linux/file-types.sh" remove "$prefix/share/applications/mimeapps.list"
+    command -v update-mime-database >/dev/null && [ -d "$prefix/share/mime/packages" ] && update-mime-database "$prefix/share/mime" || true
     echo "Removed Wordpad++ from $prefix. Drafts and settings remain in ${XDG_DATA_HOME:-$HOME/.local/share}/Wordpad++."
     exit 0
 fi
@@ -30,6 +32,11 @@ sed "s|^Exec=wordpad-plus-plus |Exec=\"$prefix/bin/wordpad-plus-plus\" |" linux/
 chmod 644 "$entry"
 rm -f "$old_entry"
 "$prefix/bin/wordpad-plus-plus" --export-icons "$prefix/share/icons/hicolor"
+install -Dm644 icons/Writer-Blue-Quill.png "$prefix/share/icons/hicolor/512x512/mimetypes/wordpad-plus-plus-document.png"
+install -Dm644 icons/Writer-Purple-Quill.png "$prefix/share/icons/hicolor/512x512/mimetypes/wordpad-plus-plus-note.png"
+install -Dm644 linux/wordpad-plus-plus.xml "$prefix/share/mime/packages/wordpad-plus-plus.xml"
+linux/file-types.sh add "$prefix/share/applications/mimeapps.list"
+command -v update-mime-database >/dev/null && update-mime-database "$prefix/share/mime" || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
 if [ -f "$prefix/share/icons/hicolor/index.theme" ] && command -v gtk-update-icon-cache >/dev/null; then
     gtk-update-icon-cache -q "$prefix/share/icons/hicolor" 2>/dev/null || true

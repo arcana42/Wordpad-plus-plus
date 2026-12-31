@@ -22,15 +22,12 @@ fn label(n: Node) -> String {
         .to_owned()
 }
 
+fn parsed(xml: &str) -> Option<roxmltree::Document<'_>> {
+    roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { nodes_limit: 50000, ..Default::default() }).ok()
+}
+
 pub fn preview(xml: &str) -> Option<Vec<u8>> {
-    let doc = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            nodes_limit: 50000,
-            ..Default::default()
-        },
-    )
-    .ok()?;
+    let doc = parsed(xml)?;
     let chart = doc
         .descendants()
         .find(|n| n.has_tag_name((CHART, "chart")))?;
@@ -152,14 +149,7 @@ pub fn preview(xml: &str) -> Option<Vec<u8>> {
 }
 
 pub fn word(xml: &str) -> Option<Vec<u8>> {
-    let doc = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            nodes_limit: 50000,
-            ..Default::default()
-        },
-    )
-    .ok()?;
+    let doc = parsed(xml)?;
     let chart = doc.descendants().find(|n| {
         matches!(
             n.tag_name().name(),

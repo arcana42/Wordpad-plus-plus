@@ -146,6 +146,143 @@ pub fn open<E: PageEditor, V: Default>(
     Some((list, focus))
 }
 
+/// What `refresh` did.
+pub struct Refreshed<E> {
+    /// The section to show; its `current` is the page.
+    pub section: usize,
+    /// How many pages are new, different or gone.
+    pub changed: usize,
+    /// Titles of pages that have changes here too: those show yours.
+    pub both: Vec<String>,
+    /// The editors of pages that went or are read anew.
+    pub dropped: Vec<E>,
+}
+/// Whether a page's file has the same for it as when it was read.
+fn as_it_was<E, V>(old: &NotePage<E, V>, new: &NotePage<E, V>) -> bool {
+    match (&old.note, &new.note) {
+        // A picture in the note can have come after it.
+        (Some(a), Some(b)) => a.stamp.is(b.stamp) && (old.edited.get() || old.blocks == new.blocks),
+        _ if old.origin.seen.is_some() => old.origin.seen == new.origin.seen,
+        _ => !old.edited.get() && old.blocks == new.blocks,
+    }
+}
+fn place_of<E, V>(p: &NotePage<E, V>) -> Option<(Option<&Path>, Option<Guid>)> {
+    match &p.note {
+        Some(n) => Some((Some(&n.path), None)),
+        None => p.origin.id.map(|id| (None, Some(id))),
+    }
+}
+/// Brings an open notebook up to `fresh`, as it was just read again. Pages
+/// that are as they were keep their editors, and what has changes here that
+/// aren't saved stays as it is.
+pub fn refresh<E: PageEditor, V: Default>(list: &mut Vec<NoteSection<E, V>>, fresh: Vec<NoteSection<E, V>>, shown: usize) -> Refreshed<E> {
+    struct Old<E, V> {
+        section: usize,
+        at: usize,
+        page: Option<NotePage<E, V>>,
+    }
+    let mut out = Refreshed { section: 0, changed: 0, both: vec![], dropped: vec![] };
+    let mut old: Vec<Old<E, V>> = vec![];
+    let mut was: Vec<NoteSection<E, V>> = std::mem::take(list);
+    // Where each section was, and what of it was shown.
+    let mut at = vec![];
+    for (section, s) in was.iter_mut().enumerate() {
+        at.push((old.len() + s.current.min(s.pages.len().saturating_sub(1)), s.pages.len()));
+        old.extend(s.pages.drain(..).enumerate().map(|(at, p)| Old { section, at, page: Some(p) }));
+    }
+    // Where each old page ends up: section and page.
+    let mut new_place: Vec<Option<(usize, usize)>> = vec![None; old.len()];
+    let edited = |p: &NotePage<E, V>| p.changed() || p.retitled || p.note.as_ref().is_some_and(|n| n.new);
+    for mut s in fresh {
+        let si = list.len();
+        let before = was.iter().position(|w| w.was == s.was);
+        if let Some(w) = before.map(|i| &was[i]) {
+            if w.name != w.was {
+                s.name = w.name.clone();
+            }
+        }
+        let closed = s.closed && before.is_some_and(|i| was[i].closed);
+        if closed {
+            // It still can't be opened.
+            s.pages.clear();
+            for (i, o) in old.iter_mut().enumerate().filter(|o| Some(o.1.section) == before) {
+                new_place[i] = Some((si, s.pages.len()));
+                s.pages.extend(o.page.take());
+            }
+        }
+        for (pi, p) in s.pages.iter_mut().enumerate().filter(|_| !closed) {
+            let found = old.iter().position(|o| o.page.as_ref().is_some_and(|o| place_of(o).is_some() && place_of(o) == place_of(p)));
+            let Some(i) = found else {
+                out.changed += 1;
+                continue;
+            };
+            new_place[i] = Some((si, pi));
+            let mut mine = old[i].page.take().unwrap();
+            let kept = as_it_was(&mine, p);
+            if kept || edited(&mine) {
+                if !kept {
+                    out.both.push(mine.title.clone());
+                }
+                mine.level = p.level;
+                *p = mine;
+            } else {
+                out.changed += 1;
+                out.dropped.extend(mine.editor.take());
+            }
+        }
+        list.push(s);
+    }
+    // Pages that are gone stay only with changes, or if they were never saved.
+    for i in 0..old.len() {
+        let Some(mut p) = old[i].page.take() else { continue };
+        let w = &was[old[i].section];
+        let known = p.origin.id.is_some_and(|id| w.known.contains(&id));
+        let unsaved = p.note.as_ref().map_or(!known, |n| n.new);
+        if w.closed || !(edited(&p) || unsaved) {
+            out.changed += 1;
+            out.dropped.extend(p.editor.take());
+            continue;
+        }
+        if !unsaved {
+            out.both.push(p.title.clone());
+        }
+        let si = match list.iter().position(|s| s.was == w.was) {
+            Some(si) => si,
+            None => {
+                list.push(NoteSection { name: w.name.clone(), color: w.color, pages: vec![], current: 0, was: w.was.clone(), closed: false, known: vec![] });
+                list.len() - 1
+            }
+        };
+        // Saving it asks, since its file had it.
+        list[si].known.extend(p.origin.id.filter(|_| known));
+        let pi = old[i].at.min(list[si].pages.len());
+        list[si].pages.insert(pi, p);
+        for n in new_place.iter_mut().flatten().filter(|n| n.0 == si && n.1 >= pi) {
+            n.1 += 1;
+        }
+        new_place[i] = Some((si, pi));
+    }
+    // Each section shows the page it did, or the one in its place.
+    for (w, (now, count)) in was.iter().zip(&at) {
+        if *count == 0 {
+            continue;
+        }
+        match new_place[*now] {
+            Some((s, p)) => list[s].current = p,
+            None => {
+                if let Some(s) = list.iter_mut().find(|s| s.was == w.was) {
+                    s.current = old[*now].at.min(s.pages.len().saturating_sub(1));
+                }
+            }
+        }
+    }
+    let there = |s: &usize| list.get(*s).is_some_and(|s| !s.pages.is_empty());
+    let now = at.get(shown).filter(|a| a.1 > 0).and_then(|a| new_place[a.0]).map(|p| p.0);
+    let same = was.get(shown).and_then(|w| list.iter().position(|s| s.was == w.was));
+    out.section = now.or(same).filter(there).or_else(|| (0..list.len()).find(there)).unwrap_or(0);
+    out
+}
+
 /// The letters of a page and how many pictures it has.
 fn gist(blocks: &Text) -> (String, usize) {
     let (mut text, mut pictures) = (String::new(), 0);
@@ -452,7 +589,7 @@ pub fn write_notes<E: PageEditor, V: Default>(
             if note.new && note.path.exists() {
                 return Err("A file with this name already exists.".into());
             }
-            files::write_bytes(&note.path, text.as_bytes())?;
+            files::write_known(&note.path, text.as_bytes(), note.stamp)?;
             Ok(text)
         });
         let text = written.map_err(|err| format!("{}: {err}", note.path.display()))?;

@@ -51,6 +51,10 @@ pub const HEADING: u16 = 360;
 pub const CLEAR_FORMAT: u16 = 361;
 pub const AUTO_SAVE: u16 = 364;
 pub const ENCRYPT: u16 = 365;
+/// File → Sync, and its pane.
+pub const SYNC: u16 = 366;
+pub const SYNC_CONNECT: u16 = 367;
+pub const SYNC_FOLDER: u16 = 368;
 pub const SHOW_SCROLL: u16 = 362;
 pub const BROWSE_OBJECT: u16 = 363;
 pub const HEADING_FIRST: u16 = 370;

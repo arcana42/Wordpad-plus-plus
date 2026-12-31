@@ -151,7 +151,10 @@ fn write_para<'a>(
         }
         let face = xml(&font.face);
         let sz = ((font.size + 5) / 10).clamp(2, 1638);
-        write!(out,r#"<w:r><w:rPr><w:rFonts w:ascii="{face}" w:hAnsi="{face}" w:eastAsia="{face}" w:cs="{face}"/>"#).unwrap();
+        // For Asian text only a font that has it. Word and LibreOffice take
+        // their own otherwise, as they did before.
+        let asian = if crate::shared::latin(&font.face) { String::new() } else { format!(r#" w:eastAsia="{face}""#) };
+        write!(out,r#"<w:r><w:rPr><w:rFonts w:ascii="{face}" w:hAnsi="{face}"{asian} w:cs="{face}"/>"#).unwrap();
         for (bit, tag) in [(1, "b"), (1, "bCs"), (2, "i"), (2, "iCs"), (8, "strike")] {
             if font.effects & bit != 0 {
                 write!(out, "<w:{tag}/>").unwrap();
@@ -235,29 +238,47 @@ fn write_table<'a>(
     lists.active = 0;
     let rows = &table.rows;
     let count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let total = table.total(total);
     let widths = table.columns(count, total);
-    write!(
-        body,
-        r#"<w:tbl><w:tblPr><w:tblW w:w="{total}" w:type="dxa"/><w:tblBorders>"#
-    )
-    .unwrap();
-    for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
-        write!(
-            body,
-            r#"<w:{edge} w:val="single" w:sz="6" w:color="849ABD"/>"#
-        )
-        .unwrap();
+    let edges = crate::layout::edges(table);
+    write!(body, r#"<w:tbl><w:tblPr><w:tblW w:w="{total}" w:type="dxa"/>"#).unwrap();
+    if table.rows[0].first().and_then(|c| c.first()).is_some_and(|p| p.extra.placement.centered_table) {
+        body.push_str(r#"<w:jc w:val="center"/>"#);
     }
-    body.push_str("</w:tblBorders></w:tblPr><w:tblGrid>");
+    let left = table.rows[0].first().and_then(|c| c.first()).map_or(0, |p| p.extra.placement.table_left);
+    write!(body, r#"<w:tblInd w:w="{left}" w:type="dxa"/>"#).unwrap();
+    let line = |body: &mut String, name: &str, edge: Option<(u8, u32)>| match edge {
+        Some((size, color)) => write!(body, r#"<w:{name} w:val="single" w:sz="{size}" w:space="0" w:color="{color:06X}"/>"#).unwrap(),
+        None => write!(body, r#"<w:{name} w:val="nil"/>"#).unwrap(),
+    };
+    // The same lines everywhere are the table's; others are each cell's.
+    let all = edges.as_ref().and_then(|e| e.iter().flatten().flatten().next().copied()).unwrap_or(Some(crate::layout::GRID));
+    let edges = edges.filter(|e| e.iter().flatten().flatten().any(|x| *x != all));
+    body.push_str("<w:tblBorders>");
+    for name in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+        line(body, name, all.filter(|_| edges.is_none()));
+    }
+    body.push_str(r#"</w:tblBorders><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>"#);
     for width in &widths {
         write!(body, r#"<w:gridCol w:w="{width}"/>"#).unwrap();
     }
     body.push_str("</w:tblGrid>");
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         body.push_str("<w:tr>");
-        for (cell, width) in row.iter().zip(&widths) {
+        if let Some(m) = row.first().and_then(|c| c.first()).map(|p| &p.extra.placement).filter(|m| m.row_height > 0) {
+            let rule = if m.exact { "exact" } else { "atLeast" };
+            write!(body, r#"<w:trPr><w:trHeight w:val="{}" w:hRule="{rule}"/></w:trPr>"#, m.row_height).unwrap();
+        }
+        for (j, (cell, width)) in row.iter().zip(&widths).enumerate() {
             lists.active = 0;
             write!(body, r#"<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>"#).unwrap();
+            if let Some(edges) = &edges {
+                body.push_str("<w:tcBorders>");
+                for (name, edge) in ["top", "left", "bottom", "right"].iter().zip(edges[i][j]) {
+                    line(body, name, edge);
+                }
+                body.push_str("</w:tcBorders>");
+            }
             if let Some(fill) = cell.first().and_then(|p| p.layout.cell_fill) {
                 write!(body, r#"<w:shd w:val="clear" w:fill="{fill:06X}"/>"#).unwrap();
             }
@@ -394,7 +415,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
                             Block::Table(t) => write_table(
                                 &mut xml,
                                 t,
-                                9000,
+                                paper.column(Default::default()),
                                 &mut pics,
                                 &mut urls,
                                 &mut attachments,
@@ -435,9 +456,7 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
             Block::Table(t) => write_table(
                 &mut body,
                 t,
-                (9000usize.saturating_sub((section.count - 1) * section.gap as usize)
-                    / section.count)
-                    .max(300),
+                paper.column(section),
                 &mut pics,
                 &mut urls,
                 &mut attachments,
@@ -453,18 +472,14 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     if body.len() > LIMIT {
         return Err("DOCX document exceeds 64 MiB.".into());
     }
-    if even {
-        overrides.push_str(r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#);
-        write!(
-            rels_extra,
-            r#"<Relationship Id="settings" Type="{REL}/settings" Target="settings.xml"/>"#
-        )
-        .unwrap();
-        extra_files.push((
-            "word/settings.xml".into(),
-            format!(r#"<w:settings xmlns:w="{W}"><w:evenAndOddHeaders/></w:settings>"#),
-        ));
-    }
+    // Without a mode, Word takes the one of 2007 and moves tables to the left.
+    overrides.push_str(r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#);
+    write!(rels_extra, r#"<Relationship Id="settings" Type="{REL}/settings" Target="settings.xml"/>"#).unwrap();
+    let even = if even { "<w:evenAndOddHeaders/>" } else { "" };
+    extra_files.push((
+        "word/settings.xml".into(),
+        format!(r#"<w:settings xmlns:w="{W}">{even}<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#),
+    ));
     if !attachments.is_empty() {
         rels_extra.push_str(&format!(
             r#"<Relationship Id="oleIcon" Type="{REL}/image" Target="media/file.png"/>"#
@@ -503,8 +518,9 @@ pub fn encode(doc: &Text) -> Result<Vec<u8>> {
     );
     let mut numbering = format!(r#"<w:numbering xmlns:w="{W}">"#);
     for (i, kind) in NUMBER_STYLES.iter().enumerate() {
-        let text = if i == 0 { "•" } else { "%1." };
-        write!(numbering,r#"<w:abstractNum w:abstractNumId="{i}"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{kind}"/><w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>"#).unwrap();
+        // Word's own bullet: a character of the Symbol font.
+        let (text, font) = if i == 0 { ("\u{f0b7}", r#"<w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol" w:hint="default"/></w:rPr>"#) } else { ("%1.", "") };
+        write!(numbering,r#"<w:abstractNum w:abstractNumId="{i}"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{kind}"/><w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr>{font}</w:lvl></w:abstractNum>"#).unwrap();
     }
     for (index, (style, start)) in lists.runs.into_iter().enumerate() {
         write!(numbering,r#"<w:num w:numId="{}"><w:abstractNumId w:val="{}"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#,index+1,style-1).unwrap();
@@ -686,7 +702,25 @@ const NUMBER_STYLES: [&str; 6] = [
     "lowerRoman",
     "upperRoman",
 ];
-fn run_props(node: Node, f: &mut Font) {
+/// The fonts that the document's theme has for headings and for the rest.
+#[derive(Default)]
+struct Theme([Option<String>; 2]);
+impl Theme {
+    fn read(xml: &str) -> Self {
+        let Ok(doc) = parse(xml) else { return Self::default() };
+        let face = |name: &str| {
+            let n = doc.descendants().find(|n| n.tag_name().name() == name)?;
+            let face = n.children().find(|c| c.tag_name().name() == "latin")?.attribute("typeface")?;
+            (!face.is_empty()).then(|| face.to_owned())
+        };
+        Self([face("majorFont"), face("minorFont")])
+    }
+    fn face(&self, fonts: Node) -> Option<&str> {
+        let name = attr(fonts, "asciiTheme").or_else(|| attr(fonts, "hAnsiTheme"))?;
+        self.0[!name.starts_with("major") as usize].as_deref()
+    }
+}
+fn run_props(node: Node, f: &mut Font, theme: &Theme) {
     if let Some(v) = val(node, "vertAlign") {
         f.effects &= !(crate::edit::SUBSCRIPT | crate::edit::SUPERSCRIPT);
         f.effects |= match v {
@@ -699,7 +733,8 @@ fn run_props(node: Node, f: &mut Font) {
         let v = attr(c, "val").unwrap_or("1");
         match tag(c) {
             "rFonts" => {
-                if let Some(s) = attr(c, "ascii")
+                if let Some(s) = theme.face(c)
+                    .or_else(|| attr(c, "ascii"))
                     .or_else(|| attr(c, "hAnsi"))
                     .or_else(|| attr(c, "eastAsia"))
                 {
@@ -932,15 +967,34 @@ fn list_key(pr: Node, mut key: (u32, usize)) -> (u32, usize) {
     key
 }
 
+/// The lines of a table: around it, and between its rows and columns.
+const LINES: [&str; 6] = ["top", "left", "bottom", "right", "insideH", "insideV"];
+type Line = Option<Option<(u8, u32)>>;
+/// What `borders` says about these lines; the others stay.
+fn edges_of(borders: Node, names: &[&str], lines: &mut [Line]) {
+    for n in borders.children() {
+        let name = match tag(n) { "start" => "left", "end" => "right", name => name };
+        let Some(i) = names.iter().position(|s| *s == name) else { continue };
+        lines[i] = Some(match attr(n, "val") {
+            Some("nil" | "none") => None,
+            _ => Some((attr(n, "sz").and_then(|v| v.parse().ok()).unwrap_or(4).clamp(2, 96), attr(n, "color").and_then(color).unwrap_or(0))),
+        });
+    }
+}
+
 struct Styles<'a> {
     lists: HashMap<u32, [Level; 9]>,
     map: HashMap<&'a str, Node<'a, 'a>>,
     default: Option<&'a str>,
     font: Font,
     layout: Layout,
+    theme: Theme,
+    /// Up to Word 2010, a table's text begins where the text around it does,
+    /// and its left line is outside.
+    outside: bool,
 }
 impl<'a> Styles<'a> {
-    fn new(doc: &'a Document<'a>) -> Self {
+    fn new(doc: &'a Document<'a>, theme: Theme) -> Self {
         let mut styles = Self {
             lists: HashMap::new(),
             map: HashMap::new(),
@@ -950,13 +1004,15 @@ impl<'a> Styles<'a> {
                 align: 1,
                 ..Default::default()
             },
+            theme,
+            outside: false,
         };
         for n in doc.root_element().children() {
             match tag(n) {
                 "docDefaults" => {
                     for p in n.descendants() {
                         match tag(p) {
-                            "rPr" => run_props(p, &mut styles.font),
+                            "rPr" => run_props(p, &mut styles.font, &styles.theme),
                             "pPr" => para_props(p, &mut styles.layout),
                             _ => {}
                         }
@@ -977,13 +1033,8 @@ impl<'a> Styles<'a> {
         }
         styles
     }
-    fn apply(
-        &self,
-        id: Option<&str>,
-        font: &mut Font,
-        mut layout: Option<&mut Layout>,
-    ) -> (u32, usize) {
-        let mut key = (0, 0);
+    /// A style and those it is based on.
+    fn chain(&self, id: Option<&str>) -> Vec<Node<'a, 'a>> {
         let mut chain = vec![];
         let mut current = id;
         while let Some(style) = current.and_then(|s| self.map.get(s)).copied() {
@@ -993,7 +1044,25 @@ impl<'a> Styles<'a> {
             chain.push(style);
             current = val(style, "basedOn");
         }
-        for n in chain.into_iter().rev() {
+        chain
+    }
+    /// Whether a paragraph has no space between it and others of its style.
+    fn close(&self, n: Node) -> bool {
+        let props = child(n, "pPr");
+        let on = |p: Node| child(p, "contextualSpacing").map(|c| !matches!(attr(c, "val"), Some("0" | "false" | "off")));
+        props.and_then(on).unwrap_or_else(|| {
+            let id = props.and_then(|p| val(p, "pStyle")).or(self.default);
+            self.chain(id).into_iter().find_map(|s| child(s, "pPr").and_then(on)).unwrap_or(false)
+        })
+    }
+    fn apply(
+        &self,
+        id: Option<&str>,
+        font: &mut Font,
+        mut layout: Option<&mut Layout>,
+    ) -> (u32, usize) {
+        let mut key = (0, 0);
+        for n in self.chain(id).into_iter().rev() {
             if let Some(p) = child(n, "pPr") {
                 if let Some(l) = layout.as_deref_mut() {
                     para_props(p, l);
@@ -1001,16 +1070,20 @@ impl<'a> Styles<'a> {
                 }
             }
             if let Some(r) = child(n, "rPr") {
-                run_props(r, font);
+                run_props(r, font, &self.theme);
             }
         }
         key
     }
     fn paragraph(&self, n: Node, media: &crate::layout::Media, counts: &mut Counters) -> Paragraph {
+        self.paragraph_in(&self.layout, n, media, counts)
+    }
+    /// A paragraph where the layout without any style is `base`.
+    fn paragraph_in(&self, base: &Layout, n: Node, media: &crate::layout::Media, counts: &mut Counters) -> Paragraph {
         let mut font = self.font.clone();
         let mut p = Paragraph {
             extra: Default::default(),
-            layout: self.layout.clone(),
+            layout: base.clone(),
             runs: vec![],
         };
         p.extra.images = media.word(n);
@@ -1051,10 +1124,18 @@ impl<'a> Styles<'a> {
         if let Some(node) = props {
             para_props(node, &mut p.layout);
         }
+        if (p.layout.before > 0 || p.layout.after > 0) && self.close(n) {
+            let style = |n: Node<'_, '_>| child(n, "pPr").and_then(|p| val(p, "pStyle")).or(self.default).map(str::to_owned);
+            let mine = style(n);
+            let same = |x: Option<Node>| x.is_some_and(|x| tag(x) == "p" && style(x) == mine);
+            let beside = |x: &Node| matches!(tag(*x), "p" | "tbl" | "sdt");
+            if same(n.prev_siblings().skip(1).find(beside)) { p.layout.before = 0 }
+            if same(n.next_siblings().skip(1).find(beside)) { p.layout.after = 0 }
+        }
         p.extra.placement.word_spacing = p.layout.before > 0;
         let mut mark = font.clone();
         if let Some(pr) = props.and_then(|v| child(v, "rPr")) {
-            run_props(pr, &mut mark);
+            run_props(pr, &mut mark, &self.theme);
         }
         let margin = tag(n.document().root_element()) == "hdr";
         let mut instruction = String::new();
@@ -1094,21 +1175,13 @@ impl<'a> Styles<'a> {
             let mut f = font.clone();
             if let Some(rpr) = child(run, "rPr") {
                 self.apply(val(rpr, "rStyle"), &mut f, None);
-                run_props(rpr, &mut f);
+                run_props(rpr, &mut f, &self.theme);
             }
             if child(run, "rPr")
                 .is_some_and(|pr| child(pr, "rtl").is_some() || child(pr, "cs").is_some())
             {
-                let mut chain = vec![];
-                let mut id = props.and_then(|pr| val(pr, "pStyle")).or(self.default);
-                while let Some(style) = id.and_then(|k| self.map.get(k)).copied() {
-                    if chain.len() >= 32 {
-                        break;
-                    }
-                    chain.push(style);
-                    id = val(style, "basedOn");
-                }
-                for pr in chain
+                for pr in self
+                    .chain(props.and_then(|pr| val(pr, "pStyle")).or(self.default))
                     .into_iter()
                     .rev()
                     .filter_map(|s| child(s, "rPr"))
@@ -1223,12 +1296,28 @@ impl<'a> Styles<'a> {
             .and_then(|n| attr(n, "w"))
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or_default();
-        let borderless = props.and_then(|n| child(n, "tblBorders")).is_some_and(|b| {
-            b.children()
-                .filter(|c| c.is_element())
-                .all(|c| matches!(attr(c, "val"), Some("nil" | "none")))
-        });
-        let mut rows = vec![];
+        // The table's style, those it is based on, and what the table says itself.
+        let style = props.and_then(|p| val(p, "tblStyle"));
+        let chain = self.chain(style);
+        let mut base = self.layout.clone();
+        let mut lines = [None; 6];
+        let (mut left, mut margin) = (0, 108);
+        let measure = |n: Option<Node>| n.filter(|n| !matches!(attr(*n, "type"), Some("pct" | "auto" | "nil"))).and_then(|n| attr(n, "w")).and_then(|v| v.parse::<i32>().ok()).map(|v| v.clamp(-10000, 10000));
+        for p in chain.iter().rev().filter_map(|n| child(*n, "tblPr")).chain(props) {
+            if let Some(v) = measure(child(p, "tblInd")) { left = v }
+            if let Some(v) = child(p, "tblCellMar").and_then(|m| measure(child(m, "left").or_else(|| child(m, "start")))) { margin = v }
+        }
+        if self.outside { left -= margin }
+        for n in chain.iter().rev() {
+            if let Some(p) = child(*n, "pPr") { para_props(p, &mut base) }
+            if let Some(b) = child(*n, "tblPr").and_then(|p| child(p, "tblBorders")) { edges_of(b, &LINES, &mut lines) }
+        }
+        if let Some(b) = props.and_then(|p| child(p, "tblBorders")) { edges_of(b, &LINES, &mut lines) }
+        // A style that isn't in the file can have lines.
+        let known = style.is_none() || !chain.is_empty() || lines.iter().any(Option::is_some);
+        let centered = props.and_then(|p| val(p, "jc")) == Some("center");
+        let mut marked = HashMap::new();
+        let mut rows: Vec<Vec<Vec<Paragraph>>> = vec![];
         for row in members(n, "tr") {
             let mut cells = vec![];
             for cell in members(row, "tc") {
@@ -1251,7 +1340,7 @@ impl<'a> Styles<'a> {
                     if tag(c) == "tbl" {
                         paras.push(crate::layout::nested(self.table(c, media, depth + 1, counts)?));
                     } else {
-                        let mut p = self.paragraph(c, media, counts);
+                        let mut p = self.paragraph_in(&base, c, media, counts);
                         // Word's table style overrides document default after-
                         // spacing unless the paragraph has its own spacing.
                         if props.and_then(|pr| child(pr, "tblStyle")).is_some()
@@ -1282,16 +1371,10 @@ impl<'a> Styles<'a> {
                         attr(w, "w").and_then(|v| v.parse().ok()).unwrap_or(0);
                 }
                 let borders = child(cell, "tcPr").and_then(|c| child(c, "tcBorders"));
-                let visible = borders.and_then(|b| {
-                    b.children().find(|n| {
-                        n.is_element() && !matches!(attr(*n, "val"), Some("none" | "nil"))
-                    })
-                });
-                paras[0].extra.placement.no_border =
-                    (borderless || borders.is_some()) && visible.is_none();
-                if let Some(edge) = visible {
-                    paras[0].extra.placement.border =
-                        Some(attr(edge, "color").and_then(color).unwrap_or(0));
+                if let Some(b) = borders {
+                    let mut own = [None; 4];
+                    edges_of(b, &LINES[..4], &mut own);
+                    marked.insert((rows.len(), cells.len()), own);
                 }
                 paras[0].layout.cell_fill = child(cell, "tcPr")
                     .and_then(|pr| child(pr, "shd"))
@@ -1300,6 +1383,8 @@ impl<'a> Styles<'a> {
                 cells.push(paras);
             }
             if !cells.is_empty() {
+                cells[0][0].extra.placement.centered_table = centered;
+                cells[0][0].extra.placement.table_left = if centered || depth > 1 { 0 } else { left };
                 if table_width > 0 {
                     cells[0][0].extra.placement.table_width = table_width;
                 }
@@ -1315,6 +1400,24 @@ impl<'a> Styles<'a> {
         }
         if rows.is_empty() {
             return Err("No readable rows in DOCX table.".into());
+        }
+        // The lines around each cell: its own, or the table's there.
+        let height = rows.len();
+        for (i, row) in rows.iter_mut().enumerate() {
+            let width = row.len();
+            for (j, cell) in row.iter_mut().enumerate() {
+                let own = marked.get(&(i, j)).copied().unwrap_or([None; 4]);
+                let from = [if i == 0 { 0 } else { 4 }, if j == 0 { 1 } else { 5 }, if i + 1 == height { 2 } else { 4 }, if j + 1 == width { 3 } else { 5 }];
+                let place = &mut cell[0].extra.placement;
+                let edges: crate::layout::Edges = std::array::from_fn(|k| own[k].or(lines[from[k]]).flatten());
+                place.edges = None;
+                if !known && own == [None; 4] { continue }
+                place.no_border = edges == [None; 4];
+                if edges != [Some(crate::layout::GRID); 4] {
+                    place.edges = Some(edges);
+                    place.border = edges.iter().flatten().next().map(|e| e.1);
+                }
+            }
         }
         let mut widths = Vec::new();
         if let Some(grid) = child(n, "tblGrid") {
@@ -1335,6 +1438,7 @@ impl<'a> Styles<'a> {
                     .collect();
             }
         }
+        rows[0][0][0].extra.placement.fixed = !widths.contains(&0);
         for row in &mut rows {
             if widths.len() == row.len()
                 && row
@@ -1494,6 +1598,7 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
     let has_notes = zip.index_for_name("word/footnotes.xml").is_some();
     let has_settings = zip.index_for_name("word/settings.xml").is_some();
     let numbered = zip.index_for_name("word/numbering.xml").is_some();
+    let themed = zip.index_for_name("word/theme/theme1.xml").is_some();
     let styles_present = zip.index_for_name("word/styles.xml").is_some();
     let mut part = |path: &str| -> Result<String> {
         let mut xml = String::new();
@@ -1537,7 +1642,7 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
     }
     let mut note_number = 0;
     let named = parse(&styles_xml)?;
-    let mut styles = Styles::new(&named);
+    let mut styles = Styles::new(&named, if themed { Theme::read(&part("word/theme/theme1.xml")?) } else { Theme::default() });
     if numbered {
         let xml = part("word/numbering.xml")?;
         let nums = parse(&xml)?;
@@ -1550,10 +1655,14 @@ pub fn decode(bytes: &[u8]) -> Result<Text> {
     let mut text = Vec::new();
     let mut start = 0;
     let enabled = |n: Node| !matches!(attr(n, "val"), Some("0" | "false" | "off"));
-    let even = has_settings
-        && parse(&part("word/settings.xml")?)?
-            .descendants()
-            .any(|n| tag(n) == "evenAndOddHeaders" && enabled(n));
+    let settings = if has_settings { part("word/settings.xml")? } else { "<empty/>".into() };
+    let settings = parse(&settings)?;
+    let even = settings.descendants().any(|n| tag(n) == "evenAndOddHeaders" && enabled(n));
+    styles.outside = settings
+        .descendants()
+        .filter(|n| tag(*n) == "compatSetting" && attr(*n, "name") == Some("compatibilityMode"))
+        .find_map(|n| attr(n, "val")?.parse::<i32>().ok())
+        .is_some_and(|mode| (1..15).contains(&mode));
     let mut inherit = margins::Parts::default();
     let mut cache: HashMap<String, std::sync::Arc<Text>> = HashMap::new();
     let mut apply_section = |doc: &mut Text, start: usize, section: Node| -> Result<()> {
