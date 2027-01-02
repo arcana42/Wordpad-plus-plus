@@ -8,17 +8,38 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Not actions/checkout, which can't read a repository with SHA-256 names.
+      - name: Get the code
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --oneline
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev fonts-liberation
       - run: cargo test --locked
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # Not actions/checkout, which can't read a repository with SHA-256 names.
+      - name: Get the code
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --oneline
       - run: cargo test --locked
   advisories:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Not actions/checkout, which can't read a repository with SHA-256 names.
+      - name: Get the code
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --oneline
       - run: cargo install cargo-audit --locked
       - run: cargo audit
