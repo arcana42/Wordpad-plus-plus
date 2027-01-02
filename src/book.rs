@@ -500,11 +500,13 @@ pub fn accept_changed_notes<E: PageEditor, V: Default>(list: &mut [NoteSection<E
     // it has some.
     let changed = list.iter_mut().flat_map(|s| &mut s.pages).filter(|p| p.changed() || p.retitled);
     let notes: Vec<&mut Note> = changed.filter_map(|p| p.note.as_mut()).filter(|n| changed_elsewhere(n)).collect();
-    if !notes.iter().all(|n| crate::history::keep_before(&n.path)) {
+    // What is kept is what is replaced: not what comes after.
+    let now: Vec<_> = notes.iter().map(|n| drafts::stamp(Some(&n.path))).collect();
+    if !notes.iter().zip(&now).all(|(n, now)| crate::history::keep_before(&n.path) && !drafts::changed_since(&n.path, *now)) {
         return false;
     }
-    for n in notes {
-        n.stamp = drafts::stamp(Some(&n.path));
+    for (n, now) in notes.into_iter().zip(now) {
+        n.stamp = now;
     }
     true
 }
@@ -582,21 +584,46 @@ pub fn write_notes<E: PageEditor, V: Default>(
             }
         }
     }
-    let mut saved = 0;
-    for (p, doc) in list.iter_mut().flat_map(|s| &mut s.pages).zip(texts.into_iter().flatten()) {
-        let (Some(note), Some(doc)) = (&mut p.note, doc) else { continue };
+    let mut done: Vec<Option<String>> = vec![];
+    let mut failed = None;
+    for (i, (p, doc)) in list.iter().flat_map(|s| &s.pages).zip(texts.into_iter().flatten()).enumerate() {
+        done.push(None);
+        let (Some(note), Some(doc)) = (&p.note, doc) else { continue };
         let written = obsidian::write_note(&doc, note, root).and_then(|text| {
-            if note.new && note.path.exists() {
-                return Err("A file with this name already exists.".into());
+            if !obsidian::really_in(root, &note.path) {
+                return Err("it is a link to a place outside the vault now, so it wasn't saved".into());
             }
-            files::write_known(&note.path, text.as_bytes(), note.stamp)?;
+            if note.new {
+                if !files::make_new(&note.path, text.as_bytes())? {
+                    return Err("another program has just made a file with this name, so it wasn't saved. Save again".into());
+                }
+            } else {
+                files::write_known(&note.path, text.as_bytes(), note.stamp)?;
+            }
             Ok(text)
         });
-        let text = written.map_err(|err| format!("{}: {err}", note.path.display()))?;
-        note.written(&text, root);
-        p.written.set(true);
-        p.retitled = false;
-        saved += 1;
+        match written {
+            Ok(text) => done[i] = Some(text),
+            Err(err) => {
+                failed = Some(format!("{}: {err}", note.path.display()));
+                break;
+            }
+        }
+    }
+    let saved = done.iter().flatten().count();
+    if saved > 0 {
+        // Once for all of them, as it looks through the whole vault.
+        let index = obsidian::file_index(root);
+        for (p, text) in list.iter_mut().flat_map(|s| &mut s.pages).zip(done) {
+            if let (Some(note), Some(text)) = (&mut p.note, text) {
+                note.written(&text, root, &index);
+                p.written.set(true);
+                p.retitled = false;
+            }
+        }
+    }
+    if let Some(err) = failed {
+        return Err(err);
     }
     Ok(match saved {
         0 if moved > 0 => "Renamed in the vault".to_owned(),

@@ -81,13 +81,13 @@ impl App {
     }
     /// The ruler, unless a notebook's tabs take its place.
     pub fn ruler_shown(&self) -> bool {
-        self.ruler.get() && !self.in_notebook()
+        self.ruler.get() && !self.in_notebook() && self.pdf.borrow().is_none()
     }
     /// Whether the section tabs and the sidebar are shown. The sidebar
     /// shows in any notebook, one page or many, unless View, Sidebar hides it.
     pub fn bars(&self) -> (bool, bool) {
         let notebook = self.in_notebook();
-        (notebook && self.tabs.get(), notebook && self.show_pages.get())
+        (notebook && self.tabs.get(), (notebook || self.pdf.borrow().is_some()) && self.show_pages.get())
     }
 
     /// Shows a notebook's sections and pages. `notes` are the vault files of
@@ -228,6 +228,7 @@ impl App {
     /// Closes the notebook's pages, except the one shown, which the caller
     /// replaces.
     pub unsafe fn leave_notebook(&self) {
+        self.close_pdf();
         for a in self.areas.take() { DestroyWindow(a.editor.0); }
         let current = self.edit.get().0;
         for p in self.notebook.borrow().iter().flat_map(|s| &s.pages) {
@@ -615,6 +616,9 @@ impl App {
     /// page tab, or a row of the Table of Contents. With `double`, folders
     /// are left to open and close.
     pub fn rename_target(&self, id: u16, double: bool) -> Option<Renaming> {
+        if self.pdf.borrow().is_some() {
+            return None;
+        }
         match id {
             SECTION_FIRST..=SECTION_LAST => Some(Renaming::Section((id - SECTION_FIRST) as usize)),
             PAGE_FIRST..=PAGE_LAST => Some(Renaming::Page(self.section.get(), (id - PAGE_FIRST) as usize)),
@@ -633,12 +637,17 @@ impl App {
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
         let (x, y) = (point.x * 96 / self.dpi, point.y * 96 / self.dpi);
-        if !self.bars().1 || !(0..SIDEBAR).contains(&x) || y < page.1 || y >= page.1 + page.3 {
+        let pdf = self.pdf.borrow().is_some();
+        if !(self.in_notebook() || pdf) || !self.bars().1 || !(0..SIDEBAR).contains(&x) || y < page.1 || y >= page.1 + page.3 {
             return false;
         }
         self.close_rename();
         self.hide_tip();
         let id = self.hit(point);
+        if pdf {
+            self.pdf_menu(id, point);
+            return true;
+        }
         let shown = self.section.get();
         let target = match id {
             PAGE_FIRST..=PAGE_LAST => Some(Renaming::Page(shown, (id - PAGE_FIRST) as usize)),
@@ -657,7 +666,20 @@ impl App {
             Some(Renaming::Section(_)) => &[(NEW_PAGE, "New page"), (0, ""), (RENAME_TAB, "Rename section")],
             None => &[(NEW_PAGE, "New page")],
         };
-        // Drawn like the other menus, from the popup list.
+        let choice = self.popup_rows(rows, point);
+        match (choice, target) {
+            (NEW_PAGE, Some(Renaming::Page(s, p))) => self.add_page(s, Some(p), false),
+            (NEW_SUBPAGE, Some(Renaming::Page(s, p))) => self.add_page(s, Some(p), true),
+            (NEW_PAGE, Some(Renaming::Section(s))) => self.add_page(s, None, false),
+            (NEW_PAGE, None) => self.add_page(shown, None, false),
+            (RENAME_TAB, Some(what)) => self.rename_prompt(id, what),
+            _ => {}
+        }
+        true
+    }
+    /// A menu of these commands at `point`, and which one was chosen. It is
+    /// drawn like the other menus, from the popup list.
+    pub(super) unsafe fn popup_rows(&self, rows: &[(u16, &str)], point: POINT) -> u16 {
         let menu = CreatePopupMenu();
         let bg = CreateSolidBrush(rgb(menu_colors(self.dark.get()).panel));
         let info = MENUINFO { cbSize: size_of::<MENUINFO>() as _, fMask: MIM_BACKGROUND, hbrBack: bg, ..zeroed() };
@@ -681,15 +703,7 @@ impl App {
         self.popup.borrow_mut().clear();
         self.hover.set(0);
         self.redraw();
-        match (choice, target) {
-            (NEW_PAGE, Some(Renaming::Page(s, p))) => self.add_page(s, Some(p), false),
-            (NEW_SUBPAGE, Some(Renaming::Page(s, p))) => self.add_page(s, Some(p), true),
-            (NEW_PAGE, Some(Renaming::Section(s))) => self.add_page(s, None, false),
-            (NEW_PAGE, None) => self.add_page(shown, None, false),
-            (RENAME_TAB, Some(what)) => self.rename_prompt(id, what),
-            _ => {}
-        }
-        true
+        choice
     }
     /// Adds an empty page to section `si`: after page `after` (past its
     /// subpages), or as its subpage with `sub`, or at the end. The page opens
@@ -857,7 +871,8 @@ impl App {
         let Some(text) = self.tab_name(id) else { return };
         let (w, h) = self.dimensions();
         let page = self.page(w, h);
-        let Some((_, b)) = self.notebook_buttons(w, page).into_iter().find(|v| v.0 == id) else { return };
+        let all = if self.pdf.borrow().is_some() { self.buttons() } else { self.notebook_buttons(w, page) };
+        let Some((_, b)) = all.into_iter().find(|v| v.0 == id) else { return };
         self.tip_at(&text, b.0 + b.2 / 2, b.1 + b.3 + 4);
     }
     /// Shows a label with its top center there.
@@ -1023,6 +1038,10 @@ impl App {
     }
     /// The name of the section or page under the pointer, for the status bar.
     pub(crate) fn tab_name(&self, id: u16) -> Option<String> {
+        if self.pdf.borrow().is_some() {
+            // The tools that show just an icon, which a document has others for.
+            return pdf_view::slot(id).filter(|(slot, icon)| slot.2.is_empty() && !icon.is_empty()).map(|(slot, _)| slot.3.into());
+        }
         let sections = self.notebook.borrow();
         match id {
             SECTION_FIRST..=SECTION_LAST => {
@@ -1055,7 +1074,9 @@ impl App {
         if let Some(b) = self.toc_box(page) {
             v.push((TOC_TAB, b));
         }
-        if side {
+        if side && self.pdf.borrow().is_some() {
+            v.extend(self.pdf_boxes(page));
+        } else if side {
             v.extend(self.page_boxes(page));
         }
         v
@@ -1092,11 +1113,15 @@ impl App {
         }
         self.close_rename();
         self.hide_tip();
-        let (count, pitch, _) = self.sidebar_rows();
-        let most = (20 + count * pitch - page.3).max(0);
+        let (pitch, most) = if self.pdf.borrow().is_some() {
+            self.pdf_side(page)
+        } else {
+            let (count, pitch, _) = self.sidebar_rows();
+            (pitch, (20 + count * pitch - page.3).max(0))
+        };
         let delta = (m.wParam >> 16) as i16 as i32;
         self.page_scroll
-            .set((self.page_scroll.get() - delta * pitch * 3 / 120).clamp(0, most));
+            .set((self.page_scroll.get() - delta * pitch.max(30) * 3 / 120).clamp(0, most));
         self.redraw();
         true
     }
@@ -1106,6 +1131,9 @@ impl App {
         let (tabs, side) = self.bars();
         if !tabs && !side {
             return;
+        }
+        if self.pdf.borrow().is_some() {
+            return self.draw_pdf_side(c, page);
         }
         // The active tab joins the page in both themes.
         let dark = self.dark.get();

@@ -189,7 +189,23 @@ unsafe fn apply_para(e: Editor, fields: &[HWND]) -> Result<()> {
     Ok(())
 }
 /// A hidden tool window over the editor. `panel` must outlive it.
-unsafe fn window(app: &App, title: &str, w: i32, hgt: i32, panel: &Panel) -> Result<HWND> {
+/// The window that these belong to.
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub hwnd: HWND,
+    pub dpi: i32,
+    pub dark: bool,
+    pub font: HFONT,
+}
+impl Host {
+    fn of(app: &App) -> Self {
+        Self { hwnd: app.hwnd, dpi: app.dpi, dark: app.dark.get(), font: app.small_font }
+    }
+    fn px(&self, v: i32) -> i32 {
+        (v * self.dpi + 48) / 96
+    }
+}
+unsafe fn window(app: Host, title: &str, w: i32, hgt: i32, panel: &Panel) -> Result<HWND> {
     let inst = GetModuleHandleW(null());
     let class = WNDCLASSW {
         lpfnWndProc: Some(proc),
@@ -225,7 +241,7 @@ unsafe fn window(app: &App, title: &str, w: i32, hgt: i32, panel: &Panel) -> Res
     SetWindowLongPtrW(h, GWLP_USERDATA, ptr(panel));
     Ok(h)
 }
-unsafe fn child(app: &App, h: HWND, class: *const u16, text: &str, at: At, number: u16, flags: u32) -> HWND {
+unsafe fn child(app: Host, h: HWND, class: *const u16, text: &str, at: At, number: u16, flags: u32) -> HWND {
     let c = CreateWindowExW(
         0,
         class,
@@ -240,13 +256,13 @@ unsafe fn child(app: &App, h: HWND, class: *const u16, text: &str, at: At, numbe
         GetModuleHandleW(null()),
         null(),
     );
-    SendMessageW(c, WM_SETFONT, app.small_font as _, 1);
+    SendMessageW(c, WM_SETFONT, app.font as _, 1);
     c
 }
 /// Shows the window and passes on its commands until `act` returns false.
 /// Enter in a field is APPLY and Escape is CANCEL.
-unsafe fn run(app: &App, h: HWND, fields: &[HWND], focus: HWND, mut act: impl FnMut(u16) -> bool) {
-    ui::dialogs::style(h, app.dark.get());
+unsafe fn run(app: Host, h: HWND, fields: &[HWND], focus: HWND, mut act: impl FnMut(u16) -> bool) {
+    ui::dialogs::style(h, app.dark);
     EnableWindow(app.hwnd, 0);
     ShowWindow(h, SW_SHOW);
     SetFocus(focus);
@@ -286,7 +302,12 @@ unsafe fn run(app: &App, h: HWND, fields: &[HWND], focus: HWND, mut act: impl Fn
 /// Asks for a password: a new one, typed twice, with `new`, or the one of
 /// the encrypted document `about`. None when the window is canceled.
 pub unsafe fn password(app: &App, new: bool, about: &str) -> Option<crypt::Password> {
-    let panel = Panel { drawing: false, dpi: app.dpi, dark: app.dark.get(), sketch: RefCell::default(), grid: RefCell::default(), square: RefCell::default() };
+    let answer = ask_password(Host::of(app), new, about);
+    SetFocus(app.typing_editor().0);
+    answer
+}
+pub unsafe fn ask_password(app: Host, new: bool, about: &str) -> Option<crypt::Password> {
+    let panel = Panel { drawing: false, dpi: app.dpi, dark: app.dark, sketch: RefCell::default(), grid: RefCell::default(), square: RefCell::default() };
     let (w, hgt) = if new { (400, 262) } else { (400, 178) };
     let h = window(app, if new { "Encryption" } else { "Password" }, w, hgt, &panel).ok()?;
     let text = |t: &str, y, tall| child(app, h, w!("STATIC"), t, At(16, y, w - 32, tall), 0, 0x80 /* SS_NOPREFIX */);
@@ -327,7 +348,6 @@ pub unsafe fn password(app: &App, new: bool, about: &str) -> Option<crypt::Passw
             }
         }
     });
-    SetFocus(app.typing_editor().0);
     answer
 }
 /// File → Sync: connects computers and phones.
@@ -341,13 +361,13 @@ pub unsafe fn sync(app: &App) {
     const NETWORK: u16 = 13;
     let panel = Panel { drawing: false, dpi: app.dpi, dark: app.dark.get(), sketch: RefCell::default(), grid: RefCell::default(), square: RefCell::default() };
     let (w, hgt) = (644, 566);
-    let Ok(h) = window(app, "Sync", w, hgt, &panel) else { return };
+    let Ok(h) = window(Host::of(app), "Sync", w, hgt, &panel) else { return };
     sync::watch(true);
-    let text = |t: &str, x, y, wide, tall| child(app, h, w!("STATIC"), t, At(x, y, wide, tall), 0, 0x80 /* SS_NOPREFIX */);
-    let button = |id, label, x, y, wide| child(app, h, w!("BUTTON"), label, At(x, y, wide, 29), id, WS_TABSTOP);
+    let text = |t: &str, x, y, wide, tall| child(Host::of(app), h, w!("STATIC"), t, At(x, y, wide, tall), 0, 0x80 /* SS_NOPREFIX */);
+    let button = |id, label, x, y, wide| child(Host::of(app), h, w!("BUTTON"), label, At(x, y, wide, 29), id, WS_TABSTOP);
     // Who `Allow` is for: the one whose name and ID can be read above it.
     let caller = RefCell::new(None);
-    let field = |t: &str, y, wide, tall, id, flags| child(app, h, w!("EDIT"), t, At(16, y, wide, tall), id, WS_BORDER | flags);
+    let field = |t: &str, y, wide, tall, id, flags| child(Host::of(app), h, w!("EDIT"), t, At(16, y, wide, tall), id, WS_BORDER | flags);
     let set = |c: HWND, t: &str| {
         // Only what changed, so nothing flickers.
         if window_text(c) != t {
@@ -429,7 +449,7 @@ pub unsafe fn sync(app: &App) {
     update(&sync::shown());
     SetTimer(h, 1, 400, None);
     let place = || PathBuf::from(window_text(folder).trim());
-    run(app, h, &[typed, stun], make, |cmd| {
+    run(Host::of(app), h, &[typed, stun], make, |cmd| {
         let s = sync::shown();
         match cmd {
             CANCEL => return false,
@@ -495,8 +515,8 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
         LINK => "Insert link",
         _ => "Paragraph and tabs — Wordpad++",
     };
-    let h = window(app, title, w, hgt, &panel)?;
-    let child = |class, text: &str, x, y, w, hgt, number, flags| child(app, h, class, text, At(x, y, w, hgt), number, flags);
+    let h = window(Host::of(app), title, w, hgt, &panel)?;
+    let child = |class, text: &str, x, y, w, hgt, number, flags| child(Host::of(app), h, class, text, At(x, y, w, hgt), number, flags);
     let button =
         |id, label, x, y, width| child(w!("BUTTON"), label, x, y, width, 29, id, WS_TABSTOP);
     let mut fields = vec![];
@@ -598,7 +618,7 @@ pub unsafe fn show(app: &App, id: u16) -> Result<()> {
         fields.first().copied().unwrap_or(apply)
     };
     let mut insert = false;
-    run(app, h, &fields, focus, |cmd| {
+    run(Host::of(app), h, &fields, focus, |cmd| {
         match cmd {
             CANCEL => return false,
             APPLY if draw => {

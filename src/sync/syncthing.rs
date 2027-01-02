@@ -161,6 +161,10 @@ impl Syncthing {
         Ok(found)
     }
 
+    #[cfg(test)]
+    pub fn at(address: SocketAddr, my_id: &str) -> Self {
+        Self { address, key: String::new(), certificate: None, my_id: my_id.into() }
+    }
     /// Where it takes connections from other devices, as seen from here.
     pub fn listens(&self) -> Option<SocketAddr> {
         let status = self.get("/rest/system/status").ok()?;

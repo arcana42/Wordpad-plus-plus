@@ -17,9 +17,17 @@ pub(super) fn add(out: &mut Vec<(u16, Box2)>, w: i32) {
     };
     crate::shared::ribbon_boxes(w, &tools, |id, x, y, width, h| out.push((id, Box2(x, y, width - 1, h))));
 }
-pub(super) unsafe fn button(c: &Canvas, id: u16, b: Box2, ink: u32, accent: u32) -> bool {
+pub(super) unsafe fn button(c: &Canvas, id: u16, b: Box2, ink: u32, accent: u32, pdf: bool) -> bool {
     let small = b.2 < 51;
+    let narrow = pdf && c.app.dimensions().0 < crate::shared::PDF_ROOM;
+    let other = pdf_view::slot(id).filter(|_| pdf);
+    if let Some((_, icon)) = other.filter(|o| !o.1.is_empty() && o.0.2.is_empty()) {
+        // Just an icon.
+        c.glyph(b, icon, 15, ink);
+        return true;
+    }
     let (icon, label) = match id {
+        MARK if pdf => (tool(MARK).0, ""),
         PASTE => ("\u{e77f}", "Paste"),
         CUT => ("\u{e8c6}", "Cut"),
         COPY => ("\u{e8c8}", "Copy"),
@@ -32,28 +40,33 @@ pub(super) unsafe fn button(c: &Canvas, id: u16, b: Box2, ink: u32, accent: u32)
         FIND => ("\u{e721}", "Find"),
         REPLACE_OPEN => ("\u{e8ab}", "Replace"),
         ALL => ("\u{e8b3}", "Select all"),
+        _ if other.is_some_and(|o| !o.0.2.is_empty()) => ("", ""),
         _ => return false,
     };
+    let (icon, label) = other.map_or((icon, label), |(slot, own)| (if own.is_empty() { icon } else { own }, slot.2));
     let Box2(x, y, width, h) = b;
-    if matches!(id, PICTURE | DRAW | TABLE | PASTE) {
+    if matches!(id, PICTURE | DRAW | TABLE | PASTE | MARK) {
         let top = y + if id == PASTE { 0 } else { 7 };
-        if id == TABLE {
+        if id == TABLE && !pdf {
             let x = x + (width - 23) / 2;
             for j in 0..=3 {
                 c.fill(Box2(x + j * 7, top + 6, 1, 19), accent);
                 c.fill(Box2(x, top + 6 + j * 6, 22, 1), accent);
             }
         } else {
-            c.glyph(Box2(x, top, width, 31), icon, 23, accent)
+            // The color of the highlighter is under it.
+            let (room, size) = if id == MARK { (27, 20) } else { (31, 23) };
+            c.glyph(Box2(x, top, width, room), icon, size, accent)
         }
         c.label(
             Box2(x, top + 31, width, 21),
             label,
-            if width < 36 { 10 } else { 12 },
+            if narrow || width < 36 { 10 } else { 12 },
             ink,
         );
     } else {
-        let margin = label_margin(id, width);
+        let margin = if pdf { 20 } else { label_margin(id, width) };
+        let small = small || pdf;
         c.glyph(
             Box2(x, y, margin, h),
             icon,
@@ -63,7 +76,7 @@ pub(super) unsafe fn button(c: &Canvas, id: u16, b: Box2, ink: u32, accent: u32)
         c.text(
             Box2(x + margin, y, width - margin, h),
             label,
-            if small { 11 } else { 13 },
+            if narrow { 10 } else if small { 11 } else { 13 },
             ink,
             400,
             "Segoe UI",

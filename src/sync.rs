@@ -1064,7 +1064,15 @@ fn attend() {
 fn greet(st: &Syncthing, code: Option<&Code>) -> Result<()> {
     let before = pair::others(st)?;
     let mut caller = None;
-    for c in pair::answer(st, code)? {
+    let mut callers = pair::answer(st, code)?;
+    // One that was let in right before Wordpad++ stopped, or whose answer got
+    // lost, doesn't ask any more: what is left is to look and to say so.
+    if let Some((code, id, agreed)) = code.and_then(|c| kept_code().ok()?.filter(|i| i.code == *c).and_then(|i| Some((c, i.by.clone()?, i.agreed())))) {
+        if !callers.iter().any(|c| matches!(c, pair::Caller::Proven { id: other, .. } if *other == id)) && code.id == pair::my_id(st)? && pair::enrolled(st, &agreed, &id)? {
+            callers.insert(0, pair::Caller::Proven { name: pair::name_of(st, &id).unwrap_or_default(), id });
+        }
+    }
+    for c in callers {
         match c {
             Caller::Proven { id, name } => {
                 let Some(code) = code else { continue };
@@ -1255,4 +1263,13 @@ pub fn time_left(until: u64) -> String {
         (h, 0) => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
     }
+}
+
+#[cfg(test)]
+pub fn check_knocks() {
+    browsers::check_knocks();
+}
+#[cfg(test)]
+pub fn check_allowing() {
+    pair::check_allowing();
 }

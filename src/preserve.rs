@@ -34,6 +34,7 @@ impl Source {
         };
         let mut zip = ZipArchive::new(Cursor::new(&self.bytes)).ok()?;
         if zip.file_names().any(|name| {
+            let Ok(name) = name else { return true };
             let key = name.to_ascii_lowercase();
             key.starts_with("_xmlsignatures/")
                 || key.ends_with("signatures.xml")
@@ -56,7 +57,7 @@ impl Source {
             if entry.enclosed_name().is_none() || entry.encrypted() {
                 return None;
             }
-            if entry.name() == main {
+            if entry.name().is_ok_and(|n| n == main) {
                 out.start_file(main, SimpleFileOptions::default()).ok()?;
                 out.write_all(xml.as_bytes()).ok()?;
             } else {

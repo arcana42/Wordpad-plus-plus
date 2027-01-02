@@ -8,6 +8,7 @@ pub mod gdi;
 pub mod icons;
 pub mod menus;
 pub mod open;
+pub mod pdf_view;
 pub mod package;
 pub mod preview;
 pub mod ribbon;

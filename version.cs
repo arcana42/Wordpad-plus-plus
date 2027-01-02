@@ -63,8 +63,8 @@ public static class WordpadFileVersion {
             string root = Path.GetDirectoryName(path);
             string[] files = {
                 Path.Combine(root, "src", "wordpad.ico"),
-                Path.Combine(root, "icons", "Writer-Blue.ico"),
-                Path.Combine(root, "icons", "Writer-Purple.ico"),
+                Path.Combine(root, "icons", "Writer-Blue-Quill.ico"),
+                Path.Combine(root, "icons", "Writer-Orange-Quill.ico"),
                 Path.Combine(root, "icons", "Writer-Purple-Quill.ico")
             };
             int imageId = 0, groupId = 0;

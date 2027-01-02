@@ -144,12 +144,19 @@ pub fn picture(data: Vec<u8>, right: bool) -> Result<Picture> {
     layout::new_picture(data, right, |d| decode(d).map(|i| (i.width() as u32, i.height() as u32)))
 }
 
+/// A font, and the texts that were measured in it: width, height and how far
+/// down the baseline is. Words come up again and again, and Pango takes long
+/// for each.
+struct Measured {
+    description: pango::FontDescription,
+    sizes: HashMap<String, (i32, i32, i32)>,
+}
 pub struct Canvas {
     size: (i32, i32),
     surface: cairo::ImageSurface,
     cr: cairo::Context,
     context: pango::Context,
-    fonts: HashMap<Font, pango::FontDescription>,
+    fonts: HashMap<Font, Measured>,
     images: HashMap<(usize, usize), Option<Pixbuf>>,
     bgr: Vec<u8>,
 }
@@ -179,17 +186,18 @@ impl Canvas {
             bgr: vec![],
         })
     }
-    fn layout(&mut self, f: &Font, text: &str) -> pango::Layout {
-        if self.fonts.len() >= 512 && !self.fonts.contains_key(f) {
-            self.fonts.clear();
+    fn font(&mut self, f: &Font) -> &mut Measured {
+        if !self.fonts.contains_key(f) {
+            if self.fonts.len() >= 512 {
+                self.fonts.clear();
+            }
+            self.fonts.insert(f.clone(), Measured { description: description(f), sizes: HashMap::new() });
         }
-        let desc = self
-            .fonts
-            .entry(f.clone())
-            .or_insert_with(|| description(f))
-            .clone();
+        self.fonts.get_mut(f).expect("it was put in")
+    }
+    fn layout(&mut self, f: &Font, text: &str) -> pango::Layout {
         let layout = pango::Layout::new(&self.context);
-        layout.set_font_description(Some(&desc));
+        layout.set_font_description(Some(&self.font(f).description));
         layout.set_text(text);
         let attrs = pango::AttrList::new();
         if f.effects & 4 != 0 {
@@ -202,7 +210,7 @@ impl Canvas {
         layout
     }
     pub(crate) fn measure(&mut self, font: &Font, text: &str) -> (i32, i32) {
-        let (w, h) = self.layout(font, text).pixel_size();
+        let (w, h, _) = self.sizes(font, text);
         (
             w,
             if font.face == "Noto Sans" {
@@ -212,11 +220,29 @@ impl Canvas {
             },
         )
     }
+    /// How far below its top the baseline of a text is.
+    pub(crate) fn baseline(&mut self, font: &Font, text: &str) -> i32 {
+        self.sizes(font, text).2
+    }
+    fn sizes(&mut self, font: &Font, text: &str) -> (i32, i32, i32) {
+        if let Some(size) = self.font(font).sizes.get(text) {
+            return *size;
+        }
+        let layout = self.layout(font, text);
+        let (w, h) = layout.pixel_size();
+        let size = (w, h, layout.baseline() / pango::SCALE);
+        let sizes = &mut self.font(font).sizes;
+        if sizes.len() >= 20_000 {
+            sizes.clear();
+        }
+        sizes.insert(text.to_owned(), size);
+        size
+    }
     pub fn render(&mut self, page: &Sheet) -> Result<()> {
         if self.size != page.size {
-            let images = std::mem::take(&mut self.images);
+            let (images, fonts) = (std::mem::take(&mut self.images), std::mem::take(&mut self.fonts));
             *self = Self::for_page(page.size.0, page.size.1)?;
-            self.images = images;
+            (self.images, self.fonts) = (images, fonts);
         }
         self.render_ops(page)
     }

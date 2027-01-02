@@ -3,6 +3,7 @@
 //! bar, laid out and colored like the Windows version.
 use super::{autosave, dialogs, menus, preview, ribbon, style};
 use crate::onenote_write::NotSaved;
+use crate::pdf::view::{Cmd, Tool, View, PENS, RIBBON};
 use crate::{
     crypt::{self, Password},
     edit::{Editor, BOLD, ITALIC, STRIKE, SUBSCRIPT, SUPERSCRIPT, UNDERLINE},
@@ -122,6 +123,9 @@ pub struct App {
     view_button: gtk::Button,
     fold_button: gtk::Button,
     holder: gtk::ScrolledWindow,
+    /// Holds that, or an open PDF.
+    stage: gtk::Overlay,
+    pdf: RefCell<Option<Rc<super::pdf_view::Pane>>>,
     header_summary: gtk::Label,
     editor: RefCell<Editor>,
     path: RefCell<Option<PathBuf>>,
@@ -162,6 +166,8 @@ pub struct App {
     find_bar: gtk::Revealer,
     search: gtk::Entry,
     replace: gtk::Entry,
+    /// What a PDF, where nothing can be replaced, has no use for.
+    replace_tools: [gtk::Widget; 4],
     printing: RefCell<(Option<gtk::PrintSettings>, Option<gtk::PageSetup>)>,
     me: RefCell<Weak<App>>,
     toast: gtk::Revealer,
@@ -196,6 +202,11 @@ pub struct App {
     rekeyed: Cell<bool>,
     /// The folder of an open Obsidian vault.
     vault: RefCell<Option<PathBuf>>,
+    /// Some of the vault isn't shown, which its copies then lack.
+    partial: Cell<bool>,
+    /// What this text file doesn't have since it was last saved, as the user
+    /// agreed. What is new since then is asked about.
+    text_only: RefCell<Vec<u64>>,
     /// How far the window was widened to make room for the page tabs.
     widened: Cell<i32>,
     show_scroll: Cell<bool>,
@@ -318,6 +329,7 @@ impl App {
         spring.set_hexpand(true);
         find_row.append(&spring);
         find_row.append(&close_find);
+        let replace_tools = [replace.clone().upcast(), one.clone().upcast(), all.clone().upcast(), gap.clone().upcast()];
         find_bar.set_child(Some(&find_row));
         root.append(&find_bar);
 
@@ -454,6 +466,8 @@ impl App {
             view_button,
             fold_button,
             holder,
+            stage: overlay,
+            pdf: RefCell::default(),
             header_summary,
             editor: RefCell::new(editor.clone()),
             path: RefCell::default(),
@@ -485,6 +499,7 @@ impl App {
             find_bar,
             search,
             replace,
+            replace_tools,
             printing: RefCell::default(),
             me: RefCell::default(),
             toast,
@@ -509,6 +524,8 @@ impl App {
             renamed: Cell::new(false),
             rekeyed: Cell::new(false),
             vault: RefCell::default(),
+            partial: Cell::default(),
+            text_only: RefCell::default(),
             widened: Cell::new(0),
             show_scroll: Cell::new(prefs.scrollbar),
             dark: Cell::new(prefs.dark),
@@ -534,6 +551,9 @@ impl App {
         let act = |name: &str| {
             let _ = WidgetExt::activate_action(&self.window, name, None);
         };
+        if let Some(p) = self.pdf() {
+            return self.pdf_tool(&p, id, w);
+        }
         match id {
             "paste" => act("win.paste"),
             "cut" => act("win.cut"),
@@ -583,7 +603,7 @@ impl App {
             move || {
                 if let Some(a) = me.upgrade() {
                     f(&a);
-                    a.active().view.grab_focus();
+                    a.focus();
                     a.update_ribbon();
                 }
             }
@@ -604,6 +624,14 @@ impl App {
                     Icon::Named("edit-paste-symbolic"),
                     run(Box::new(|a| a.active().paste(true))),
                 ));
+            }
+            "font" | "size" if self.pdf().is_some() => {
+                let Some(p) = self.pdf() else { return rows };
+                let v = p.view.borrow();
+                let all: Vec<(String, Cmd)> = if id == "font" { FONTS.iter().map(|f| (f.to_string(), Cmd::Font(f))).collect() } else { SIZES.iter().map(|s| (s.to_string(), Cmd::Size(*s as u8))).collect() };
+                for (name, cmd) in all {
+                    rows.push(checked(item(&name, Icon::None, run(Box::new(move |a| a.pdf_run(cmd)))), v.is_on(cmd)));
+                }
             }
             "font" => {
                 for name in FONTS {
@@ -826,13 +854,21 @@ impl App {
         let me = self.weak();
         let pick: Rc<dyn Fn(Option<u32>)> = Rc::new(move |c| {
             let Some(a) = me.upgrade() else { return };
+            if a.pdf().is_some() {
+                let c = c.unwrap_or(0);
+                return a.pdf_run(match kind {
+                    menus::Colors::Pen => Cmd::Ink(c),
+                    menus::Colors::Highlight => Cmd::Marker(c),
+                    menus::Colors::Text => Cmd::Color(c),
+                });
+            }
             if kind == menus::Colors::Pen {
                 return a.draw_with(c.unwrap_or(crate::ink::COLOR));
             }
             if highlight {
                 a.marker.set(c);
                 a.active().set_highlight(c);
-                ribbon::Ribbon::set_swatch(&a.ribbon.marker, c);
+                ribbon::Ribbon::set_swatch(&a.ribbon.marker.borrow(), c);
             } else {
                 a.ink.set(c);
                 a.active().set_color(c);
@@ -840,7 +876,12 @@ impl App {
             }
             a.active().view.grab_focus();
         });
+        let pdf = self.pdf();
+        let colors = pdf.as_ref().map(|p| p.view.borrow().colors());
         let current = match kind {
+            menus::Colors::Text if pdf.is_some() => colors.map(|c| c.0),
+            menus::Colors::Highlight if pdf.is_some() => colors.map(|c| c.1),
+            menus::Colors::Pen if pdf.is_some() => colors.map(|c| c.2),
             menus::Colors::Pen => Some(self.pen.get()),
             menus::Colors::Highlight => self.marker.get(),
             menus::Colors::Text => self.ink.get(),
@@ -866,7 +907,22 @@ impl App {
             });
             d.present();
         });
-        let shown = menus::palette(anchor, kind, current, pick, custom);
+        let widths = pdf.as_ref().map(|p| {
+            let v = p.view.borrow();
+            let pens = PENS.iter().filter(|_| kind == menus::Colors::Pen);
+            pens.map(|(width, name)| {
+                let (cmd, me) = (Cmd::Pen(*width), self.weak());
+                menus::row(name, Icon::None, &format!("{width} pt"), v.is_on(cmd), Rc::new(move || {
+                    if let Some(a) = me.upgrade() {
+                        a.pdf_run(cmd);
+                    }
+                }))
+            }).collect()
+        });
+        let shown = menus::palette(anchor, kind, current, pick, custom, widths);
+        if let Some(p) = pdf {
+            return p.keep_flyout(shown);
+        }
         if kind == menus::Colors::Pen {
             if let Some(d) = self.drawing.borrow().as_ref() {
                 d.colors.replace(Some(shown));
@@ -1060,18 +1116,14 @@ impl App {
             35,
             None,
         );
-        Flyout::row(
-            left,
-            menus::row(
-                "Encryption",
-                Icon::Named("changes-prevent-symbolic"),
-                "",
-                self.password.borrow().is_some(),
-                run(Box::new(|a| a.toggle_encryption())),
-            ),
-            35,
-            None,
+        let lock = menus::row(
+            "Encryption",
+            Icon::Named("changes-prevent-symbolic"),
+            "",
+            self.pdf().map_or(self.password.borrow().is_some(), |p| p.view.borrow().locked()),
+            run(Box::new(|a| a.toggle_encryption())),
         );
+        Flyout::row(left, lock, 35, None);
         // Sync can take a moment to answer, so its row can change once more.
         let sync = gtk::Box::new(gtk::Orientation::Vertical, 0);
         left.append(&sync);
@@ -1205,6 +1257,7 @@ impl App {
         body.set_vexpand(true);
         match which {
             "new" | "save" | "print" | "sync" => {
+                let pdf = self.pdf().is_some();
                 Flyout::heading(
                     &body,
                     match which {
@@ -1229,6 +1282,10 @@ impl App {
                             run(Box::new(|a| a.request(Action::NewNotebook))),
                         ),
                     ]
+                } else if which == "save" && pdf {
+                    vec![("PDF document", "PDF", "x-office-document-symbolic", run(Box::new(|a| a.pdf_run(Cmd::SaveAs))))]
+                } else if which == "print" && pdf {
+                    vec![("Print…", "", "document-print-symbolic", run(Box::new(|a| a.print())))]
                 } else if which == "save" {
                     vec![
                         (
@@ -1507,6 +1564,8 @@ impl App {
             Some("Save the notebook to start its pages' version history.")
         } else if self.in_notebook() && rows.is_empty() {
             Some("No versions of this page yet. Saving a changed page keeps the one before.")
+        } else if self.pdf().is_some() {
+            Some("PDF files have no version history: it would keep what you delete.")
         } else if self.path.borrow().is_none() {
             Some("Save the document to start its version history.")
         } else if rows.is_empty() {
@@ -1562,7 +1621,8 @@ impl App {
         };
         let left = &f.left;
         left.set_margin_top(4);
-        let zoom = format!("{}%", (self.editor.borrow().zoom() * 100.).round());
+        let pdf = self.pdf();
+        let zoom = format!("{}%", pdf.as_ref().map_or_else(|| (self.editor.borrow().zoom() * 100.).round() as i32, |p| p.view.borrow().percent()));
         Flyout::row(
             left,
             menus::row(
@@ -1590,7 +1650,7 @@ impl App {
         Flyout::row(
             left,
             menus::row(
-                "Reset zoom",
+                if pdf.is_some() { "Fit width" } else { "Reset zoom" },
                 Icon::Named("zoom-original-symbolic"),
                 &zoom,
                 false,
@@ -1606,10 +1666,10 @@ impl App {
         } else {
             ("Tabs", "view-tabs-symbolic", self.show_tabs.get())
         };
-        let sidebar = (!self.notebook.borrow().is_empty())
+        let sidebar = (!self.notebook.borrow().is_empty() || pdf.is_some())
             .then(|| ("Sidebar", "view-sidebar-symbolic", self.show_pages.get(), "win.sidebar"));
         for (name, icon, on, action) in [
-            Some((bar, bar_icon, bar_on, "win.ruler")),
+            pdf.is_none().then_some((bar, bar_icon, bar_on, "win.ruler")),
             sidebar,
             Some((
                 "Status bar",
@@ -1648,6 +1708,7 @@ impl App {
             r.detail = if on { "✓".into() } else { String::new() };
             Flyout::row(left, r, 32, None);
         }
+        if pdf.is_none() {
         Flyout::line(left);
         Flyout::row(
             left,
@@ -1696,6 +1757,7 @@ impl App {
             b.connect_clicked(move |_| open());
             line.append(&b);
             left.append(&line);
+        }
         }
         let popover = menus::shell(&self.view_button, &f.root);
         popover.add_css_class("notebook-menu");
@@ -1800,7 +1862,12 @@ impl App {
                    param: Option<&glib::VariantTy>,
                    f: Box<dyn Fn(&Rc<App>, Option<&glib::Variant>)>| {
             let a = gio::SimpleAction::new(name, param);
-            a.connect_activate(weak_action(self, f));
+            let own = name.to_owned();
+            a.connect_activate(weak_action(self, move |a, v| {
+                if !a.pdf_action(&own, v) {
+                    f(a, v);
+                }
+            }));
             w.add_action(&a);
         };
         let s = Some(glib::VariantTy::STRING);
@@ -1904,7 +1971,7 @@ impl App {
             Box::new(|a, _| {
                 a.find_bar.set_reveal_child(false);
                 a.update_ribbon();
-                a.active().view.grab_focus();
+                a.focus();
             }),
         );
         for (name, bit) in [
@@ -2151,6 +2218,9 @@ impl App {
                 a.apply_dark();
                 crate::prefs::update(|p| p.dark = on);
                 a.editor.borrow().set_dark(on);
+                if let Some(p) = a.pdf() {
+                    p.refresh();
+                }
                 a.ribbon.root.queue_draw();
                 let mut c = a.ribbon.root.first_child();
                 while let Some(w) = c {
@@ -2280,10 +2350,24 @@ impl App {
         menu_click.connect_pressed(move |g, _, x, y| {
             if let Some(a) = me.upgrade() {
                 g.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(p) = a.pdf() {
+                    return p.page_menu(a.sidebar.upcast_ref(), (x, y));
+                }
                 a.sidebar_menu(x, y);
             }
         });
         self.sidebar.add_controller(menu_click);
+        // The colors for a PDF's tools stay open until something else is used.
+        let press = gtk::GestureClick::new();
+        press.set_button(0);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let me = Rc::downgrade(self);
+        press.connect_pressed(move |g, _, _, _| {
+            if let Some(p) = me.upgrade().and_then(|a| a.pdf()) {
+                p.leave_flyout(g.current_event().and_then(|e| e.surface()));
+            }
+        });
+        self.window.add_controller(press);
         // Clicking the document puts the page tabs back in the sidebar.
         let click = gtk::GestureClick::new();
         click.set_button(0);
@@ -2764,6 +2848,7 @@ impl App {
                 app.ruler.queue_draw();
             }
         });
+        self.close_pdf();
         self.holder.set_child(Some(&e.view));
         self.editor.replace(e.clone());
         self.apply_wrap();
@@ -2811,6 +2896,9 @@ impl App {
         }
     }
     fn zoom(&self, factor: f64) {
+        if self.pdf().is_some() {
+            return self.pdf_run(if factor == 0. { Cmd::FitWidth } else if factor > 1. { Cmd::Larger } else { Cmd::Smaller });
+        }
         let e = self.editor.borrow();
         let z = if factor == 0. {
             1.
@@ -2832,7 +2920,17 @@ impl App {
     fn name(&self) -> String {
         book::shown_name(self.path.borrow().as_deref(), self.autosave.recovered.borrow().as_deref(), self.version.borrow().as_deref())
     }
-    fn update(&self) {
+    /// Gives the keys to the document again.
+    fn focus(&self) {
+        match self.pdf() {
+            Some(p) => p.focus(),
+            None => drop(self.active().view.grab_focus()),
+        }
+    }
+    pub fn update(&self) {
+        if let Some(p) = self.pdf() {
+            return self.update_pdf(&p.view.borrow());
+        }
         let e = self.editor.borrow().clone();
         let title = format!(
             "{}{}{}  —  Wordpad++",
@@ -2893,7 +2991,9 @@ impl App {
     /// What the open document is, for the status bar.
     fn document_type(&self) -> String {
         let path = self.path.borrow();
-        if self.vault.borrow().is_some() {
+        if self.pdf().is_some() {
+            "PDF".into()
+        } else if self.vault.borrow().is_some() {
             "Obsidian vault".into()
         } else if self.in_notebook() && path.as_deref().is_none_or(crate::onenote::is_path) {
             "OneNote".into()
@@ -2902,6 +3002,9 @@ impl App {
         }
     }
     fn update_ribbon(&self) {
+        if let Some(p) = self.pdf() {
+            return self.pdf_ribbon(&p.view.borrow());
+        }
         let e = self.active();
         let r = &self.ribbon;
         let (font, same) = e.format();
@@ -2991,7 +3094,7 @@ impl App {
     fn weak(&self) -> Weak<App> {
         self.me.borrow().clone()
     }
-    fn message(&self, text: &str) {
+    pub fn message(&self, text: &str) {
         dialogs::message(self.window.upcast_ref(), text, None);
     }
 
@@ -3014,6 +3117,9 @@ impl App {
         self.update_ribbon();
     }
     fn find_next(&self, replace: bool) {
+        if self.pdf().is_some() {
+            return self.pdf_run(Cmd::FindNext);
+        }
         let needle = self.search.text();
         if needle.is_empty() {
             return;
@@ -3036,8 +3142,8 @@ impl App {
             Some("_Cancel"),
         );
         let all = gtk::FileFilter::new();
-        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, OneNote, Obsidian notes, text files)"));
-        for ext in ["docx", "odt", "rtf", "txt", "one", "onetoc2", "onepkg", "md"] {
+        all.set_name(Some("Documents (*.docx, *.odt, *.rtf, *.txt, *.pdf, OneNote, Obsidian notes, text files)"));
+        for ext in ["docx", "odt", "rtf", "txt", "pdf", "one", "onetoc2", "onepkg", "md"] {
             all.add_suffix(ext);
         }
         for mime in [
@@ -3046,6 +3152,7 @@ impl App {
             "application/rtf",
             "text/rtf",
             "text/plain",
+            "application/pdf",
             "application/onenote",
             "application/msonenote",
         ] {
@@ -3057,6 +3164,7 @@ impl App {
             ("odt", "OpenDocument Text (*.odt)"),
             ("rtf", "Rich Text Format (*.rtf)"),
             ("txt", "Plain text (*.txt)"),
+            ("pdf", "PDF document (*.pdf)"),
         ] {
             let f = gtk::FileFilter::new();
             f.set_name(Some(name));
@@ -3256,7 +3364,7 @@ impl App {
         };
         // The document as it was when it was opened or last saved, when it is
         // saved to its own file.
-        let own = matches!(task, Task::Write(_)) && self.path.borrow().as_ref() == Some(&path);
+        let own = matches!(task, Task::Write(_)) && self.path.borrow().as_ref().is_some_and(|p| crate::files::is_same(p, &path));
         let was = own.then(|| self.autosave.stamp.get()).unwrap_or_default();
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -3281,15 +3389,15 @@ impl App {
                                     return Ok(Outcome::ConfirmRebuild(content));
                                 };
                                 let mut saved = crate::files::write_package(&target, &ext, &bytes, password.as_ref(), was)?;
-                                if !crate::history::record_save(&target, password.as_ref()) {
-                                    saved.trouble = Some(crate::history::OPEN_VERSIONS);
+                                if let Some(trouble) = crate::history::record_save(&target, password.as_ref()) {
+                                    saved.trouble = Some(trouble);
                                 }
                                 return Ok(Outcome::Saved { preserved: true, saved });
                             }
                         }
                         let mut saved = crate::files::save_over(&target, &ext, content, password.as_ref(), was)?;
-                        if !crate::history::record_save(&target, password.as_ref()) {
-                            saved.trouble = Some(crate::history::OPEN_VERSIONS);
+                        if let Some(trouble) = crate::history::record_save(&target, password.as_ref()) {
+                            saved.trouble = Some(trouble);
                         }
                         Ok(Outcome::Saved { preserved: false, saved })
                     }
@@ -3359,7 +3467,11 @@ impl App {
                     _ => None,
                 };
                 if self.editor.borrow().view != before {
+                    let unchecked = password.is_some() && self.path.borrow().as_deref().is_some_and(crypt::unchecked);
                     self.password.replace(password);
+                    if unchecked {
+                        self.message(crypt::UNCHECKED);
+                    }
                 }
             }
             Ok(Outcome::Notebook(sections)) => {
@@ -3374,6 +3486,10 @@ impl App {
                 if self.in_notebook() {
                     self.vault.replace(Some(root));
                     self.kind.replace("vault".into());
+                    self.partial.set(v.left_out.is_some());
+                    if let Some(left_out) = v.left_out {
+                        self.message(&left_out);
+                    }
                 }
             }
             Ok(Outcome::ConfirmRebuild(_) | Outcome::Changed(..)) if quiet && matches!(task, Task::Write(Some(_))) => {
@@ -3452,6 +3568,8 @@ impl App {
                     self.reset_draft(Some(&path));
                     self.autosave.stamp.set(stamp);
                     let kind = self.format_of(&path);
+                    // What it loses now was agreed to, and isn't asked again.
+                    self.text_only.replace(if kind == "txt" { self.text_losses() } else { vec![] });
                     self.kind.replace(kind);
                     self.path.replace(Some(path));
                     self.version.take();
@@ -3472,13 +3590,13 @@ impl App {
             },
         }
         self.watch.restart(files);
-        self.active().view.grab_focus();
+        self.focus();
         self.update();
         if let Some(action) = then {
             self.perform(action);
         }
     }
-    fn unlock_password(self: &Rc<Self>, path: &Path, why: &str, open: impl FnOnce(Password) + 'static) {
+    pub fn unlock_password(self: &Rc<Self>, path: &Path, why: &str, open: impl FnOnce(Password) + 'static) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         dialogs::password(self.window.upcast_ref(), false, &format!("{name}\n{why}"), move |p| {
             if let Some(p) = p {
@@ -3489,6 +3607,10 @@ impl App {
     /// File → Encryption: asks for a password, or takes it off again. The
     /// file changes with the next save.
     fn toggle_encryption(self: &Rc<Self>) {
+        if let Some(p) = self.pdf() {
+            p.commit();
+            return self.toggle_pdf_encryption(&p, crate::pdf::view::OWNER);
+        }
         if self.password.take().is_some() {
             return self.encryption_changed("Encryption is off. The next save has no password.");
         }
@@ -3507,6 +3629,36 @@ impl App {
                 app.encryption_changed("Encryption is on. Save to encrypt the file.");
             }
         });
+    }
+    /// The same for a PDF, which can have an owner's password of its own.
+    /// `why` is what to say when asking for that.
+    fn toggle_pdf_encryption(self: &Rc<Self>, p: &Rc<super::pdf_view::Pane>, why: &str) {
+        let (owned, locked, path) = (p.view.borrow().owned(), p.view.borrow().locked(), p.view.borrow().path.clone());
+        let me = Rc::downgrade(self);
+        let pane = Rc::downgrade(p);
+        if !owned {
+            return self.unlock_password(&path, why, move |password| {
+                let (Some(app), Some(p)) = (me.upgrade(), pane.upgrade()) else { return };
+                let done = p.view.borrow_mut().own(&password);
+                app.toggle_pdf_encryption(&p, done.err().as_deref().unwrap_or_default());
+            });
+        }
+        if locked {
+            return self.lock_pdf(p, None);
+        }
+        dialogs::password(self.window.upcast_ref(), true, crypt::FORGET, move |password| {
+            if let (Some(app), Some(p), Some(password)) = (me.upgrade(), pane.upgrade(), password) {
+                app.lock_pdf(&p, Some(password));
+            }
+        });
+    }
+    fn lock_pdf(self: &Rc<Self>, p: &Rc<super::pdf_view::Pane>, password: Option<Password>) {
+        let done = p.view.borrow_mut().lock(password.as_ref());
+        if let Err(e) = done {
+            return self.message(&e);
+        }
+        p.refresh();
+        self.flash(if password.is_some() { "Encryption is on. Save to encrypt the file." } else { "Encryption is off. The next save has no password." });
     }
     /// File → Sync: sets it up the first time, and then turns it on and off.
     fn toggle_sync(self: &Rc<Self>) {
@@ -3563,6 +3715,7 @@ impl App {
                 watch::news(pages, &both, &said)
             }
             Found::Changed(Opened::Vault(v), _) if self.vault.borrow().is_some() => {
+                self.partial.set(v.left_out.is_some());
                 let (pages, both) = self.refresh_notebook(v.sections, Some(v.notes));
                 watch::news(pages, &both, &said)
             }
@@ -3752,20 +3905,32 @@ impl App {
             self.recent.borrow_mut().remember(p);
         }
         self.reset_draft(path.as_deref());
+        self.text_only.take();
         self.path.replace(path);
         self.update();
     }
-    /// The format a file is saved in: its extension if the editor knows it,
-    /// otherwise the format the open file was read as, otherwise plain text.
+    /// The format a file is saved in. The open file keeps the one it was read
+    /// as, also where its name says another. A new file gets the one that its
+    /// extension says, if the editor knows that, or else plain text.
     fn format_of(&self, path: &Path) -> String {
         let e = extension(path);
-        if super::open::known(&e) || e == "pdf" {
-            e
-        } else if self.path.borrow().as_deref() == Some(path) {
+        if self.path.borrow().as_deref() == Some(path) && !self.kind.borrow().is_empty() {
             self.kind.borrow().clone()
+        } else if super::open::known(&e) || e == "pdf" {
+            e
         } else {
             "txt".into()
         }
+    }
+    /// What the document has that a text file can't have.
+    fn text_losses(&self) -> Vec<u64> {
+        let e = self.editor.borrow();
+        if e.text_loses() { crate::layout::losses(&e.document()) } else { vec![] }
+    }
+    /// Whether saving it as text loses something that wasn't agreed to.
+    fn text_loses_more(&self) -> bool {
+        let now = self.text_losses();
+        crate::layout::loses_more(&self.text_only.borrow(), &now) || now.is_empty() && self.editor.borrow().text_loses()
     }
     fn capture(&self, ext: &str) -> Result<Content> {
         let sections = self.notebook.borrow();
@@ -4035,6 +4200,7 @@ impl App {
             self.recent.borrow_mut().remember(p);
         }
         self.reset_draft(path.as_deref());
+        self.text_only.take();
         self.path.replace(path);
         self.build_tabs();
         self.build_pages();
@@ -4079,17 +4245,20 @@ impl App {
     fn apply_scroll(&self) {
         let on = self.show_scroll.get();
         let over = gtk::Settings::default().is_none_or(|s| s.is_gtk_overlay_scrolling());
-        self.holder.set_overlay_scrolling(!on);
-        self.holder.set_policy(
-            gtk::PolicyType::Automatic,
-            if on {
-                gtk::PolicyType::Always
-            } else if over {
-                gtk::PolicyType::Automatic
-            } else {
-                gtk::PolicyType::External
-            },
-        );
+        let pdf = self.pdf().map(|p| p.scroll.clone());
+        for w in [Some(&self.holder), pdf.as_ref()].into_iter().flatten() {
+            w.set_overlay_scrolling(!on);
+            w.set_policy(
+                gtk::PolicyType::Automatic,
+                if on {
+                    gtk::PolicyType::Always
+                } else if over {
+                    gtk::PolicyType::Automatic
+                } else {
+                    gtk::PolicyType::External
+                },
+            );
+        }
     }
     /// Switch the window's colors to match View → Dark mode.
     fn apply_dark(&self) {
@@ -4104,12 +4273,13 @@ impl App {
     fn show_bars(&self) {
         let notebook = !self.notebook.borrow().is_empty();
         let tabs = notebook && self.show_tabs.get();
-        self.ruler.set_visible(!notebook && self.show_ruler.get());
+        let pdf = self.pdf.borrow().is_some();
+        self.ruler.set_visible(!notebook && !pdf && self.show_ruler.get());
         self.tabs.set_visible(tabs);
-        let side = notebook && self.show_pages.get();
+        let side = (notebook || pdf) && self.show_pages.get();
         // With the sidebar shown, the section tabs start where the page does,
         // and the space above the sidebar holds the Table of Contents tab.
-        self.toc_slot.set_visible(side);
+        self.toc_slot.set_visible(side && notebook);
         if side != self.sidebar.is_visible() {
             self.sidebar.set_visible(side);
             self.fit_sidebar(side);
@@ -4120,7 +4290,7 @@ impl App {
                 .lookup_action(name)
                 .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
             {
-                a.set_enabled(notebook);
+                a.set_enabled(notebook || pdf);
             }
         }
     }
@@ -4365,6 +4535,9 @@ impl App {
     /// The sidebar's menu at (x, y): new pages after the page there, or at
     /// the end of the section, and renaming the page or section there.
     fn sidebar_menu(self: &Rc<Self>, x: f64, y: f64) {
+        if !self.in_notebook() {
+            return;
+        }
         // The page tab or tree row under the pointer, if any.
         let mut hit = self.sidebar.pick(x, y, gtk::PickFlags::DEFAULT);
         let mut row: Option<(gtk::Button, String)> = None;
@@ -4652,6 +4825,9 @@ impl App {
         if self.busy.get().is_some() {
             return;
         }
+        if self.pdf().is_some() {
+            return self.pdf_run(if as_new { Cmd::SaveAs } else { Cmd::Save });
+        }
         let current = self.path.borrow().clone();
         let after = Rc::new(RefCell::new(after));
         let me = Rc::downgrade(self);
@@ -4679,6 +4855,27 @@ impl App {
         // typed under Save as, too, it is an export, and the document stays
         // what it was.
         let pdf = pdf || extension(&path) == "pdf";
+        // Asked for each copy: one that failed, or another one, says nothing
+        // about the next.
+        if self.vault.borrow().is_some() && self.partial.get() {
+            let (me, after) = (Rc::downgrade(self), RefCell::new(after));
+            dialogs::ask(
+                self.window.upcast_ref(),
+                "Save a copy of a part of this vault?",
+                Some("Some of its notes or folders couldn't be shown, as Wordpad++ said when it opened, so the copy won't have them. The vault itself stays as it is."),
+                &["Save", "Cancel"],
+                1,
+                move |r| {
+                    if let (Some(app), Some(0)) = (me.upgrade(), r) {
+                        app.save_agreed(path.clone(), pdf, after.take());
+                    }
+                },
+            );
+            return;
+        }
+        self.save_agreed(path, pdf, after)
+    }
+    fn save_agreed(self: &Rc<Self>, path: PathBuf, pdf: bool, after: Option<Action>) {
         if self.password.borrow().is_some() {
             // Never saved readable by mistake.
             let ext = extension(&path);
@@ -4733,6 +4930,25 @@ impl App {
         };
         if ext == "rtf" && self.editor.borrow().rtf_loses() {
             warn("Save as RTF?", "RTF saves the continuous editing view. Headers and nested table layout can be lost.");
+        } else if ext == "txt" && self.path.borrow().as_deref() == Some(path.as_path()) && self.text_loses_more() {
+            // It is a text file, but has something now that one can't have.
+            let me = Rc::downgrade(self);
+            let proceed = proceed.clone();
+            dialogs::ask(
+                self.window.upcast_ref(),
+                "Save text only?",
+                Some("This is a text file, which can't keep the pictures, tables, links or formatting in it now. Save a copy in another format to keep them."),
+                &["Text only", "Save a copy…", "Cancel"],
+                1,
+                move |r| {
+                    let Some(app) = me.upgrade() else { return };
+                    match r {
+                        Some(0) => proceed(),
+                        Some(1) => app.save_as(true, false, None, Some("docx".into())),
+                        _ => {}
+                    }
+                },
+            );
         } else if ext == "txt" && self.path.borrow().as_deref() != Some(path.as_path()) {
             // Saving a text file back to itself doesn't ask: it is text already.
             warn(
@@ -4746,6 +4962,9 @@ impl App {
     pub fn request(self: &Rc<Self>, action: Action) {
         if self.busy.get().is_some() {
             return;
+        }
+        if let Some(p) = self.pdf() {
+            return p.leave(action);
         }
         // With Auto save on, unsaved changes are kept without asking.
         if self.dirty() && self.autosave.enabled.get() {
@@ -4785,6 +5004,7 @@ impl App {
         self.version.borrow().is_none()
             && (self.password.borrow().is_none() || crypt::supports(&self.format_of(&path)))
             && !(self.format_of(&path) == "rtf" && self.editor.borrow().rtf_loses())
+            && !(self.format_of(&path) == "txt" && self.text_loses_more())
     }
     /// Writes the recovery copy and leaves it for the next start, then goes on.
     fn stash_changes(self: &Rc<Self>, action: Action) {
@@ -4829,7 +5049,7 @@ impl App {
             );
         }
     }
-    fn perform(self: &Rc<Self>, action: Action) {
+    pub fn perform(self: &Rc<Self>, action: Action) {
         match action {
             Action::New => self.install(None, Content::Plain(String::new()), None),
             Action::NewNotebook => {
@@ -4841,7 +5061,9 @@ impl App {
                 view.grab_focus();
             }
             Action::Open(path) => {
-                if !self.resume_draft(Some(&path)) {
+                if crate::pdf::is_pdf(&path) {
+                    super::pdf_view::open(self, path, None);
+                } else if !self.resume_draft(Some(&path)) {
                     self.launch(path, Task::Read(None), None, None);
                 }
             }
@@ -4915,6 +5137,8 @@ impl App {
                 "Could not change Auto save.",
                 Some(&err),
             );
+        } else if let Some(p) = self.pdf() {
+            p.view.borrow_mut().auto_save(on);
         } else if on && self.dirty() {
             self.schedule_draft()
         } else if !on {
@@ -5108,6 +5332,7 @@ impl App {
             self.recent.borrow_mut().remember(p);
         }
         self.reset_draft(path.as_deref());
+        self.text_only.take();
         self.path.replace(path);
     }
     pub fn resume_draft(self: &Rc<Self>, requested: Option<&Path>) -> bool {
@@ -5124,6 +5349,168 @@ impl App {
         }
     }
 
+    // ----- PDF ----------------------------------------------------------------
+
+    fn pdf(&self) -> Option<Rc<super::pdf_view::Pane>> {
+        self.pdf.borrow().clone()
+    }
+    fn pdf_run(&self, cmd: Cmd) {
+        if let Some(p) = self.pdf() {
+            p.run(cmd);
+        }
+    }
+    /// Shows a PDF in place of the document, with its pages in the side bar.
+    pub fn show_pdf(self: &Rc<Self>, path: &Path, pane: Rc<super::pdf_view::Pane>) {
+        // The document before is saved or kept by now.
+        self.install(None, Content::Plain(String::new()), None);
+        self.find_bar.set_reveal_child(false);
+        self.replace_tools.iter().for_each(|w| w.set_visible(false));
+        self.stage.set_child(Some(&pane.root));
+        pane.fill(&self.page_list);
+        self.pdf.replace(Some(pane.clone()));
+        self.apply_scroll();
+        self.ribbon.show_pdf(true);
+        self.remember(path);
+        self.show_bars();
+        pane.refresh();
+        pane.focus();
+    }
+    pub fn remember(&self, path: &Path) {
+        self.recent.borrow_mut().remember(path);
+    }
+    fn close_pdf(&self) {
+        if self.pdf.take().is_none() {
+            return;
+        }
+        self.stage.set_child(Some(&self.holder));
+        self.replace_tools.iter().for_each(|w| w.set_visible(true));
+        self.find_bar.set_reveal_child(false);
+        while let Some(c) = self.page_list.first_child() {
+            self.page_list.remove(&c);
+        }
+        self.ribbon.show_pdf(false);
+        ribbon::Ribbon::set_swatch(&self.ribbon.ink, self.ink.get().or(Some(0)));
+        ribbon::Ribbon::set_swatch(&self.ribbon.marker.borrow(), self.marker.get());
+        self.preview_button.set_visible(true);
+        self.show_bars();
+    }
+    /// Shows the find bar, or says what is typed in it.
+    pub fn sought(&self, open: bool) -> Option<String> {
+        if open || self.search.text().is_empty() {
+            self.find_bar.set_reveal_child(true);
+            self.search.grab_focus();
+            self.update_ribbon();
+            return None;
+        }
+        Some(self.search.text().into())
+    }
+    fn update_pdf(&self, v: &View) {
+        let failed = if v.failed() { "  ·  Auto save failed" } else { "" };
+        let title = format!("{}{}{failed}  —  Wordpad++", if v.dirty() { "*" } else { "" }, v.name());
+        self.title.set_text(&title);
+        self.window.set_title(Some(&title));
+        self.line_label.set_text(&v.place_name());
+        self.stats.set_text(if v.searching() { "Searching…" } else { "" });
+        self.zoom_label.set_text(&format!("{}%", v.percent()));
+        self.preview_button.set_visible(false);
+        self.update_status();
+        self.pdf_ribbon(v);
+    }
+    /// Does what a tool of the ribbon is for a PDF.
+    fn pdf_tool(self: &Rc<Self>, p: &Rc<super::pdf_view::Pane>, id: &'static str, w: &gtk::Widget) {
+        let Some(slot) = RIBBON.iter().find(|s| s.0 == id) else { return };
+        p.close_flyout();
+        let v = p.view.borrow();
+        let (on, selected) = (v.is_on(slot.1), v.can(Cmd::Copy));
+        drop(v);
+        match id {
+            "font" | "size" => drop(menus::popup(w, self.menu_rows(id), None, false)),
+            "color" => self.palette(menus::Colors::Text, w),
+            // The color that is chosen marks what is selected.
+            "mark" if selected => self.palette(menus::Colors::Highlight, w),
+            "find" if self.find_bar.reveals_child() => drop(WidgetExt::activate_action(&self.window, "win.find-close", None)),
+            _ => {
+                p.run(slot.1);
+                if !matches!(id, "find" | "replace") {
+                    p.focus();
+                }
+                match id {
+                    "mark" if !on => self.palette(menus::Colors::Highlight, w),
+                    "draw" if !on => self.palette(menus::Colors::Pen, w),
+                    _ => {}
+                }
+            }
+        }
+    }
+    /// Shows in the ribbon what can be done now, and what is on.
+    fn pdf_ribbon(&self, v: &View) {
+        let r = &self.ribbon;
+        for (id, b) in &r.tools {
+            let slot = RIBBON.iter().find(|s| s.0 == *id);
+            b.set_sensitive(slot.is_some_and(|s| v.can(s.1)));
+            r.set_active(id, match *id {
+                "find" => self.find_bar.reveals_child(),
+                "font" | "size" | "color" => false,
+                _ => slot.is_some_and(|s| v.is_on(s.1)),
+            });
+        }
+        let ((color, highlighter, _), (face, size)) = (v.colors(), v.letters_look());
+        ribbon::Ribbon::set_swatch(&r.ink, Some(color));
+        ribbon::Ribbon::set_swatch(&r.marker.borrow(), Some(highlighter));
+        r.font.set_text(face);
+        r.size.set_text(&size.to_string());
+        for (name, on) in [("undo", v.can(Cmd::Undo)), ("redo", v.can(Cmd::Redo))] {
+            if let Some(a) = self.window.lookup_action(name).and_then(|a| a.downcast::<gio::SimpleAction>().ok()) {
+                a.set_enabled(on);
+            }
+        }
+    }
+    /// What the window's commands and keys do while a PDF is open. False for
+    /// those that are the same for every document.
+    fn pdf_action(&self, name: &str, v: Option<&glib::Variant>) -> bool {
+        let Some(p) = self.pdf() else { return false };
+        let text = v.and_then(|v| v.str());
+        let cmd = match name {
+            "new" | "open" | "close" | "about" | "file-menu" | "view-menu" | "sync" | "autosave" | "status-bar" | "scrollbar" | "ribbon" | "sidebar" | "dark" | "find-close" | "encryption" => return false,
+            "save" => Cmd::Save,
+            "save-as" => Cmd::SaveAs,
+            "print" => Cmd::Print,
+            "undo" | "redo" => {
+                // What is typed in goes back by itself.
+                if p.typed(name) {
+                    return true;
+                }
+                if name == "undo" { Cmd::Undo } else { Cmd::Redo }
+            }
+            "copy" => Cmd::Copy,
+            "select-all" => Cmd::SelectAll,
+            "find" => Cmd::Find,
+            "find-next" => Cmd::FindNext,
+            "bold" => Cmd::Bold,
+            "italic" => Cmd::Italic,
+            "underline" => Cmd::Underline,
+            "strike" => Cmd::Strike,
+            "zoom-in" => Cmd::Larger,
+            "zoom-out" => Cmd::Smaller,
+            "zoom-reset" => Cmd::FitWidth,
+            "draw" | "font-dialog" => Cmd::Use(Tool::Draw),
+            "replace" => Cmd::Use(Tool::Highlight),
+            "align" if text == Some("center") => Cmd::Use(Tool::EditText),
+            "tag" | "spacing" => match (v.and_then(|v| v.get::<i32>()), text) {
+                (Some(0), _) | (_, Some("1.0")) => Cmd::ActualSize,
+                (Some(1), _) | (_, Some("2.0")) => Cmd::FitWidth,
+                _ => return true,
+            },
+            "page-next" | "page-previous" => {
+                p.step(name == "page-next");
+                return true;
+            }
+            _ => return true,
+        };
+        p.run(cmd);
+        true
+    }
+
     // ----- commands ---------------------------------------------------------
 
     fn preview(self: &Rc<Self>) {
@@ -5138,6 +5525,9 @@ impl App {
         }
     }
     fn print(self: &Rc<Self>) {
+        if self.pdf().is_some() {
+            return self.pdf_run(Cmd::Print);
+        }
         let doc = self.editor.borrow().document();
         let me = Rc::downgrade(self);
         if let Err(e) = preview::print(
@@ -5372,7 +5762,7 @@ thread_local! {
 }
 /// Shows a file chooser, which goes once it has its answer.
 #[allow(deprecated)]
-fn show_chooser(d: gtk::FileChooserNative, answer: impl Fn(&gtk::FileChooserNative, gtk::ResponseType) + 'static) {
+pub fn show_chooser(d: gtk::FileChooserNative, answer: impl Fn(&gtk::FileChooserNative, gtk::ResponseType) + 'static) {
     d.connect_response(move |d, r| {
         answer(d, r);
         d.destroy();
@@ -5435,6 +5825,11 @@ pub fn open_window(application: &gtk::Application, file: Option<PathBuf>) -> Rc<
         }
     });
     match file {
+        // It can have a question, which needs the window to be there.
+        Some(path) if crate::pdf::is_pdf(&path) => {
+            let app = app.clone();
+            glib::idle_add_local_once(move || app.perform(Action::Open(path)));
+        }
         Some(path) => app.perform(Action::Open(path)),
         None => {
             app.resume_draft(None);

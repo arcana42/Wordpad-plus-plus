@@ -1,0 +1,14 @@
+[Desktop Entry]
+# The same program for PDF files, with the orange quill. It
+# isn't in the menu, as WordpadPlusPlus.desktop is there.
+Type=Application
+Name=Wordpad++
+GenericName=PDF Editor
+Comment=Read, fill in and change PDF files
+Exec=wordpad-plus-plus %f
+Icon=wordpad-plus-plus-pdf
+Terminal=false
+NoDisplay=true
+StartupNotify=true
+Categories=Office;Viewer;GTK;
+MimeType=application/pdf;

@@ -16,13 +16,14 @@
       <li>Edits Word (.docx), OpenDocument (.odt), RTF and text documents</li>
       <li>Opens and saves OneNote notebooks (.one, .onetoc2 and .onepkg)</li>
       <li>Opens and saves the Markdown notes of Obsidian vaults</li>
-      <li>Exports PDF, and protects documents and notebooks with a password</li>
+      <li>Reads PDF files, fills in their forms, changes their text and pages, and exports PDF</li>
+      <li>Protects documents and notebooks with a password</li>
       <li>Keeps a folder the same on your computers and phones through Syncthing, a separate program</li>
     </ul>
   </description>
   <launchable type="desktop-id">WordpadPlusPlus.desktop</launchable>
   <icon type="stock">io.github.arcana42.WordpadPlusPlus</icon>
-  <icon type="remote" width="512" height="512">https://raw.githubusercontent.com/arcana42/Wordpad-plus-plus/main/icons/Writer-Blue-Quill.png</icon>
+  <icon type="remote" width="256" height="256">https://raw.githubusercontent.com/arcana42/Wordpad-plus-plus/main/icons/Writer-Indigo-Quill.png</icon>
   <url type="homepage">https://github.com/arcana42/Wordpad-plus-plus</url>
   <url type="bugtracker">https://github.com/arcana42/Wordpad-plus-plus/issues</url>
   <url type="vcs-browser">https://github.com/arcana42/Wordpad-plus-plus</url>

@@ -118,7 +118,7 @@ pub fn chosen(password: &str, again: &str) -> Result<Password> {
 /// What the Encryption window says below its fields.
 pub const FORGET: &str = "Keep the password somewhere safe. Without it, no one can open the document, not even you.";
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
     getrandom::fill(&mut b).map_err(|_| "The system could not provide random numbers for encryption.")?;
     Ok(b)
@@ -461,7 +461,7 @@ fn odf_unlock(data: &[u8], password: &Password) -> Result<Vec<u8>> {
     // One entry at a time: put together a package without encryption.
     let mut keys: Vec<(Vec<u8>, u32, Zeroizing<Vec<u8>>)> = vec![];
     let mut out = ZipWriter::new(Cursor::new(vec![]));
-    let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = zip.file_names().flatten().map(|n| n.into_owned()).collect();
     let mut total = 0;
     let mut opened = false;
     // The type goes first, uncompressed.
@@ -666,6 +666,10 @@ impl Agile {
             verifier: (bytes(pass, "encryptedVerifierHashInput")?, bytes(pass, "encryptedVerifierHashValue")?),
             key: bytes(pass, "encryptedKeyValue")?,
         };
+        // Room is made for keys of this size before anything is checked.
+        if ![a.key_bits, a.p_key_bits].iter().all(|bits| matches!(bits, 128 | 192 | 256)) {
+            return Err(UNKNOWN.into());
+        }
         let whole = |b: &[u8]| b.len() % 16 == 0;
         if a.p_salt.len() < 16 || a.rounds > MAX_ROUNDS || !whole(&a.verifier.0) || !whole(&a.verifier.1) || !whole(&a.key) || !whole(&a.hmac.0) || !whole(&a.hmac.1) {
             return Err(DAMAGED.into());
@@ -703,6 +707,18 @@ fn stream(f: &mut cfb::CompoundFile<Cursor<&[u8]>>, name: &str) -> Result<Vec<u8
     let mut out = vec![];
     f.open_stream(name).and_then(|s| s.take(MAX + 1).read_to_end(&mut out)).map_err(|_| DAMAGED)?;
     Ok(out)
+}
+/// Told after opening a document that `unchecked` is about.
+pub const UNCHECKED: &str = "This encrypted document has no integrity check, so Wordpad++ can't tell whether someone changed it. If you didn't expect that, ask whoever sent it. Saving it adds the check.";
+/// Whether an encrypted Office document lacks the part that shows it wasn't
+/// changed. Anyone can take that out without the password.
+pub fn unchecked(path: &std::path::Path) -> bool {
+    let info = || -> Option<Vec<u8>> {
+        let mut info = vec![];
+        cfb::open(path).ok()?.open_stream("/EncryptionInfo").ok()?.take(1 << 20).read_to_end(&mut info).ok()?;
+        Some(info)
+    };
+    info().is_some_and(|i| i.starts_with(&[4, 0, 4, 0]) && Agile::parse(&String::from_utf8_lossy(i.get(8..).unwrap_or_default())).is_ok_and(|a| a.hmac.0.is_empty()))
 }
 fn office_unlock(data: &[u8], password: &Password) -> Result<Vec<u8>> {
     let mut file = cfb::CompoundFile::open(Cursor::new(data)).map_err(|_| DAMAGED)?;
@@ -1267,5 +1283,176 @@ impl Pdf {
         body.resize(data.len() + pad, pad as u8);
         self.aes.cbc_encrypt(&iv, &mut body);
         Ok([&iv[..], &body].concat())
+    }
+}
+
+/// Encrypts and decrypts the parts of an existing PDF, in the way it has.
+#[derive(Clone)]
+pub struct PdfKey {
+    key: Zeroizing<Vec<u8>>,
+    streams: PdfWay,
+    strings: PdfWay,
+    /// What its author allows, unless it was opened with the owner's password.
+    pub rights: Option<i64>,
+    /// Whether what the file says about itself is encrypted too.
+    pub metadata: bool,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum PdfWay {
+    Plain,
+    Rc4,
+    Aes128,
+    Aes256,
+}
+fn md5(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let mut hash = <md5::Md5 as md5::Digest>::new();
+    parts.iter().for_each(|p| md5::Digest::update(&mut hash, p));
+    Zeroizing::new(md5::Digest::finalize(hash).to_vec())
+}
+fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, j as usize);
+    }
+    let (mut i, mut j) = (0u8, 0u8);
+    data.iter()
+        .map(|b| {
+            i = i.wrapping_add(1);
+            j = j.wrapping_add(s[i as usize]);
+            s.swap(i as usize, j as usize);
+            b ^ s[s[i as usize].wrapping_add(s[j as usize]) as usize]
+        })
+        .collect()
+}
+/// What a short password is filled up with.
+const PDF_PAD: [u8; 32] = [
+    0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe,
+    0x64, 0x53, 0x69, 0x7a,
+];
+impl PdfKey {
+    /// Opens a PDF with its /Encrypt dictionary and the first part of its /ID.
+    /// Many files need no password, just to be read.
+    pub fn open(how: &crate::pdf::object::Dict, id: &[u8], password: Option<&Password>) -> Result<Self> {
+        let int = |key: &str| how.get(key).int();
+        let (v, r) = (int("V").unwrap_or(0), int("R").unwrap_or(0));
+        if how.get("Filter").as_name() != "Standard" || !matches!((v, r), (1 | 2, 2 | 3) | (4, 4) | (5, 5 | 6)) {
+            return Err(UNKNOWN.into());
+        }
+        let way = |key: &str| {
+            Ok(match v {
+                1 | 2 => PdfWay::Rc4,
+                _ => match (how.get(key).as_name(), how.get("CF").dict().get(how.get(key).as_name()).dict().get("CFM").as_name()) {
+                    ("Identity" | "", _) => PdfWay::Plain,
+                    (_, "V2") => PdfWay::Rc4,
+                    (_, "AESV2") => PdfWay::Aes128,
+                    (_, "AESV3") if v == 5 => PdfWay::Aes256,
+                    _ => return Err(UNKNOWN.to_owned()),
+                },
+            })
+        };
+        let (streams, strings) = (way("StmF")?, way("StrF")?);
+        let given = password.map_or("", Password::text);
+        let mut key = None;
+        for text in [given, ""] {
+            key = key.or_else(|| if v == 5 { Self::newer(how, r, text) } else { Self::older(how, v, r, id, text) });
+        }
+        match key {
+            Some((key, owner)) => Ok(Self { key, streams, strings, rights: int("P").filter(|_| !owner), metadata: *how.get("EncryptMetadata") != crate::pdf::object::Obj::Bool(false) }),
+            None => Err(if password.is_some() { WRONG } else { LOCKED }.into()),
+        }
+    }
+    /// Algorithms 2, 6 and 7 of ISO 32000-1.
+    fn older(how: &crate::pdf::object::Dict, v: i64, r: i64, id: &[u8], text: &str) -> Option<(Zeroizing<Vec<u8>>, bool)> {
+        let size = if v == 1 { 5 } else { (how.get("Length").int().unwrap_or(if v == 4 { 128 } else { 40 }).clamp(40, 128) / 8) as usize };
+        let (o, u) = (how.get("O").bytes().get(..32)?, how.get("U").bytes().get(..16)?);
+        let pad = |p: &[u8]| -> Zeroizing<Vec<u8>> { Zeroizing::new(p.iter().chain(&PDF_PAD).take(32).copied().collect()) };
+        let latin: Zeroizing<Vec<u8>> = Zeroizing::new(text.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect());
+        let again = |mut hash: Zeroizing<Vec<u8>>| {
+            if r > 2 {
+                for _ in 0..50 {
+                    hash = md5(&[&hash[..size]]);
+                }
+            }
+            hash.truncate(size);
+            hash
+        };
+        let xor = |key: &[u8], n: u8| key.iter().map(|b| b ^ n).collect::<Vec<u8>>();
+        let try_user = |padded: &[u8]| {
+            let rights = (how.get("P").int().unwrap_or(0) as i32).to_le_bytes();
+            let open = r > 3 && *how.get("EncryptMetadata") == crate::pdf::object::Obj::Bool(false);
+            let key = again(md5(&[padded, o, &rights, id, if open { &[0xff; 4] } else { &[] }]));
+            let check = if r == 2 {
+                rc4(&key, &PDF_PAD)
+            } else {
+                (1..20).fold(rc4(&key, &md5(&[&PDF_PAD, id])), |d, n| rc4(&xor(&key, n), &d))
+            };
+            same(check.get(..16)?, u).then_some(key)
+        };
+        // With the owner's password, the user's can be read.
+        let key = again(md5(&[&pad(&latin)]));
+        let user = if r == 2 { rc4(&key, o) } else { (0..20).rev().fold(o.to_vec(), |d, n| rc4(&xor(&key, n), &d)) };
+        try_user(&user).map(|k| (k, true)).or_else(|| Some((try_user(&pad(&latin))?, false)))
+    }
+    /// Algorithm 2.A of ISO 32000-2.
+    fn newer(how: &crate::pdf::object::Dict, r: i64, text: &str) -> Option<(Zeroizing<Vec<u8>>, bool)> {
+        let text = &text.as_bytes()[..text.len().min(127)];
+        let (o, u) = (how.get("O").bytes().get(..48)?, how.get("U").bytes().get(..48)?);
+        let hash = |salt: &[u8], user: &[u8]| if r == 5 { Zeroizing::new(Hash::Sha256.of(&[text, salt, user]).try_into().unwrap()) } else { pdf_hash(text, salt, user) };
+        for (check, sealed, user) in [(o, "OE", u), (u, "UE", &[][..])] {
+            if same(&hash(&check[32..40], user)[..], &check[..32]) {
+                let mut key = Zeroizing::new(how.get(sealed).bytes().get(..32)?.to_vec());
+                Aes::new(&*hash(&check[40..48], user)).ok()?.cbc_decrypt(&[0; 16], &mut key);
+                return Some((key, sealed == "OE"));
+            }
+        }
+        None
+    }
+    /// The key for one object.
+    fn of(&self, (n, gen): (u32, u16), way: PdfWay) -> Zeroizing<Vec<u8>> {
+        if way == PdfWay::Aes256 {
+            return self.key.clone();
+        }
+        let salt: &[u8] = if way == PdfWay::Aes128 { b"sAlT" } else { b"" };
+        let mut key = md5(&[&self.key, &n.to_le_bytes()[..3], &gen.to_le_bytes(), salt]);
+        key.truncate((self.key.len() + 5).min(16));
+        key
+    }
+    pub fn decrypt(&self, id: (u32, u16), data: &[u8], string: bool) -> Vec<u8> {
+        let way = if string { self.strings } else { self.streams };
+        match way {
+            PdfWay::Plain => data.to_vec(),
+            PdfWay::Rc4 => rc4(&self.of(id, way), data),
+            _ => {
+                let Some((iv, body)) = data.split_at_checked(16) else { return vec![] };
+                let mut body = body[..body.len() / 16 * 16].to_vec();
+                if let Ok(aes) = Aes::new(&self.of(id, way)) {
+                    aes.cbc_decrypt(iv, &mut body);
+                }
+                let pad = body.last().map_or(0, |p| *p as usize);
+                if (1..=16).contains(&pad) {
+                    body.truncate(body.len() - pad);
+                }
+                body
+            }
+        }
+    }
+    pub fn encrypt(&self, id: (u32, u16), data: &[u8], string: bool) -> Vec<u8> {
+        let way = if string { self.strings } else { self.streams };
+        match way {
+            PdfWay::Plain | PdfWay::Rc4 => self.decrypt(id, data, string),
+            _ => {
+                // Without random numbers nothing could be saved safely.
+                let iv: [u8; 16] = random().expect("random numbers");
+                let mut body = data.to_vec();
+                let pad = 16 - data.len() % 16;
+                body.resize(data.len() + pad, pad as u8);
+                if let Ok(aes) = Aes::new(&self.of(id, way)) {
+                    aes.cbc_encrypt(&iv, &mut body);
+                }
+                [&iv[..], &body].concat()
+            }
+        }
     }
 }

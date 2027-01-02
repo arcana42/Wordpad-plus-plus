@@ -825,6 +825,11 @@ impl Reader<'_> {
         skip
     }
     fn push_char(&mut self, c: char) {
+        // No editor or format takes these: GTK would refuse the whole text
+        // around one, and show an empty page.
+        if c < ' ' && !matches!(c, '\t' | '\n' | '\r' | '\u{b}') {
+            return;
+        }
         match self.state.dest {
             Dest::Text | Dest::FieldResult => {}
             Dest::FontTable | Dest::FontName => {

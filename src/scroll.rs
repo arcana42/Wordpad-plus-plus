@@ -71,8 +71,14 @@ impl App {
         if self.touch_screen { 48 } else { 18 }
     }
     pub(super) fn track_visible(&self) -> bool {
-        self.scrollbar.get() || self.track_hover.get() || self.drag.get().is_some()
-            || self.touch_track.get().is_some()
+        self.scrollbar.get() || self.track_hover.get() || self.drag.get().is_some() || self.touch_track.get().is_some()
+    }
+    /// The pages of a PDF are a window of their own, over the track.
+    pub(super) unsafe fn redraw_track(&self) {
+        self.redraw();
+        if let Some(p) = self.pdf() {
+            InvalidateRect(p.pages, null(), 0);
+        }
     }
     /// Takes what a finger does on the track; false for anything else.
     pub(super) unsafe fn track_pointer(&self, msg: u32, w: usize, l: isize) -> bool {
@@ -107,7 +113,7 @@ impl App {
             }
             let grab = if t.part(pt.y) == Part::Thumb { pt.y - t.thumb } else { t.size / 2 };
             self.touch_track.set(Some(Contact { id, y: pt.y, grab, moved: false }));
-            self.redraw();
+            self.redraw_track();
             return true;
         }
         let Some(mut c) = self.touch_track.get().filter(|c| c.id == id) else {
@@ -115,7 +121,7 @@ impl App {
         };
         if cancel || self.job.borrow().is_some() {
             self.touch_track.set(None);
-            self.redraw();
+            self.redraw_track();
             return true;
         }
         c.moved |= (pt.y - c.y).abs() >= self.px(6);
@@ -126,10 +132,15 @@ impl App {
         } else if msg == WM_POINTERUP && self.on_track(pt) {
             self.scroll_step(t.part(c.y));
         }
-        self.redraw();
+        self.redraw_track();
         true
     }
     unsafe fn track(&self) -> Track {
+        if let Some(p) = self.pdf() {
+            let (top, height) = self.track_bounds();
+            let (all, room, at) = p.reach();
+            return Track::new(top, height, self.px(16), all, room, at);
+        }
         let e = self.edit.get();
         let mut r = zeroed();
         GetClientRect(e.0, &mut r);
@@ -154,6 +165,16 @@ impl App {
         (t.thumb * 96 / self.dpi, t.size * 96 / self.dpi, t.range > 0)
     }
     unsafe fn scroll_step(&self, part: Part) {
+        if let Some(p) = self.pdf() {
+            let (_, room, at) = p.reach();
+            return p.scroll_to(at + match part {
+                Part::Up => -self.px(48),
+                Part::Down => self.px(48),
+                Part::PageUp => -room * 9 / 10,
+                Part::PageDown => room * 9 / 10,
+                Part::Thumb => 0,
+            });
+        }
         let e = self.edit.get();
         match part {
             Part::Up | Part::Down => {
@@ -177,6 +198,9 @@ impl App {
         if travel <= 0 {
             return;
         }
+        if let Some(p) = self.pdf() {
+            return p.scroll_to((offset.clamp(0, travel) as i64 * range as i64 / travel as i64) as i32);
+        }
         let e = self.edit.get();
         // Let Rich Edit include any partial final line when dragging to the end.
         if offset >= travel {
@@ -192,6 +216,11 @@ impl App {
             SCROLL_HERE => {
                 let t = self.track();
                 self.scroll_to(y - t.top - t.size / 2, t.bottom - t.top - t.size, t.range);
+            }
+            SCROLL_TOP | SCROLL_BOTTOM if self.pdf().is_some() => {
+                if let Some(p) = self.pdf() {
+                    p.scroll_to(if id == SCROLL_TOP { 0 } else { i32::MAX });
+                }
             }
             SCROLL_TOP | SCROLL_BOTTOM => {
                 self.edit.get().msg(
@@ -221,7 +250,7 @@ impl App {
             return true;
         }
         SetCapture(self.hwnd);
-        self.redraw();
+        self.redraw_track();
         self.drag.set(Some(Drag {
             part,
             grab: pt.y - track.thumb,
@@ -254,7 +283,7 @@ impl App {
     }
     pub unsafe fn end_scroll(&self) {
         self.drag.set(None);
-        self.redraw();
+        self.redraw_track();
         KillTimer(self.hwnd, REPEAT);
         if GetCapture() == self.hwnd {
             ReleaseCapture();

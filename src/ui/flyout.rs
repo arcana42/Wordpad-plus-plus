@@ -64,9 +64,12 @@ impl<'a> Menu<'a> {
         let (w, h) = app.dimensions();
         let (width, height) = match id {
             COLOR => (264, 313),
-            MARK => (204, 220),
-            DRAW => (204, 186),
+            MARK if app.pdf().is_none() => (204, 220),
+            // The widths of the pen are below its colors.
+            DRAW if app.pdf().is_some() => (204, 186 + 3 * 32 + 8),
+            MARK | DRAW => (204, 186),
             // A notebook adds View, Sidebar.
+            VIEW if app.pdf().is_some() => (206, 20 + 36 * 8),
             VIEW => {
                 let step = if h < 495 { 30 } else { 36 };
                 (206, 20 + step * if app.in_notebook() { 13 } else { 12 })
@@ -163,7 +166,7 @@ impl<'a> Menu<'a> {
                 icon,
                 label,
                 "",
-                (id == AUTO_SAVE && self.app.autosave.enabled.get()) || (id == ENCRYPT && self.app.password.borrow().is_some()) || (id == SYNC && syncs),
+                (id == AUTO_SAVE && self.app.autosave.enabled.get()) || (id == ENCRYPT && self.app.pdf().map_or(self.app.password.borrow().is_some(), |p| p.view.borrow().locked())) || (id == SYNC && syncs),
             );
             if id == SYNC {
                 let item = self.items.last_mut().unwrap();
@@ -201,6 +204,10 @@ impl<'a> Menu<'a> {
                     (Choice::Command(NEW), "Document", ""),
                     (Choice::Command(NEW_NOTEBOOK), "Notebook", "OneNote"),
                 ]
+            } else if self.pane == AS && self.app.pdf().is_some() {
+                &[(Choice::Command(AS), "PDF document", "PDF")]
+            } else if self.pane == PRINT && self.app.pdf().is_some() {
+                &[(Choice::Command(PRINT), "Print…", "")]
             } else if self.pane == AS {
                 &[
                     (Choice::SaveAs(1), "Word document", "DOCX"),
@@ -303,7 +310,9 @@ impl<'a> Menu<'a> {
         if let Some(h) = &self.history {
             listed = h.versions.iter().map(crate::history::page_row).collect();
         }
-        self.empty = if self.app.vault.borrow().is_some() {
+        self.empty = if self.app.pdf().is_some() {
+            Some("PDF files have no version history: it would keep what you delete.")
+        } else if self.app.vault.borrow().is_some() {
             Some("Vaults have no version history.")
         } else if path.is_none() && notebook {
             Some("Save the notebook to start its pages' version history.")
@@ -349,7 +358,23 @@ impl<'a> Menu<'a> {
     }
     fn view(&mut self) {
         let app = self.app;
-        let zoom = format!("{}%", app.zoom.get());
+        let zoom = format!("{}%", app.shown_zoom());
+        if app.pdf().is_some() {
+            for (n, (id, icon, label, detail, on)) in [
+                (PLUS, "\u{e8a3}", "Zoom in", "", false),
+                (MINUS, "\u{e71f}", "Zoom out", "", false),
+                (RESET, "\u{e9a6}", "Fit width", zoom.as_str(), false),
+                (SHOW_SIDEBAR, "\u{e90c}", "Sidebar", "", app.show_pages.get()),
+                (STATUS, "\u{e9e9}", "Status bar", "", app.status.get()),
+                (SHOW_SCROLL, "\u{e8cb}", "Scroll bar", "", app.scrollbar.get()),
+                (FOLD, "\u{e8a0}", "Ribbon", "", !app.folded.get()),
+                (DARK, "\u{e708}", "Dark mode", "", app.dark.get()),
+            ].into_iter().enumerate() {
+                self.row(Box2(6, 7 + n as i32 * 36 + if n > 2 { 4 } else { 0 }, 194, 35), Choice::Command(id), icon, label, detail, on);
+            }
+            self.lines.push(Box2(15, 116, 175, 1));
+            return;
+        }
         // In a notebook, Sidebar follows Tabs, and the rows below move down.
         let extra = app.in_notebook() as i32;
         let step = (self.bounds.3 - 20) / (12 + extra);
@@ -464,7 +489,10 @@ impl<'a> Menu<'a> {
         // The pen colors for drawing are the highlighter's.
         let pen = self.id == DRAW;
         let mark = self.id == MARK || pen;
-        let current = if pen {
+        let pdf = self.app.pdf().map(|p| p.view.borrow().colors());
+        let current = if let Some((text, marker, ink)) = pdf {
+            Some(if pen { ink } else if mark { marker } else { text })
+        } else if pen {
             Some(self.app.pen.get())
         } else if mark {
             self.app.marker.get()
@@ -477,14 +505,16 @@ impl<'a> Menu<'a> {
         } else if mark {
             self.headings
                 .push((Box2(13, 3, 178, 29), "Text highlight color"));
-            self.row(
-                Box2(6, 145, w - 12, 32),
-                Choice::Command(CLEAR_MARK),
-                "\u{e711}",
-                "No color",
-                "",
-                current.is_none(),
-            );
+            if pdf.is_none() {
+                self.row(
+                    Box2(6, 145, w - 12, 32),
+                    Choice::Command(CLEAR_MARK),
+                    "\u{e711}",
+                    "No color",
+                    "",
+                    current.is_none(),
+                );
+            }
         } else {
             self.row(
                 Box2(6, 5, w - 12, 33),
@@ -517,6 +547,12 @@ impl<'a> Menu<'a> {
         } else {
             grid(self, &THEME, 10, 66, 24);
             grid(self, &STANDARD, 10, 238, 24);
+        }
+        if let Some(pens) = self.app.pdf_pens().filter(|_| pen) {
+            self.lines.push(Box2(12, 147, w - 24, 1));
+            for (i, (id, name, width, on)) in pens.into_iter().enumerate() {
+                self.row(Box2(6, 151 + i as i32 * 32, w - 12, 32), Choice::Command(id), "", name, &format!("{width} pt"), on);
+            }
         }
         self.lines.push(Box2(12, h - 41, w - 24, 1));
         self.row(
@@ -830,7 +866,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
 
 unsafe fn choose(menu: &Menu) -> Option<Choice> {
     let app = menu.app;
-    let restore = app.typing_editor().0;
+    let restore = app.page_window();
     let class = WNDCLASSW {
         lpfnWndProc: Some(proc),
         hInstance: GetModuleHandleW(null()),
@@ -905,7 +941,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
             break;
         }
         if pen && msg.message == WM_CHAR && msg.wParam >= 32 {
-            PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
+            PostMessageW(app.page_window(), msg.message, msg.wParam, msg.lParam);
             break;
         }
         if msg.message == WM_TIMER && msg.hwnd == hwnd {
@@ -971,13 +1007,13 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
         if msg.message == WM_KEYDOWN {
             let key = msg.wParam as u16;
             if GetKeyState(VK_CONTROL as i32) < 0 {
-                PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
+                PostMessageW(app.page_window(), msg.message, msg.wParam, msg.lParam);
                 break;
             }
             // The pen is already out: typing puts both away.
             let text = matches!(key, VK_BACK | VK_DELETE | 48..=90 | 96..=111 | 186..=226);
             if pen && (text || !picking && matches!(key, VK_SPACE | VK_RETURN)) {
-                PostMessageW(app.edit.get().0, msg.message, msg.wParam, msg.lParam);
+                PostMessageW(app.page_window(), msg.message, msg.wParam, msg.lParam);
                 break;
             }
             match key {
@@ -1046,7 +1082,7 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
     }
     if IsWindow(app.hwnd) != 0 {
         if GetActiveWindow() == app.hwnd {
-            SetFocus(if IsWindow(restore) != 0 { restore } else { app.edit.get().0 });
+            SetFocus(if IsWindow(restore) != 0 { restore } else { app.page_window() });
         }
         InvalidateRect(app.edit.get().0, null(), 0);
     }
@@ -1054,6 +1090,9 @@ unsafe fn choose(menu: &Menu) -> Option<Choice> {
 }
 impl App {
     pub(crate) unsafe fn set_color(&self, mark: bool, value: Option<u32>) {
+        if self.pdf_color(if mark { MARK } else { COLOR }, value.unwrap_or(0)) {
+            return;
+        }
         let editor = self.typing_editor();
         if mark {
             self.marker.set(value)
@@ -1138,11 +1177,18 @@ impl App {
                 }
             }
             Some(Choice::Versions(_) | Choice::Page(_) | Choice::Refresh) => {}
-            Some(Choice::Color(value)) if id == DRAW => self.draw_with(value),
+            Some(Choice::Color(value)) if id == DRAW => {
+                if !self.pdf_color(DRAW, value) {
+                    self.draw_with(value);
+                }
+            }
             Some(Choice::Color(value)) => self.set_color(id == MARK, Some(value)),
             Some(Choice::Custom) if id == DRAW => {
-                if let Some(value) = self.edit.get().choose_color(self.hwnd, self.pen.get()) {
-                    self.draw_with(value);
+                let now = self.pdf().map_or(self.pen.get(), |p| p.view.borrow().colors().2);
+                if let Some(value) = self.edit.get().choose_color(self.hwnd, now) {
+                    if !self.pdf_color(DRAW, value) {
+                        self.draw_with(value);
+                    }
                 }
             }
             Some(Choice::Custom) => {

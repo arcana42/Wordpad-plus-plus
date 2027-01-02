@@ -21,7 +21,7 @@ def guid(key):
 product = guid("Product-x64-" + V + "-" + hashlib.sha256(exe.read_bytes()).hexdigest())
 upgrade = guid("Upgrade-x64")
 site = "https://github.com/arcana42/Wordpad-plus-plus"
-icon = root/"icons"/"Writer-Blue-Quill.ico"
+icon = root/"icons"/"Writer-Indigo-Quill.ico"
 lic = root/"LICENSE"
 api = WinDLL("msi")
 def call(name, *args):
@@ -81,7 +81,7 @@ def build():
         ("UserPrograms","LocalAppDataFolder","Programs"),("INSTALLDIR","UserPrograms","WORDPADP|Wordpad++"),
         ("ProgramMenuFolder","TARGETDIR","."),("DesktopFolder","TARGETDIR",".")])
     features = {"Core":"Wordpad++","Start":"Start menu shortcut","Desktop":"Desktop shortcut",
-                "Documents":"Documents","Notes":"OneNote notebooks and Markdown notes"}
+                "Documents":"Documents","Notes":"OneNote notebooks and Markdown notes","Pdf":"PDF files"}
     table("Feature","Feature Feature_Parent Title Description Display Level Directory_ Attributes",
           "s38 S38 L64 L255 I2 i2 S72 i2","Feature",
           [(k,"",v,"",i+1,1 if k=="Core" else 2,"",0) for i,(k,v) in enumerate(features.items())])
@@ -109,10 +109,12 @@ def build():
     # These open in Wordpad++, also when Word, OneNote or LibreOffice has them
     # for everyone. A choice made in Windows itself wins, which only the user
     # can change: Setup tells about those at the end.
+    # The icons in the program: 0 indigo, its own; 1 blue; 2 orange; 3 purple.
     for feature, extensions, idx, kind, label in [
-        ("Documents",[".docx",".rtf",".odt"],0,"Document","Wordpad++ Document"),
+        ("Documents",[".docx",".rtf",".odt"],1,"Document","Wordpad++ Document"),
         ("Notes",[".one",".onepkg",".onetoc2"],3,"Note","Wordpad++ OneNote notebook"),
-        ("Notes",[".md"],3,"Markdown","Wordpad++ Markdown note")]:
+        ("Notes",[".md"],3,"Markdown","Wordpad++ Markdown note"),
+        ("Pdf",[".pdf"],2,"PDF","PDF document")]:
         prog = "Arcana42.WordpadPlusPlus." + kind
         add(feature, classes+prog, "", label)
         add(feature, classes+prog+r"\DefaultIcon","",'"[#ProgramFile]",'+str(idx))
@@ -126,7 +128,9 @@ def build():
     # files (.log, .ini, .csv, ...) as plain text.
     text = "Arcana42.WordpadPlusPlus.Text"
     add("Documents", classes+text, "", "Wordpad++ Text")
-    add("Documents", classes+text+r"\DefaultIcon", "", '"[#ProgramFile]",0')
+    # They keep the look of a text file, also when the user chooses Wordpad++
+    # for them: this is the icon that Windows has for those.
+    add("Documents", classes+text+r"\DefaultIcon", "", r"#%%SystemRoot%\system32\imageres.dll,-102")
     add("Documents", classes+text+r"\shell\open\command", "", '"[#ProgramFile]" "%1"')
     add("Documents", classes+r"*\OpenWithProgids", text, "[WordpadEmpty]")
     # Named here so that Windows Default apps lists them for Wordpad++ too.
@@ -173,8 +177,10 @@ def build():
     csc = system/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(csc),"/nologo","/target:winexe","/platform:x64","/optimize+","/codepage:65001",
         "/out:Wordpad-plus-plus-"+S+"-installer.exe","/win32icon:"+str(icon),"/win32manifest:"+str(here/"Setup.manifest"),
-        "/resource:Wordpad.msi,Package","/resource:"+str(lic)+",License","/resource:"+str(icon.with_suffix(".png"))+",Blue",
-        "/resource:"+str(root/"icons"/"Writer-Purple-Quill.png")+",Purple",str(here/"Setup.cs"),str(here/"Syncthing.cs"),"Identity.cs"],check=True)
+        "/resource:Wordpad.msi,Package","/resource:"+str(lic)+",License","/resource:"+str(icon.with_suffix(".png"))+",Indigo",
+        "/resource:"+str(root/"icons"/"Writer-Blue-Quill.png")+",Blue",
+        "/resource:"+str(root/"icons"/"Writer-Purple-Quill.png")+",Purple","/resource:"+str(root/"icons"/"Writer-Orange-Quill.png")+",Orange",
+        str(here/"Setup.cs"),str(here/"Syncthing.cs"),"Identity.cs"],check=True)
     print(product,digest)
 db = c_uint()
 if __name__ == "__main__":

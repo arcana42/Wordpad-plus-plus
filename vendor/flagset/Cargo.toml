@@ -1,0 +1,9 @@
+[package]
+name = "flagset"
+version = "0.4.7"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Sets of flags for der and x509-cert, written for Wordpad++ in place of the Apache-2.0 crate of this name"
+publish = false
+
+[workspace]

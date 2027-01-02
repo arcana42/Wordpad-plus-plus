@@ -2,6 +2,8 @@
 //! or JPEG, so a JPEG XL picture is decoded to a PNG copy for that. The
 //! original is kept alongside for ODT files and Obsidian notes, which store
 //! it as it is.
+use std::borrow::Cow;
+
 use jxl_oxide::{AllocTracker, EnumColourEncoding, JxlImage, RenderingIntent};
 
 /// A JPEG XL file: a bare codestream or the ISO BMFF container.
@@ -13,12 +15,43 @@ pub fn is_jxl(data: &[u8]) -> bool {
 const MAX_PIXELS: u64 = 64 << 20;
 const MAX_MEMORY: usize = 1 << 30;
 
+/// The picture itself: what is in a container without the boxes next to it,
+/// such as the camera's details or what it takes to get a JPEG back.
+fn codestream(data: &[u8]) -> Cow<'_, [u8]> {
+    if data.starts_with(&[0xFF, 0x0A]) {
+        return data.into();
+    }
+    let (mut rest, mut parts) = (data, vec![]);
+    while let Some((head, _)) = rest.split_first_chunk::<8>() {
+        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+        let (start, end) = match size {
+            // To the end of the file.
+            0 => (8, rest.len()),
+            1 => {
+                let Some(long) = rest.get(8..16) else { break };
+                (16, u64::from_be_bytes(long.try_into().unwrap_or_default()).min(rest.len() as u64) as usize)
+            }
+            n => (8, n.min(rest.len() as u64) as usize),
+        };
+        // One that is cut off counts as far as it goes.
+        let Some(body) = rest.get(start..end) else { break };
+        match &head[4..] {
+            b"jxlc" => return body.into(),
+            // In parts, each with its number first.
+            b"jxlp" => parts.push(body.get(4..).unwrap_or_default()),
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    if let [part] = parts[..] { part.into() } else { parts.concat().into() }
+}
+
 /// Decode the first frame of a JPEG XL picture, in sRGB, to PNG.
 pub fn to_png(data: &[u8]) -> Result<Vec<u8>, String> {
     let fail = |e: &dyn std::fmt::Display| format!("Could not read the JPEG XL picture.\n\n{e}");
     let mut image = JxlImage::builder()
         .alloc_tracker(AllocTracker::with_limit(MAX_MEMORY))
-        .read(data)
+        .read(&*codestream(data))
         .map_err(|e| fail(&e))?;
     let (w, h) = (image.width(), image.height());
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {

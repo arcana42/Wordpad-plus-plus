@@ -39,10 +39,10 @@ impl Drop for Watch {
         OWNER.set(null_mut());
     }
 }
-pub unsafe fn watch(app: &App) -> Watch {
-    OWNER.set(app.hwnd);
-    set_mode(app.dark.get());
-    let thread = GetWindowThreadProcessId(app.hwnd, null_mut());
+pub unsafe fn watch(hwnd: HWND, dark: bool) -> Watch {
+    OWNER.set(hwnd);
+    set_mode(dark);
+    let thread = GetWindowThreadProcessId(hwnd, null_mut());
     Watch(if thread == 0 {
         null_mut()
     } else {

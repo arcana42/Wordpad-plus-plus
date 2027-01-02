@@ -180,6 +180,23 @@ const CHANGED: &str = "Another program changed the file while it was being saved
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     write_over(path, bytes, Holds::at(path).map_err(|e| e.to_string())?)
 }
+/// Makes a file, if there is none with this name.
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    if replace(path, bytes, Holds::Nothing)? { Ok(()) } else { Err(format!("Another program has just made a file named \u{201c}{}\u{201d}, so nothing was written over it. Save again.", path.file_name().unwrap_or_default().to_string_lossy())) }
+}
+/// The same where a link must not lead it elsewhere: false if the name is
+/// taken, by a link too.
+pub(crate) fn make_new(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if bytes.len() as u64 > LIMIT {
+        return Err("This document exceeds the 64 MiB editor limit.".into());
+    }
+    crate::swap::make_new(path, bytes).map_err(|e| e.to_string())
+}
+/// Whether two paths are the same file, however they are written: through a
+/// link, with other capitals where those don't count, or with `..`.
+pub fn is_same(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+}
 /// The same for a file that has to be as it was when it was `was`.
 pub(crate) fn write_known(path: &Path, bytes: &[u8], was: Stamp) -> Result<()> {
     let _turn = crate::drafts::turn(path);
@@ -195,7 +212,7 @@ fn write_over(path: &Path, bytes: &[u8], was: Holds) -> Result<()> {
 /// Replaces a file that holds `was`; false, with nothing written, if it holds
 /// something else.
 pub(crate) fn replace(path: &Path, bytes: &[u8], was: Holds) -> Result<bool> {
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 > if bytes.starts_with(b"%PDF") { crate::pdf::object::LIMIT as u64 } else { LIMIT } {
         return Err("This document exceeds the 64 MiB editor limit.".into());
     }
     crate::swap::replace(path, bytes, was).map_err(|e| e.to_string())

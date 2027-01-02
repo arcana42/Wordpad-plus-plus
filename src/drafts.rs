@@ -125,13 +125,13 @@ fn file_stamp(path: Option<&Path>) -> Stamp {
 }
 
 /// A path as UTF-16 for the draft header, and back.
-fn path_units(path: &Path) -> Vec<u16> {
+pub fn path_units(path: &Path) -> Vec<u16> {
     #[cfg(windows)]
     return std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).collect();
     #[cfg(not(windows))]
     path.to_str().map(|p| p.encode_utf16().collect()).unwrap_or_default()
 }
-fn path_from_units(units: &[u16]) -> PathBuf {
+pub fn path_from_units(units: &[u16]) -> PathBuf {
     #[cfg(windows)]
     return PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(units));
     #[cfg(not(windows))]
@@ -392,7 +392,7 @@ pub fn read_slot(slot: &Slot, requested: Option<&Path>) -> Result<Option<Restore
         return Ok(None);
     }
     let mut part = zip.by_index(1).map_err(error)?;
-    let ext = match part.name() {
+    let ext = match &*part.name().map_err(error)? {
         "draft.rtf" => "rtf",
         "draft.docx" => "docx",
         "draft.odt" => "odt",

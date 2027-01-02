@@ -1,8 +1,10 @@
 //! The ribbon, laid out with the same proportions as the Windows version:
 //! Clipboard, Font, Paragraph, Insert and Editing groups that scale with the
-//! window width up to 1080 pixels and stay centered beyond it.
+//! window width up to 1080 pixels and stay centered beyond it. For a PDF there
+//! are other groups.
+use crate::pdf::view::RIBBON;
 use gtk::{glib, prelude::*, subclass::prelude::*};
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub const HEIGHT: i32 = 81;
 /// Offset of the ribbon below the title bar in the Windows coordinates.
@@ -59,9 +61,39 @@ pub fn help(id: &str) -> &'static str {
 
 use crate::shared::ribbon_groups as groups;
 
+/// The help of a tool here, which is another one for a PDF.
+fn help_of(b: &gtk::Button, id: &str) -> &'static str {
+    let pdf = b.parent().is_some_and(|r| r.has_css_class("pdf"));
+    RIBBON.iter().find(|s| pdf && s.0 == id).map_or_else(|| help(id), |s| super::keys(s.3))
+}
+/// The icon of a tool for PDFs, where it isn't that for documents.
+fn pdf_icon(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "cut" => "edit-clear-symbolic",
+        "outdent" => "page-left",
+        "indent" => "page-right",
+        "list" => "page-up",
+        "spacing" => "page-down",
+        "align" => "edit-delete-symbolic",
+        "picture" => "text-add",
+        "table" => "text-edit",
+        "date" => "fit-width",
+        "link" => "x-office-document-symbolic",
+        "object" => "zoom-original-symbolic",
+        "replace" => "go-down-symbolic",
+        _ => return None,
+    })
+}
+
 /// Tool rectangles for a window width, in ribbon coordinates.
-fn boxes(w: i32) -> HashMap<&'static str, (i32, i32, i32, i32)> {
+fn boxes(w: i32, pdf: bool) -> HashMap<&'static str, (i32, i32, i32, i32)> {
     let mut out = HashMap::new();
+    if pdf {
+        crate::shared::pdf_ribbon_boxes(w, |id, x, y, width, h| {
+            out.insert(id, (x, y - TOP, (width - 1).max(1), h));
+        });
+        return out;
+    }
     let tools = crate::shared::RibbonTools {
         paste: "paste",
         paste_menu: "paste-menu",
@@ -111,7 +143,17 @@ mod imp {
             }
         }
         fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
-            let boxes = boxes(width);
+            let boxes = boxes(width, self.obj().has_css_class("pdf"));
+            let narrow = width < crate::shared::PDF_ROOM;
+            if narrow != self.obj().has_css_class("narrow") {
+                // Not while it is being laid out.
+                let me = self.obj().downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(r) = me.upgrade() {
+                        if narrow { r.add_css_class("narrow") } else { r.remove_css_class("narrow") }
+                    }
+                });
+            }
             let mut child = self.obj().first_child();
             while let Some(c) = child {
                 let (x, y, w, h) = boxes
@@ -142,7 +184,7 @@ pub struct Ribbon {
     pub size: gtk::Label,
     pub tools: HashMap<&'static str, gtk::Button>,
     pub ink: gtk::Box,
-    pub marker: gtk::Box,
+    pub marker: RefCell<gtk::Box>,
 }
 
 fn label(text: &str, class: &str) -> gtk::Label {
@@ -210,11 +252,20 @@ fn lines(kind: &'static str) -> gtk::DrawingArea {
     d
 }
 
-fn content(id: &'static str) -> (gtk::Widget, Option<gtk::Label>, Option<gtk::Box>) {
+/// The color that is chosen, under a tool.
+fn swatch() -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.add_css_class("wordpad-color-bar");
+    bar.add_css_class(&super::style::fill_class(0));
+    bar.set_halign(gtk::Align::Center);
+    bar
+}
+
+fn content(id: &'static str, pdf: bool) -> (gtk::Widget, Option<gtk::Label>, Option<gtk::Box>) {
     let row = |name: &str, text: &str, small: bool| {
         let b = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let i = icon(name, 16);
-        i.set_size_request(24, -1);
+        i.set_size_request(if pdf { 20 } else { 24 }, -1);
         b.append(&i);
         let l = label(text, if small { "tiny-label" } else { "small-label" });
         l.set_xalign(0.);
@@ -228,12 +279,32 @@ fn content(id: &'static str) -> (gtk::Widget, Option<gtk::Label>, Option<gtk::Bo
         b.append(&label(text, "big-label"));
         b.upcast::<gtk::Widget>()
     };
+    // What a PDF has no icon of its own for is as for a document, but for
+    // how it is laid out.
+    match id {
+        "mark" if pdf => {
+            let (w, bar) = (gtk::Box::new(gtk::Orientation::Vertical, 1), swatch());
+            w.append(&icon("marker-symbolic", 20));
+            w.append(&bar);
+            return (big(w.upcast(), "Highlight"), None, Some(bar));
+        }
+        "copy" if pdf => return (row("edit-copy-symbolic", "Copy", true), None, None),
+        _ => {}
+    }
     let text = |markup: &str| {
         let l = gtk::Label::new(None);
         l.set_markup(markup);
         l.add_css_class("tool-text");
         l.upcast::<gtk::Widget>()
     };
+    if let Some(icon_name) = pdf_icon(id).filter(|_| pdf) {
+        let text = RIBBON.iter().find(|s| s.0 == id).map_or("", |s| s.2);
+        let w = match id {
+            "picture" | "table" => big(icon(icon_name, 24), text),
+            _ => row(icon_name, text, true),
+        };
+        return (w, None, None);
+    }
     match id {
         "paste" => (
             big(icon("edit-paste-symbolic", 24).upcast(), "Paste"),
@@ -312,10 +383,7 @@ fn content(id: &'static str) -> (gtk::Widget, Option<gtk::Label>, Option<gtk::Bo
                 let i = icon("marker-symbolic", 16);
                 b.append(&i);
             }
-            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            bar.add_css_class("wordpad-color-bar");
-            bar.add_css_class(&super::style::fill_class(0));
-            bar.set_halign(gtk::Align::Center);
+            let bar = swatch();
             b.append(&bar);
             (b.upcast(), None, Some(bar))
         }
@@ -381,7 +449,7 @@ pub fn build(command: Command, hover: Hover) -> Ribbon {
         b.set_widget_name(id);
         b.set_focus_on_click(false);
         b.set_overflow(gtk::Overflow::Hidden);
-        let (child, value, bar) = content(id);
+        let (child, value, bar) = content(id, false);
         b.set_child(Some(&child));
         if matches!(id, "font" | "size") {
             b.add_css_class("field");
@@ -391,7 +459,8 @@ pub fn build(command: Command, hover: Hover) -> Ribbon {
         b.connect_clicked(move |b| cmd(id, b.upcast_ref()));
         let motion = gtk::EventControllerMotion::new();
         let h = hover.clone();
-        motion.connect_enter(move |_, _, _| h(help(id)));
+        let me = b.downgrade();
+        motion.connect_enter(move |_, _, _| h(me.upgrade().map_or("", |b| help_of(&b, id))));
         let h = hover.clone();
         motion.connect_leave(move |_| h(""));
         b.add_controller(motion);
@@ -417,11 +486,33 @@ pub fn build(command: Command, hover: Hover) -> Ribbon {
         size: size.unwrap(),
         tools,
         ink: ink.unwrap(),
-        marker: marker.unwrap(),
+        marker: RefCell::new(marker.unwrap()),
     }
 }
 
 impl Ribbon {
+    /// Shows the tools for PDFs, or those for documents again.
+    pub fn show_pdf(&self, on: bool) {
+        if on { self.root.add_css_class("pdf") } else { self.root.remove_css_class("pdf") }
+        for (id, b) in &self.tools {
+            if pdf_icon(id).is_some() || matches!(*id, "mark" | "copy") {
+                let (child, _, bar) = content(id, on);
+                b.set_child(Some(&child));
+                if let Some(bar) = bar {
+                    self.marker.replace(bar);
+                }
+            }
+            let slot = RIBBON.iter().find(|s| s.0 == *id).filter(|_| on);
+            b.set_visible(slot.is_some() || !on);
+            b.update_property(&[gtk::accessible::Property::Label(help_of(b, id))]);
+            b.set_tooltip_text(slot.map(|_| help_of(b, id)));
+            if slot.is_none() {
+                b.set_sensitive(true);
+                self.set_active(id, false);
+            }
+        }
+        self.root.queue_resize();
+    }
     pub fn set_active(&self, id: &str, on: bool) {
         if let Some(b) = self.tools.get(id) {
             if on != b.has_css_class("active") {

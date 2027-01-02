@@ -2,7 +2,7 @@
 Type=Application
 Name=Wordpad++
 GenericName=Document and OneNote Notebook Editor
-Comment=Edit DOCX, ODT, RTF and text documents, open and save OneNote notebooks and Obsidian vaults, and export PDF
+Comment=Edit DOCX, ODT, RTF and text documents, open and save OneNote notebooks and Obsidian vaults, and read, change and export PDF
 Exec=wordpad-plus-plus %f
 Icon=io.github.arcana42.WordpadPlusPlus
 Terminal=false

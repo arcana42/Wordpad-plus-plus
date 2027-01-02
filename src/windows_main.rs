@@ -256,6 +256,13 @@ struct App {
     sizes: RefCell<(HWND, Vec<(usize, layout::Extra)>, Vec<(usize, layout::Extra)>)>,
     /// The folder of an open Obsidian vault.
     vault: RefCell<Option<PathBuf>>,
+    /// Some of the vault isn't shown, which its copies then lack.
+    partial: Cell<bool>,
+    /// What this text file doesn't have since it was last saved, as the user
+    /// agreed. What is new since then is asked about.
+    text_only: RefCell<Vec<u64>>,
+    /// An open PDF, in place of the document.
+    pdf: RefCell<Option<std::rc::Rc<ui::pdf_view::Pane>>>,
     section: Cell<usize>,
     /// Whether the notebook's tabs are shown (View → Tabs).
     tabs: Cell<bool>,
@@ -367,6 +374,9 @@ impl App {
             float_editing: Cell::new(false),
             sizes: RefCell::new((null_mut(), vec![], vec![])),
             vault: RefCell::default(),
+            partial: Cell::default(),
+            text_only: RefCell::default(),
+            pdf: RefCell::default(),
             section: Cell::new(0),
             tabs: Cell::new(true),
             page_scroll: Cell::new(0),
@@ -397,6 +407,10 @@ impl App {
         crate::book::shown_name(self.path.borrow().as_deref(), self.autosave.recovered.borrow().as_deref(), self.version.borrow().as_deref())
     }
     unsafe fn title(&self) -> String {
+        if let Some(p) = self.pdf() {
+            let v = p.view.borrow();
+            return format!("{}{}{}  —  Wordpad++", if v.dirty() { "*" } else { "" }, v.name(), if v.failed() { "  ·  Auto save failed" } else { "" });
+        }
         format!(
             "{}{}{}  —  Wordpad++",
             if self.dirty() { "*" } else { "" },
@@ -409,6 +423,17 @@ impl App {
         )
     }
     unsafe fn update(&self) {
+        if let Some(p) = self.pdf() {
+            let v = p.view.borrow();
+            let searching = if v.searching() { "      ·      Searching…" } else { "" };
+            *self.stats.borrow_mut() = format!("{}{searching}", v.place_name());
+            drop(v);
+            let title = self.title();
+            if window_text(self.hwnd) != title {
+                SetWindowTextW(self.hwnd, wide(&title).as_ptr());
+            }
+            return self.redraw();
+        }
         self.refresh_rules();
         let mut text = self
             .edit
@@ -460,7 +485,7 @@ impl App {
             f
         } else {
             format!(
-                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.one;*.onetoc2;*.onepkg;*.md\0{filters}OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Markdown and Obsidian notes (*.md)\0*.md\0All files, opened as UTF-8 text (*.*)\0*.*\0"
+                "Documents\0*.docx;*.odt;*.rtf;*.txt;*.pdf;*.one;*.onetoc2;*.onepkg;*.md\0{filters}PDF document (*.pdf)\0*.pdf\0OneNote (*.one, *.onetoc2, *.onepkg)\0*.one;*.onetoc2;*.onepkg\0Markdown and Obsidian notes (*.md)\0*.md\0All files, opened as UTF-8 text (*.*)\0*.*\0"
             )
         });
         ofn.lpstrFilter = filter.as_ptr();
@@ -594,7 +619,7 @@ impl App {
         };
         // The document as it was when it was opened or last saved, when it is
         // saved to its own file.
-        let own = matches!(task, Task::Write(_)) && self.path.borrow().as_ref() == Some(&path);
+        let own = matches!(task, Task::Write(_)) && self.path.borrow().as_ref().is_some_and(|p| files::is_same(p, &path));
         let was = own.then(|| self.autosave.stamp.get()).unwrap_or_default();
         let work = move || match data {
             None => read_any(&target, password.as_ref()),
@@ -608,15 +633,15 @@ impl App {
                             return Ok(Outcome::ConfirmRebuild(content));
                         };
                         let mut saved = files::write_package(&target, &source.ext, &bytes, password.as_ref(), was)?;
-                        if !history::record_save(&target, password.as_ref()) {
-                            saved.trouble = Some(history::OPEN_VERSIONS);
+                        if let Some(trouble) = history::record_save(&target, password.as_ref()) {
+                            saved.trouble = Some(trouble);
                         }
                         return Ok(Outcome::Saved { preserved: true, saved });
                     }
                 }
                 let mut saved = files::save_over(&target, &extension(&target), content, password.as_ref(), was)?;
-                if !history::record_save(&target, password.as_ref()) {
-                    saved.trouble = Some(history::OPEN_VERSIONS);
+                if let Some(trouble) = history::record_save(&target, password.as_ref()) {
+                    saved.trouble = Some(trouble);
                 }
                 Ok(Outcome::Saved { preserved: false, saved })
             }
@@ -695,7 +720,11 @@ impl App {
                     _ => None,
                 };
                 if self.edit.get().0 != previous {
+                    let unchecked = password.is_some() && self.path.borrow().as_deref().is_some_and(crypt::unchecked);
                     self.password.replace(password);
+                    if unchecked {
+                        self.message(crypt::UNCHECKED, MB_ICONWARNING);
+                    }
                 }
             },
             Ok(Outcome::Notebook(sections)) => {
@@ -709,6 +738,10 @@ impl App {
                 self.install_notebook(Some(v.root), v.sections, Some(v.notes), v.focus);
                 if self.in_notebook() {
                     self.vault.replace(Some(root));
+                    self.partial.set(v.left_out.is_some());
+                    if let Some(left_out) = v.left_out {
+                        self.message(&left_out, MB_ICONWARNING);
+                    }
                 }
             }
             Ok(Outcome::ConfirmRebuild(_) | Outcome::Changed(..)) if quiet => {
@@ -758,6 +791,9 @@ impl App {
                     self.recent.borrow_mut().remember(&path);
                     self.reset_draft(Some(&path));
                     self.autosave.stamp.set(stamp);
+                    // What it loses now was agreed to, and isn't asked again.
+                    let lost = if files::is_text(&extension(&path)) { self.text_losses() } else { None };
+                    self.text_only.replace(lost.unwrap_or_default());
                     self.path.replace(Some(path));
                     self.version.take();
                     if preserved{
@@ -780,7 +816,7 @@ impl App {
             },
         }
         self.watch.restart(files);
-        SetFocus(self.edit.get().0);
+        SetFocus(if self.pdf().is_some() { self.page_window() } else { self.edit.get().0 });
         self.update();
         if let Some(action) = then {
             self.perform(action);
@@ -803,6 +839,9 @@ impl App {
     /// File → Encryption: asks for a password, or takes it off again. The
     /// file changes with the next save.
     unsafe fn toggle_encryption(&self) {
+        if let Some(p) = self.pdf() {
+            return self.toggle_pdf_encryption(&p);
+        }
         if self.password.borrow().is_some() {
             self.password.take();
             self.note.replace("Encryption is off. The next save has no password.".into());
@@ -825,6 +864,31 @@ impl App {
         self.edit.get().msg(EM_SETMODIFY, 1, 0);
         self.schedule_draft();
         self.update();
+    }
+    /// The same for a PDF, which can have an owner's password of its own.
+    unsafe fn toggle_pdf_encryption(&self, p: &crate::ui::pdf_view::Pane) {
+        p.commit();
+        let path = p.view.borrow().path.clone();
+        let mut why = crate::pdf::view::OWNER.to_owned();
+        while !p.view.borrow().owned() {
+            let Some(password) = self.unlock_password(&path, &why) else { return };
+            if let Err(e) = p.view.borrow_mut().own(&password) {
+                why = e;
+            }
+        }
+        let on = !p.view.borrow().locked();
+        let password = if on { tools::password(self, true, crypt::FORGET) } else { None };
+        if on && password.is_none() {
+            return;
+        }
+        let done = p.view.borrow_mut().lock(password.as_ref());
+        if let Err(e) = done {
+            self.message(&e, MB_ICONERROR);
+            return;
+        }
+        self.note.replace(if on { "Encryption is on. Save to encrypt the file." } else { "Encryption is off. The next save has no password." }.into());
+        SetTimer(self.hwnd, 3, 4000, None);
+        p.refresh();
     }
     /// File → Sync: sets it up the first time, and then turns it on and off.
     unsafe fn toggle_sync(&self) {
@@ -909,6 +973,7 @@ impl App {
                 watch::news(pages, &both, &said)
             }
             Found::Changed(Outcome::Vault(v), _) if self.vault.borrow().is_some() => {
+                self.partial.set(v.left_out.is_some());
                 let (pages, both) = self.refresh_notebook(v.sections, Some(v.notes));
                 watch::news(pages, &both, &said)
             }
@@ -1043,12 +1108,28 @@ impl App {
                     self.recent.borrow_mut().remember(p);
                 }
                 self.reset_draft(path.as_deref());
+                self.text_only.take();
                 self.path.replace(path);
                 self.layout();
                 SetFocus(e.0);
                 self.update();
             }
         }
+    }
+    /// What the document has that a text file can't have. None if that can't
+    /// be told.
+    unsafe fn text_losses(&self) -> Option<Vec<u64>> {
+        if !self.edit.get().text_loses() {
+            return Some(vec![]);
+        }
+        match self.capture("docx") {
+            Ok(Content::Document(doc)) => Some(layout::losses(&doc)).filter(|l| !l.is_empty()),
+            _ => None,
+        }
+    }
+    /// Whether saving it as text loses something that wasn't agreed to.
+    unsafe fn text_loses_more(&self) -> bool {
+        self.text_losses().is_none_or(|now| layout::loses_more(&self.text_only.borrow(), &now))
     }
     unsafe fn capture(&self, ext: &str) -> files::Result<Content> {
         if self.in_notebook() {
@@ -1105,6 +1186,11 @@ impl App {
         }) else {
             return;
         };
+        if self.vault.borrow().is_some() && self.partial.get() {
+            if self.message("Save a copy of a part of this vault?\n\nSome of its notes or folders couldn't be shown, as Wordpad++ said when it opened, so the copy won't have them. The vault itself stays as it is.", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+                return;
+            }
+        }
         // Never saved readable by mistake.
         if self.password.borrow().is_some() && !crypt::supports(&extension(&path)) {
             self.message(&crypt::refusal(&extension(&path)), MB_ICONWARNING);
@@ -1117,7 +1203,16 @@ impl App {
             && self.message("RTF saves the continuous editing view. Headers, sections and nested table layout can be lost. Continue?",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
         // Text files of any kind (.txt, .md, .log, ...) save as plain text.
         // Saving a text file back to itself doesn't ask: it is text already.
-        let txt = files::is_text(&extension(&path)) && current.as_deref() != Some(path.as_path());
+        let text = files::is_text(&extension(&path));
+        let txt = text && current.as_deref() != Some(path.as_path());
+        if text && !txt && self.text_loses_more() {
+            // It is a text file, but has something now that one can't have.
+            match self.message("Save text only?\n\nThis is a text file, which can't keep the pictures, tables, links or formatting in it now. Choose No to save a copy in another format, which keeps them.", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) {
+                IDYES => {}
+                IDNO => return self.save_as(true, false, None, Some(1)),
+                _ => return,
+            }
+        }
         if txt
             && self.message(
                 "Plain text discards formatting and embedded objects. Save text only?",
@@ -1191,6 +1286,12 @@ impl App {
         if self.job.borrow().is_some() {
             return;
         }
+        if let Some(p) = self.pdf() {
+            if p.may_close() {
+                self.perform(action);
+            }
+            return;
+        }
         // With Auto save on, unsaved changes are kept without asking.
         if self.dirty() && self.autosave.enabled.get() {
             return self.keep_changes(action);
@@ -1230,6 +1331,7 @@ impl App {
         self.version.borrow().is_none()
             && (self.password.borrow().is_none() || crypt::supports(&extension(&path)))
             && !(extension(&path) == "rtf" && (objects.margins.is_some() || !objects.entries.is_empty()))
+            && !(files::is_text(&extension(&path)) && self.text_loses_more())
     }
     /// Writes the recovery copy and leaves it for the next start, then goes on.
     unsafe fn stash_changes(&self, action: Action) {
@@ -1278,7 +1380,9 @@ impl App {
                 SetFocus(edit);
             }
             Action::Open(path) => {
-                if !self.resume_draft(Some(&path)) {
+                if pdf::is_pdf(&path) {
+                    ui::pdf_view::open(self, &path);
+                } else if !self.resume_draft(Some(&path)) {
                     self.start(path, Task::Read(None), None);
                 }
             }
@@ -1309,6 +1413,9 @@ impl App {
             return;
         }
         if self.job.borrow().is_some() {
+            return;
+        }
+        if self.pdf_command(id) {
             return;
         }
         let e = self.typing_editor();
@@ -1403,7 +1510,7 @@ impl App {
                 return;
             }
             HIDE => {
-                SetFocus(e.0);
+                SetFocus(self.page_window());
                 self.finding.set(false);
                 self.layout();
             }
@@ -1439,6 +1546,9 @@ impl App {
                 self.scrollbar.set(!self.scrollbar.get());
                 prefs::update(|p| p.scrollbar = self.scrollbar.get());
                 self.position_areas(true);
+                if self.pdf().is_some() {
+                    self.layout();
+                }
             }
             HEADING_FIRST..=HEADING_LAST => e.heading((id - HEADING_FIRST) as usize),
             CLEAR_FORMAT => e.clear_format(),
@@ -1543,7 +1653,7 @@ impl App {
             if self.dirty() {
                 self.schedule_draft()
             }
-            SetFocus(self.typing_editor().0);
+            SetFocus(self.page_window());
             self.redraw();
         }
     }
@@ -1619,7 +1729,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
         WM_ERASEBKGND => return 1,
         WM_PAINT => app.paint(),
         WM_SETFOCUS => {
-            SetFocus(app.edit.get().0);
+            SetFocus(if app.pdf().is_some() { app.page_window() } else { app.edit.get().0 });
         }
         WM_COMMAND => {
             if (w >> 16) as u32 == EN_SETFOCUS
@@ -1805,6 +1915,9 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: usize, l: isize) -> 
             }
         }
         WM_QUERYENDSESSION => {
+            if let Some(p) = app.pdf() {
+                return p.session_ends() as isize;
+            }
             if app.dirty() && !app.keep_on_close() {
                 return 0;
             }
@@ -1834,6 +1947,26 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
     // The wheel over the OneNote page tabs scrolls them.
     if m.message == WM_MOUSEWHEEL && !ctrl && app.wheel_pages(m) {
         return true;
+    }
+    if let Some(p) = app.pdf() {
+        if m.message == WM_MOUSEWHEEL && m.hwnd != p.pages && !p.is_typing() {
+            SendMessageW(p.pages, m.message, m.wParam, m.lParam);
+            return true;
+        }
+        if m.message == WM_MOUSEWHEEL {
+            return false;
+        }
+        if m.message == WM_KEYDOWN && GetKeyState(VK_MENU as i32) >= 0 {
+            if m.hwnd == app.search {
+                // There is no second box to go to.
+                if m.wParam == VK_TAB as usize {
+                    p.focus();
+                    return true;
+                }
+            } else if let Some(done) = p.key(m.wParam as u16) {
+                return done;
+            }
+        }
     }
     if m.message == WM_MOUSEWHEEL && ctrl {
         app.command(if (m.wParam as i32) > 0 { PLUS } else { MINUS });
@@ -1927,8 +2060,8 @@ unsafe fn shortcut(app: &App, m: &MSG) -> bool {
         72 => REPLACE_OPEN,
         VK_F1 => FOLD,
         // Ctrl+Page Down and Ctrl+Page Up move between OneNote pages.
-        VK_NEXT if app.in_notebook() => NEXT_PAGE,
-        VK_PRIOR if app.in_notebook() => PREVIOUS_PAGE,
+        VK_NEXT if app.in_notebook() || app.pdf().is_some() => NEXT_PAGE,
+        VK_PRIOR if app.in_notebook() || app.pdf().is_some() => PREVIOUS_PAGE,
         _ if field => return false,
         75 => LINK,
         // OneNote's shortcuts for its tags.
@@ -2010,6 +2143,7 @@ fn opening_bounds(work: RECT, dpi: i32, saved: Option<(i32, i32)>) -> RECT {
 
 unsafe fn run() -> files::Result<()> {
     SetProcessDPIAware();
+    let path = std::env::args_os().nth(1).map(PathBuf::from);
     if LoadLibraryW(w!("Msftedit.dll")).is_null() {
         return Err("Windows Rich Edit is unavailable.".into());
     }
@@ -2062,14 +2196,13 @@ unsafe fn run() -> files::Result<()> {
     if app.dark.get() {
         ui::dialogs::set_mode(true);
     }
-    let _dialogs = ui::dialogs::watch(&app);
+    let _dialogs = ui::dialogs::watch(app.hwnd, app.dark.get());
     SetTimer(h, WATCH_TIMER, crate::watch::EVERY, None);
     DragAcceptFiles(h, 1);
     app.layout();
     app.update();
     ShowWindow(h, SW_SHOW);
     SetFocus(app.edit.get().0);
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
     if let Some(path) = path {
         app.request(Action::Open(path));
     } else {

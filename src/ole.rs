@@ -162,7 +162,8 @@ pub unsafe fn embedded_objects(app: &App) -> Vec<EmbeddedObject> {
                 let Ok(part) = zip.by_index_raw(i) else {
                     continue;
                 };
-                let name = part.name();
+                let Ok(name) = part.name() else { continue };
+                let name = &*name;
                 if part.is_dir()
                     || !(names.contains_key(name)
                         || name.starts_with("word/embeddings/")
@@ -251,7 +252,7 @@ struct Callbacks {
     storage: unsafe extern "system" fn(Raw, *mut Raw) -> i32,
     context: extern "system" fn(Raw, Raw, Raw, Raw) -> i32,
     show: extern "system" fn(Raw, i32) -> i32,
-    insert: extern "system" fn(Raw, Raw, Raw, i32) -> i32,
+    insert: unsafe extern "system" fn(Raw, *const GUID, Raw, i32) -> i32,
     delete: extern "system" fn(Raw, Raw) -> i32,
     accept: extern "system" fn(Raw, Raw, Raw, u32, i32, Raw) -> i32,
     help: extern "system" fn(Raw, i32) -> i32,
@@ -298,8 +299,10 @@ pub unsafe fn enable_storage(e: Editor) {
     extern "system" fn show(_: Raw, _: i32) -> i32 {
         S_OK
     }
-    extern "system" fn allow(_: Raw, _: Raw, _: Raw, _: i32) -> i32 {
-        S_OK
+    // QueryInsertObject: everything but `active` objects.
+    unsafe extern "system" fn allow(_: Raw, class: *const GUID, _: Raw, _: i32) -> i32 {
+        const S_FALSE: i32 = 1;
+        if !class.is_null() && active(&*class) { S_FALSE } else { S_OK }
     }
     extern "system" fn delete(_: Raw, _: Raw) -> i32 {
         S_OK
@@ -345,6 +348,28 @@ pub unsafe fn enable_storage(e: Editor) {
     };
     static CALLBACK: &Callbacks = &TABLE;
     e.msg(WM_USER + 70, 0, ptr(&CALLBACK));
+    // EM_SETDISABLEOLELINKCONVERSION: an RTF file can hold a link to a file on
+    // another computer, and Rich Edit signs in there just to look at it
+    // (CVE-2023-36563). Windows without the update of October 2023 ignores it.
+    e.msg(WM_USER + 404, 0, 1);
+}
+/// Objects that fetch something, or run it, just by being in a document: links,
+/// web pages, browsers and scripts. Others, such as a spreadsheet, hold their
+/// data and wait until they are opened; leaving those out would lose them when
+/// the document is saved.
+fn active(class: &GUID) -> bool {
+    const REFUSED: [(u32, u16, u16, [u8; 8]); 9] = [
+        (0x0000_0300, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]),                                    // link
+        (0x79ea_c9e0, 0xbaf9, 0x11ce, [0x8c, 0x82, 0, 0xaa, 0, 0x4b, 0xa9, 0x0b]),              // address
+        (0x2533_6920, 0x03f9, 0x11cf, [0x8f, 0xd0, 0, 0xaa, 0, 0x68, 0x6f, 0x13]),              // web page
+        (0x2533_6921, 0x03f9, 0x11cf, [0x8f, 0xd0, 0, 0xaa, 0, 0x68, 0x6f, 0x13]),
+        (0x3050_f3d9, 0x98b5, 0x11cf, [0xbb, 0x82, 0, 0xaa, 0, 0xbd, 0xce, 0x0b]),              // saved web page
+        (0x3050_f4d8, 0x98b5, 0x11cf, [0xbb, 0x82, 0, 0xaa, 0, 0xbd, 0xce, 0x0b]),              // web application
+        (0x8856_f961, 0x340a, 0x11d0, [0xa9, 0x6b, 0, 0xc0, 0x4f, 0xd7, 0x05, 0xa2]),           // browser
+        (0xeab2_2ac3, 0x30c1, 0x11cf, [0xa7, 0xeb, 0, 0, 0xc0, 0x5b, 0xae, 0x0b]),
+        (0x0629_0bd3, 0x48aa, 0x11d2, [0x84, 0x32, 0, 0x60, 0x08, 0xc3, 0xfb, 0xfc]),           // script
+    ];
+    REFUSED.contains(&(class.data1, class.data2, class.data3, class.data4))
 }
 /// Where each embedded object or picture is in the text.
 pub unsafe fn object_positions(e: Editor) -> Vec<i32> {

@@ -12,7 +12,7 @@ use std::{
 };
 
 #[path = "cabinet.rs"]
-mod cabinet;
+pub(crate) mod cabinet;
 use std::sync::Arc;
 
 use onenote_parser::contents::{Content, EmbeddedFile, Image, Ink, NoteTag, OutlineElement, OutlineItem, RichText};
@@ -481,6 +481,7 @@ impl Files<'_> {
             return Ok(None);
         }
         let data = std::fs::read(host)?;
+        let closed_as = crate::onenote_write::fingerprint(&data);
         match crypt::note_unlock(data, state.password.as_ref()) {
             Ok(plain) => {
                 state.opened.set(state.opened.get() + 1);
@@ -493,6 +494,8 @@ impl Files<'_> {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 let mut page = one_page("", "Protected section", vec![typing_line()]).remove(0);
+                // Its number tells later whether that is still the same file.
+                page.pages[0].origin.id = Some(closed_as);
                 if let Some(Block::Para(p)) = page.pages[0].blocks.last_mut() {
                     p.runs = vec![(Font::default(), CLOSED.into())];
                 }
@@ -934,7 +937,8 @@ fn convert(page: &OnePage, marked: bool) -> Page {
         .title_text()
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Untitled page".into());
+        .unwrap_or_else(|| "Untitled page".into())
+        .replace('\0', "");
     let mut out = page_head(&title, page.created_time().unix_timestamp());
     // OneNote places blocks freely on the page; read them top to bottom.
     // Drawings close together, such as the strokes of handwritten words,
@@ -1240,7 +1244,9 @@ fn paragraph(t: &RichText) -> Paragraph {
         cuts.dedup();
         for w in cuts.windows(2) {
             let piece = String::from_utf16_lossy(&units[w[0] as usize..w[1] as usize])
-                .replace(['\r', '\n'], "\u{000b}");
+                .replace(['\r', '\n'], "\u{000b}")
+                // Damaged files only; no editor takes one.
+                .replace('\0', "");
             let mut f = font.clone();
             if let Some(l) = links.iter().find(|l| l.start() <= w[0] && w[1] <= l.end()) {
                 f.link = Some(l.target().to_owned());

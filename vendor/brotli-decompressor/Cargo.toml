@@ -1,0 +1,9 @@
+[package]
+name = "brotli-decompressor"
+version = "5.0.3"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Stands in for the Brotli decoder that jxl-oxide asks for, which Wordpad++ never calls"
+publish = false
+
+[workspace]

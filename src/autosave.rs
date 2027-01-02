@@ -36,6 +36,8 @@ impl App {
                 &format!("Could not change Auto save.\n\n{err}"),
                 MB_ICONWARNING,
             );
+        } else if let Some(p) = self.pdf() {
+            p.view.borrow_mut().auto_save(on);
         } else if on && self.dirty() {
             self.schedule_draft()
         } else if !on {

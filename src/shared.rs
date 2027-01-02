@@ -125,6 +125,60 @@ pub fn ribbon_groups(w: i32) -> Vec<(i32, i32)> {
         .collect()
 }
 
+/// The labels in the ribbon for a PDF are smaller in a window narrower than this.
+pub const PDF_ROOM: i32 = 850;
+/// Lays out the ribbon for a PDF, by the names in `pdf::view::RIBBON`: what is
+/// put on a page, how text looks, undo and the like, the pages, the view and
+/// Find. `put` gets each tool as in `ribbon_boxes`.
+pub fn pdf_ribbon_boxes(w: i32, mut put: impl FnMut(&'static str, i32, i32, i32, i32)) {
+    let width = w.min(1080);
+    let (mut x, mut sum) = ((w - width) / 2, 0);
+    for (i, span) in [216, 148, 78, 202, 72, 100].into_iter().enumerate() {
+        let left = x + 6;
+        x += (sum + span) * width / 816 - sum * width / 816;
+        sum += span;
+        let width = x - left - 6;
+        // A line of tools, each with its part of the width.
+        let mut line = |y: i32, h: i32, from: i32, width: i32, tools: &[(&'static str, i32)]| {
+            let all: i32 = tools.iter().map(|t| t.1).sum();
+            let mut at = 0;
+            for &(id, part) in tools {
+                let (a, b) = (at * width / all, (at + part) * width / all);
+                put(id, left + from + a, y, b - a, h);
+                at += part;
+            }
+        };
+        match i {
+            0 => line(48, 69, 0, width, &[("table", 52), ("picture", 52), ("draw", 42), ("mark", 56)]),
+            1 => {
+                line(50, 29, 0, width - 52, &[("font", 1)]);
+                line(50, 29, width - 50, 50, &[("size", 1)]);
+                line(84, 31, 0, width, &[("bold", 1), ("italic", 1), ("underline", 1), ("strike", 1), ("color", 1)]);
+            }
+            2 => {
+                line(46, 24, 0, width, &[("undo", 1), ("redo", 1)]);
+                line(70, 24, 0, width, &[("copy", 1)]);
+                line(94, 24, 0, width, &[("cut", 1)]);
+            }
+            3 => {
+                let half = width * 51 / 100;
+                for (j, id) in ["outdent", "indent", "align"].into_iter().enumerate() {
+                    line(46 + j as i32 * 24, 24, 0, half, &[(id, 1)]);
+                }
+                for (j, id) in ["list", "spacing"].into_iter().enumerate() {
+                    line(46 + j as i32 * 24, 24, half, width - half, &[(id, 1)]);
+                }
+            }
+            _ => {
+                let all = if i == 4 { ["date", "link", "object"] } else { ["find", "replace", "all"] };
+                for (j, id) in all.into_iter().enumerate() {
+                    line(46 + j as i32 * 24, 24, 0, width, &[(id, 1)]);
+                }
+            }
+        }
+    }
+}
+
 /// The ribbon's tools, named the way each frontend names them.
 pub struct RibbonTools<K> {
     pub paste: K,

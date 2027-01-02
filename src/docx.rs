@@ -578,7 +578,17 @@ fn math_tag<'a>(n: Node<'a, '_>) -> &'a str {
 /// An equation as a line of text: x², a/b, √x, ∑ with its limits. Wordpad
 /// has no equation editor, so this keeps what an equation says.
 fn linear_math(n: Node) -> String {
-    let part = |name: &str| n.children().find(|c| math_tag(*c) == name).map(linear_math).unwrap_or_default();
+    math_line(n, 0)
+}
+/// How deep an equation is read. Each level is a call, so a file nested much
+/// deeper than any real equation would use up the stack.
+const MAX_MATH: usize = 64;
+fn math_line(n: Node, depth: usize) -> String {
+    if depth > MAX_MATH {
+        return String::new();
+    }
+    let inner = |n: Node| math_line(n, depth + 1);
+    let part = |name: &str| n.children().find(|c| math_tag(*c) == name).map(inner).unwrap_or_default();
     let prop = |props: &str, name: &str| {
         n.children()
             .find(|c| math_tag(*c) == props)
@@ -627,7 +637,7 @@ fn linear_math(n: Node) -> String {
             let open = prop("dPr", "begChr").unwrap_or_else(|| "(".into());
             let close = prop("dPr", "endChr").unwrap_or_else(|| ")".into());
             let sep = prop("dPr", "sepChr").unwrap_or_else(|| "|".into());
-            let inside: Vec<String> = n.children().filter(|c| math_tag(*c) == "e").map(linear_math).collect();
+            let inside: Vec<String> = n.children().filter(|c| math_tag(*c) == "e").map(inner).collect();
             format!("{open}{}{close}", inside.join(&sep))
         }
         "acc" => format!("{}{}", part("e"), prop("accPr", "chr").unwrap_or_else(|| "\u{302}".into())),
@@ -637,7 +647,7 @@ fn linear_math(n: Node) -> String {
         "limUpp" => format!("{}{}", part("e"), script(&part("lim"), true)),
         // Properties hold no text.
         name if name.ends_with("Pr") => String::new(),
-        _ => n.children().map(linear_math).collect(),
+        _ => n.children().map(inner).collect(),
     }
 }
 fn word(n: Node) -> bool {
@@ -1565,7 +1575,7 @@ pub fn standard_names(bytes: Vec<u8>) -> Result<Vec<u8>> {
     let mut out = ZipWriter::new(Cursor::new(Vec::new()));
     for i in 0..zip.len() {
         let item = zip.by_index_raw(i).map_err(|e| e.to_string())?;
-        let name = item.name().to_owned();
+        let name = item.name().map_err(|e| e.to_string())?.into_owned();
         let renamed = if name == target {
             "word/document.xml".to_owned()
         } else if name == old_rels {

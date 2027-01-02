@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- OneNote files, which shared-mime-info doesn't know, and the icons of the
      files that open in Wordpad++, as on Windows: the blue quill for documents,
-     the purple one for OneNote files and Markdown notes. It is the generic icon
+     the purple one for OneNote files and Markdown notes, the orange one for PDF
+     files. It is the generic icon
      too, since GTK prefers any of a file's icons in the current theme to one
      that only the default theme has. -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
@@ -33,5 +34,9 @@
   <mime-type type="application/rtf">
     <icon name="wordpad-plus-plus-document"/>
     <generic-icon name="wordpad-plus-plus-document"/>
+  </mime-type>
+  <mime-type type="application/pdf">
+    <icon name="wordpad-plus-plus-pdf"/>
+    <generic-icon name="wordpad-plus-plus-pdf"/>
   </mime-type>
 </mime-info>

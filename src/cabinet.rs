@@ -121,6 +121,11 @@ pub fn unpack(data: &[u8]) -> Result<Option<Vec<(String, Vec<u8>)>>> {
     let mut total = 0u64;
     for (folder, mut list) in folders.iter().zip(entries) {
         list.sort_by_key(|e| e.0);
+        // Files lie one after another. Many that share the same data would
+        // turn a small cabinet into gigabytes.
+        if list.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return Err(bad("its files overlap"));
+        }
         let need = list.iter().map(|e| e.0 + e.1).max().unwrap_or(0);
         total += need;
         if need > LIMIT || total > LIMIT {

@@ -17,7 +17,8 @@ pub enum Pasted {
     Picture(Vec<u8>),
 }
 
-pub fn put(widget: &impl IsA<gtk::Widget>, doc: Text, text: String, picture: Option<gdk::Texture>) {
+/// False if the clipboard didn't take it.
+pub fn put(widget: &impl IsA<gtk::Widget>, doc: Text, text: String, picture: Option<gdk::Texture>) -> bool {
     let token = glib::random_int() as u64 ^ (std::process::id() as u64) << 32;
     let rtf = super::rtf::encode(&doc);
     LOCAL.with(|l| l.replace(Some((token, doc))));
@@ -31,7 +32,7 @@ pub fn put(widget: &impl IsA<gtk::Widget>, doc: Text, text: String, picture: Opt
     }
     providers.push(gdk::ContentProvider::for_value(&text.to_value()));
     let union = gdk::ContentProvider::new_union(&providers);
-    let _ = widget.clipboard().set_content(Some(&union));
+    widget.clipboard().set_content(Some(&union)).is_ok()
 }
 
 async fn read_all(cb: &gdk::Clipboard, mime: &str) -> Option<Vec<u8>> {

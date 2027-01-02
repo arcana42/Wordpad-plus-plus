@@ -133,16 +133,23 @@ pub fn list_in(root: &Path, doc: &Path) -> Vec<Version> {
 }
 
 /// Keeps the file just saved at `doc` as a version. With a password, the
-/// versions from before the document was encrypted are encrypted too. False
-/// if one of them still isn't.
-pub fn record_save(doc: &Path, password: Option<&Password>) -> bool {
-    let (Some(root), true) = (root(), applies(doc)) else { return true };
-    if let Ok(bytes) = fs::read(doc) {
-        let _ = record_in(&root, doc, &extension(doc), &bytes, false, now());
+/// versions from before the document was encrypted are encrypted too. Returns
+/// what went wrong with that, to be told.
+pub fn record_save(doc: &Path, password: Option<&Password>) -> Option<&'static str> {
+    if !applies(doc) {
+        return None;
     }
-    password.is_none_or(|p| protect(&root, doc, p))
+    let Some(root) = root() else { return Some(NOT_KEPT) };
+    record_save_in(&root, doc, password, now())
 }
-/// Said when it is false.
+pub fn record_save_in(root: &Path, doc: &Path, password: Option<&Password>, now: u64) -> Option<&'static str> {
+    let kept = fs::read(doc).is_ok_and(|bytes| record_in(root, doc, &extension(doc), &bytes, false, now).is_ok());
+    if password.is_some_and(|p| !protect(root, doc, p)) {
+        return Some(OPEN_VERSIONS);
+    }
+    (!kept).then_some(NOT_KEPT)
+}
+const NOT_KEPT: &str = "Saved. But this version could not be added to Versions.";
 pub const OPEN_VERSIONS: &str = "Saved, but some earlier versions of this document couldn't be encrypted. They are tried again at the next save.";
 
 /// Keeps what the file at `doc` holds before it is saved over, unless that
@@ -150,8 +157,15 @@ pub const OPEN_VERSIONS: &str = "Saved, but some earlier versions of this docume
 /// elsewhere, or of one another program changed, replaces something no
 /// version has. False if it could not be kept.
 pub fn keep_before(doc: &Path) -> bool {
-    let (Some(root), true) = (root(), applies(doc)) else { return true };
-    let Ok(meta) = fs::metadata(doc) else { return true };
+    if !applies(doc) {
+        return true;
+    }
+    let meta = match fs::metadata(doc) {
+        Ok(meta) => meta,
+        // There is nothing to keep.
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let Some(root) = root() else { return false };
     if meta.len() > KEEP_BYTES {
         return false;
     }
@@ -190,16 +204,14 @@ pub fn keep_copy(file: &Path, password: Option<&Password>) {
 /// couldn't be.
 fn protect(root: &Path, doc: &Path, password: &Password) -> bool {
     let mut all = true;
+    let _alone = alone(&folder_in(root, doc));
     for v in list_in(root, doc) {
         if fs::File::open(&v.file).is_ok_and(crypt::is_locked_in) {
             continue;
         }
         let locked = fs::read(&v.file).map_err(|e| e.to_string()).and_then(|b| crypt::lock_copy(&b, &v.ext, password));
-        let temp = v.file.with_extension("partial");
-        if !locked.is_ok_and(|bytes| fs::write(&temp, bytes).and_then(|_| fs::rename(&temp, &v.file)).is_ok()) {
-            let _ = fs::remove_file(&temp);
-            all = false;
-        }
+        let done = locked.is_ok_and(|bytes| v.file.parent().is_some_and(|dir| private(dir, &bytes).is_ok_and(|temp| temp.persist(&v.file).is_ok())));
+        all &= done;
     }
     all
 }
@@ -230,6 +242,36 @@ pub fn record_auto(doc: &Path, ext: &str, bytes: &[u8]) {
     }
 }
 
+/// Whether these contents may be kept as a version of `doc`. Not where anyone
+/// could read them and the document has a password: they are from before that,
+/// and come only now. An error if it can't be told how the document is.
+fn may_keep(doc: &Path, bytes: &[u8], auto: bool) -> std::io::Result<bool> {
+    fn locked(doc: &Path, mut file: impl std::io::Read + std::io::Seek) -> std::io::Result<bool> {
+        // An error in reading it isn't a no.
+        std::io::Read::read(&mut file, &mut [0; 8])?;
+        file.rewind()?;
+        Ok(if matches!(extension(doc).as_str(), "one" | "onepkg") { crypt::is_note_locked(file) } else { crypt::is_locked_in(file) })
+    }
+    if locked(doc, std::io::Cursor::new(bytes))? {
+        return Ok(true);
+    }
+    for wait in 0.. {
+        match fs::File::open(doc).and_then(|f| locked(doc, f)) {
+            Ok(locked) => return Ok(!locked),
+            // What was saved can be gone again. A draft waits until it is back.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(!auto),
+            Err(e) if wait >= 20 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
+    unreachable!()
+}
+#[cfg(test)]
+thread_local! {
+    /// Happens right before a version gets its name, for a test.
+    pub static BEFORE_KEPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Adds a version unless it repeats the newest one. Returns whether it was
 /// added.
 pub fn record_in(root: &Path, doc: &Path, ext: &str, bytes: &[u8], auto: bool, time: u64) -> std::io::Result<bool> {
@@ -238,6 +280,19 @@ pub fn record_in(root: &Path, doc: &Path, ext: &str, bytes: &[u8], auto: bool, t
 fn record(root: &Path, doc: &Path, ext: &str, bytes: &[u8], kind: char, time: u64) -> std::io::Result<bool> {
     let auto = kind == 'a';
     if bytes.is_empty() && !crate::files::is_text(ext) {
+        return Ok(false);
+    }
+    let folder = folder_in(root, doc);
+    fs::create_dir_all(root)?;
+    // The documents in it can be private.
+    #[cfg(unix)]
+    let _ = fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    if !folder.is_dir() {
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("document.txt"), doc.to_string_lossy().as_bytes())?;
+    }
+    let _alone = alone(&folder);
+    if !may_keep(doc, bytes, auto)? {
         return Ok(false);
     }
     let mut versions = list_in(root, doc);
@@ -249,26 +304,60 @@ fn record(root: &Path, doc: &Path, ext: &str, bytes: &[u8], kind: char, time: u6
             return Ok(false);
         }
     }
-    let folder = folder_in(root, doc);
-    if !folder.is_dir() {
-        fs::create_dir_all(&folder)?;
-        fs::write(folder.join("document.txt"), doc.to_string_lossy().as_bytes())?;
+    #[cfg(test)]
+    if let Some(f) = BEFORE_KEPT.take() {
+        f();
     }
     // Two versions in the same millisecond get the next free one.
     let mut time = time;
     let name = |t: u64| folder.join(format!("{t}-{kind}.{ext}"));
-    while name(time).exists() {
-        time += 1;
+    let mut temp = private(&folder, bytes)?;
+    while let Err(e) = temp.persist_noclobber(name(time)) {
+        if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e.error);
+        }
+        (temp, time) = (e.path, time + 1);
     }
-    let temp = folder.join(format!("{time}.partial"));
-    fs::write(&temp, bytes)?;
     let file = name(time);
-    fs::rename(&temp, &file)?;
+    // The document can have got its password in the meantime, and its versions
+    // with it, before this one was there. So this is looked at once more: one
+    // of the two sees the other, also where nothing can be locked.
+    let still = may_keep(doc, bytes, auto);
+    if !matches!(still, Ok(true)) {
+        if fs::read(&file).is_ok_and(|now| now == bytes) {
+            fs::remove_file(&file)?;
+        }
+        return still;
+    }
     // Prune from the list already read, with the new version in its place.
     let at = versions.iter().position(|v| v.time < time).unwrap_or(versions.len());
     versions.insert(at, Version { file, time, auto, ext: ext.to_owned(), size: bytes.len() as u64 });
     prune(versions);
     Ok(true)
+}
+
+/// Writes a file that only this user can read, with a name that no other one
+/// has. It is gone again if it doesn't get its own name.
+fn private(dir: &Path, bytes: &[u8]) -> std::io::Result<tempfile::TempPath> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    Ok(file.into_temp_path())
+}
+/// Waits until no other window or thread changes the versions in `folder`.
+/// After two seconds it goes on without that.
+fn alone(folder: &Path) -> Option<fs::File> {
+    let lock = folder.join("lock");
+    for _ in 0..80 {
+        if !folder.is_dir() {
+            return None;
+        }
+        let lease = crate::drafts::lease(&lock);
+        if lease.is_some() {
+            return lease;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
 }
 
 /// Removes the oldest of `versions` (newest first) past the limits: auto

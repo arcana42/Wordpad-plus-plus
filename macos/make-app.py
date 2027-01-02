@@ -100,23 +100,29 @@ for f in os.listdir(f"{prefix}/etc/fonts/conf.d"):
     if f.endswith(".conf"):
         shutil.copyfile(os.path.realpath(f"{prefix}/etc/fonts/conf.d/{f}"), os.path.join(fonts, "conf.d", f))
 
-# The application icon, from the PNGs in the Windows icon.
-ico = open(os.path.join(source, "src/wordpad.ico"), "rb").read()
-pngs = {}
-for i in range(struct.unpack_from("<H", ico, 4)[0]):
-    e = 6 + 16 * i
-    size = ico[e] or 256
-    length, start = struct.unpack_from("<II", ico, e + 8)
-    if ico[start:start + 8] == b"\x89PNG\r\n\x1a\n":
-        pngs[size] = ico[start:start + length]
-chunks = b"".join(t + struct.pack(">I", len(pngs[s]) + 8) + pngs[s]
-                  for t, s in ((b"icp4", 16), (b"icp5", 32), (b"icp6", 64), (b"ic07", 128), (b"ic08", 256)) if s in pngs)
-open(os.path.join(res, "Wordpad++.icns"), "wb").write(b"icns" + struct.pack(">I", len(chunks) + 8) + chunks)
+# An icon, from the PNGs in a Windows icon.
+def icns(name, ico):
+    ico = open(os.path.join(source, ico), "rb").read()
+    pngs = {}
+    for i in range(struct.unpack_from("<H", ico, 4)[0]):
+        e = 6 + 16 * i
+        size = ico[e] or 256
+        length, start = struct.unpack_from("<II", ico, e + 8)
+        if ico[start:start + 8] == b"\x89PNG\r\n\x1a\n":
+            pngs[size] = ico[start:start + length]
+    chunks = b"".join(t + struct.pack(">I", len(pngs[s]) + 8) + pngs[s]
+                      for t, s in ((b"icp4", 16), (b"icp5", 32), (b"icp6", 64), (b"ic07", 128), (b"ic08", 256)) if s in pngs)
+    open(os.path.join(res, name + ".icns"), "wb").write(b"icns" + struct.pack(">I", len(chunks) + 8) + chunks)
+
+
+# The application's, and that of the PDF files it opens.
+icns("Wordpad++", "src/wordpad.ico")
+icns("PDF", "icons/Writer-Orange-Quill.ico")
 
 # Document types Wordpad++ can open; Finder keeps your default apps.
-def doc(name, exts, utis, role="Editor"):
+def doc(name, exts, utis, role="Editor", **more):
     return {"CFBundleTypeName": name, "CFBundleTypeRole": role, "LSHandlerRank": "Alternate",
-            "CFBundleTypeExtensions": exts, "LSItemContentTypes": utis}
+            "CFBundleTypeExtensions": exts, "LSItemContentTypes": utis, **more}
 info = {
     "CFBundleName": "Wordpad++", "CFBundleDisplayName": "Wordpad++",
     "CFBundleIdentifier": "io.github.arcana42.WordpadPlusPlus",
@@ -129,6 +135,7 @@ info = {
     "CFBundleDocumentTypes": [
         doc("Word document", ["docx"], ["org.openxmlformats.wordprocessingml.document"]),
         doc("OpenDocument text", ["odt"], ["org.oasis-open.opendocument.text"]),
+        doc("PDF document", ["pdf"], ["com.adobe.pdf"], CFBundleTypeIconFile="PDF"),
         doc("Rich Text document", ["rtf"], ["public.rtf"]),
         doc("Plain text", ["txt"], ["public.plain-text"]),
         doc("Markdown", ["md", "markdown"], ["net.daringfireball.markdown"]),

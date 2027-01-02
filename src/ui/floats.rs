@@ -138,7 +138,8 @@ fn grip(e: Editor) -> i32 {
     8 * unsafe { GetDpiForWindow(e.0) }.max(96) as i32 / 96
 }
 /// Puts a picture on the clipboard: as a bitmap every program can paste,
-/// and as PNG, with its transparency, when it is one.
+/// and as PNG, with its transparency, when it is one. False if the clipboard
+/// took neither.
 pub(crate) unsafe fn copy_picture(owner: HWND, pic: &layout::Picture) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
@@ -156,24 +157,25 @@ pub(crate) unsafe fn copy_picture(owner: HWND, pic: &layout::Picture) -> bool {
     let put = |format: u32, bytes: &[u8]| {
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
         if mem.is_null() {
-            return;
+            return false;
         }
         let p = GlobalLock(mem) as *mut u8;
         if !p.is_null() {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             GlobalUnlock(mem);
             if !SetClipboardData(format, mem as _).is_null() {
-                return;
+                return true;
             }
         }
         GlobalFree(mem);
+        false
     };
-    put(8, &dib); // CF_DIB
+    let mut done = put(8, &dib); // CF_DIB
     if pic.data.starts_with(b"\x89PNG") {
-        put(RegisterClipboardFormatW(w!("PNG")), &pic.data);
+        done |= put(RegisterClipboardFormatW(w!("PNG")), &pic.data);
     }
     CloseClipboard();
-    true
+    done
 }
 
 /// Takes the placed pictures out of a page's paragraphs.
@@ -939,7 +941,10 @@ impl App {
         let Some(pic) = self.float_selected.get().and_then(|i| self.placed(e).get(i).cloned()) else {
             return false;
         };
-        if copy_picture(self.hwnd, &pic) && cut {
+        if !copy_picture(self.hwnd, &pic) {
+            // What isn't on the clipboard stays on the page.
+            self.message(if cut { "The clipboard didn't take the picture, so it wasn't cut. Another program can be using the clipboard: try again." } else { "The clipboard didn't take the picture. Another program can be using the clipboard: try again." }, MB_ICONWARNING);
+        } else if cut {
             self.edit_placed_picture(REMOVE_PIC);
         }
         true

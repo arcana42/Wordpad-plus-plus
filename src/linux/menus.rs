@@ -405,8 +405,10 @@ pub fn palette(
     current: Option<u32>,
     pick: Rc<dyn Fn(Option<u32>)>,
     custom: Run,
+    pdf: Option<Vec<Row>>,
 ) -> gtk::Popover {
     let highlight = kind != Colors::Text;
+    let pdf_mark = pdf.is_some() && kind == Colors::Highlight;
     let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.set_size_request(if highlight { 198 } else { 258 }, -1);
     let reset = {
@@ -438,13 +440,21 @@ pub fn palette(
     } else if highlight {
         Flyout::heading(&root, "Text highlight color");
         root.append(&grid(&MARKERS, 5, 36, false));
-        Flyout::row(&root, reset, 32, None);
+        if pdf.is_none() {
+            Flyout::row(&root, reset, 32, None);
+        }
     } else {
         Flyout::row(&root, reset, 33, None);
         Flyout::heading(&root, "Theme colors");
         root.append(&grid(&THEME, 10, 24, true));
         Flyout::heading(&root, "Standard colors");
         root.append(&grid(&STANDARD, 10, 24, false));
+    }
+    for (i, row) in pdf.into_iter().flatten().enumerate() {
+        if i == 0 {
+            Flyout::line(&root);
+        }
+        Flyout::row(&root, row, 32, None);
     }
     Flyout::line(&root);
     Flyout::row(
@@ -461,7 +471,7 @@ pub fn palette(
     );
     let p = shell(anchor, &root);
     p.set_halign(gtk::Align::Start);
-    if kind == Colors::Pen {
+    if kind == Colors::Pen || pdf_mark {
         // The pen is already out: the first press on the page draws, and
         // typing goes to the page.
         p.set_autohide(false);

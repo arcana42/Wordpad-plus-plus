@@ -1307,6 +1307,11 @@ impl Sources {
         self.files.iter().any(|f| f.index().is_none_or(|i| !i.iter().any(|p| pages.contains(&p.0))))
     }
 
+    /// Whether a page is in one of the files.
+    pub fn has_pages(&self) -> bool {
+        self.files.iter().any(|f| f.index().is_none_or(|i| !i.is_empty()))
+    }
+
     /// A section file holding these pages, made from the files they came
     /// from: only what changed is written anew. `known` lists the pages the
     /// notebook had when it was opened, so that ones added to its file since

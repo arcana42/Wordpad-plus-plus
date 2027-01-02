@@ -20,6 +20,7 @@ mod note_text;
 mod book;
 mod obsidian;
 mod tabs;
+mod outline;
 mod pages;
 mod pdf;
 mod preserve;
@@ -41,3 +42,6 @@ include!("windows_main.rs");
 
 #[cfg(not(windows))]
 include!("linux_main.rs");
+
+#[cfg(test)]
+mod tests;

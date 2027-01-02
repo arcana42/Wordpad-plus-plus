@@ -278,7 +278,25 @@ fn proved(path: &str, keys: impl FnOnce() -> Vec<Vec<u8>>) -> Option<Vec<u8>> {
         return None;
     }
     let said = knock(stamp, nonce);
-    keys().into_iter().find(|key| proofs.iter().any(|p| code::made_with(key, said.as_bytes(), p)))
+    let key = keys().into_iter().find(|key| proofs.iter().any(|p| code::made_with(key, said.as_bytes(), p)))?;
+    fresh(&said, Instant::now()).then_some(key)
+}
+/// Whether a proven knock is new. Someone on the network can read one and
+/// send it again, so it works only for a moment after its first use: a page
+/// tries all addresses of this computer with the same one.
+fn fresh(said: &str, now: Instant) -> bool {
+    const AGAIN: Duration = Duration::from_secs(30);
+    static USED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    // By then its time is over, on either side of the clock here.
+    used.retain(|u| now.saturating_duration_since(u.1) < Duration::from_secs(2 * 3600 + 60));
+    match used.iter().find(|u| u.0 == said) {
+        Some(u) => now.saturating_duration_since(u.1) < AGAIN,
+        None => {
+            used.push((said.to_owned(), now));
+            true
+        }
+    }
 }
 
 // ----- Pages that are gone
@@ -435,4 +453,12 @@ fn base64(data: &[u8]) -> String {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
         (0..4).map(move |i| if i <= c.len() { SIGNS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' })
     }).collect()
+}
+
+#[cfg(test)]
+pub fn check_knocks() {
+    let now = Instant::now();
+    let after = |s| now + Duration::from_secs(s);
+    assert!(fresh("a", now) && fresh("a", after(5)) && fresh("b", after(40)));
+    assert!(!fresh("a", after(40)) && !fresh("a", after(3600)));
 }

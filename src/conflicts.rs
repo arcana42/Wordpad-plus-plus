@@ -174,10 +174,13 @@ type Done = Result<Option<String>, String>;
 
 /// Removes a copy that was taken in, if it still is what was read.
 fn remove(c: &Copy, bytes: &[u8]) -> Result<(), String> {
-    if fs::read(&c.file).is_ok_and(|now| now != bytes) {
-        return Err("it changed again".into());
+    match crate::swap::remove_known(&c.file, bytes) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("it changed again".into()),
+        // Another window or device was faster.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !c.file.exists() => Ok(()),
+        Err(e) => Err(format!("it is kept, but can't be removed there ({e})")),
     }
-    fs::remove_file(&c.file).map_err(|e| format!("it is kept, but can't be removed there ({e})"))
 }
 /// Keeps what is in a copy in the History folder, once.
 fn keep(c: &Copy, bytes: &[u8], password: Option<&Password>) -> Result<(), String> {
@@ -263,8 +266,7 @@ fn beside(c: &Copy, bytes: &[u8]) -> Done {
         if fs::read(&to).is_ok_and(|b| b == bytes) {
             return remove(c, bytes).map(|_| None);
         }
-        if !to.exists() {
-            fs::rename(&c.file, &to).map_err(|e| format!("it can't be renamed ({e})"))?;
+        if !to.exists() && crate::swap::rename_new(&c.file, &to).map_err(|e| format!("it can't be renamed ({e})"))? {
             let to = to.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             return Ok(Some(format!("Two devices changed \u{201c}{}\u{201d} at the same time. The other version is \u{201c}{to}\u{201d}.", name(c))));
         }
@@ -278,14 +280,20 @@ fn note(c: &Copy, bytes: &[u8]) -> Done {
         return if same(c, bytes) { remove(c, bytes).map(|_| None) } else { Err("only notes are taken in".into()) };
     }
     let main = fs::read(&c.of).map_err(|e| e.to_string())?;
-    if has_all(&String::from_utf8_lossy(&main), &String::from_utf8_lossy(bytes)) {
+    if has_all(&main, bytes) {
         keep(c, bytes, None)?;
         return remove(c, bytes).map(|_| None);
     }
     beside(c, bytes)
 }
-/// Whether every line of `other` is in `text`, in the same order.
-fn has_all(text: &str, other: &str) -> bool {
-    let mut lines = text.lines().map(str::trim_end);
-    other.lines().map(str::trim_end).filter(|l| !l.is_empty()).all(|l| lines.any(|t| t == l))
+/// Whether every line of `other` is in `text`, in the same order. Spaces at the
+/// end of a line and empty lines count too: they make line breaks and
+/// paragraphs in Markdown.
+fn has_all(text: &[u8], other: &[u8]) -> bool {
+    let lines = |t: &[u8]| -> Vec<Vec<u8>> { t.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l).to_vec()).collect() };
+    let (text, mut other) = (lines(text), lines(other));
+    // The end of the last line is no line.
+    other.pop_if(|l| l.is_empty());
+    let mut text = text.iter();
+    other.iter().all(|l| text.any(|t| t == l))
 }

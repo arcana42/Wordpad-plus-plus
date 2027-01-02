@@ -208,6 +208,59 @@ pub struct Extra {
     pub images: Vec<Picture>,
     pub nested: Option<Box<Table>>,
 }
+/// What a text file can't have of these paragraphs: a number for each thing,
+/// which others don't have. The font and its size aren't looked at.
+pub fn losses(blocks: &[Block]) -> Vec<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    fn of(what: impl Hash) -> u64 {
+        let mut h = DefaultHasher::new();
+        what.hash(&mut h);
+        h.finish()
+    }
+    fn table(t: &Table, out: &mut Vec<u64>) {
+        let text: Vec<Vec<Vec<String>>> = t.rows.iter().map(|r| r.iter().map(|c| c.iter().map(|p| p.runs.iter().map(|r| r.1.as_str()).collect()).collect()).collect()).collect();
+        out.push(of(("table", text)));
+        t.rows.iter().flatten().flatten().for_each(|p| para(p, out));
+    }
+    fn para(p: &Paragraph, out: &mut Vec<u64>) {
+        // How a program cuts a text up doesn't matter.
+        let mut runs: Vec<(Font, String)> = vec![];
+        for (font, text) in &p.runs {
+            let font = Font { face: String::new(), size: 0, ..font.clone() };
+            match runs.last_mut() {
+                Some(last) if last.0 == font => last.1.push_str(text),
+                _ => runs.push((font, text.clone())),
+            }
+        }
+        let plain = Font { face: String::new(), size: 0, ..Font::default() };
+        out.extend(runs.iter().filter(|r| r.0 != plain).map(of));
+        let text = || p.runs.iter().map(|r| r.1.as_str()).collect::<String>();
+        if p.layout.list != 0 || p.layout.align > 1 {
+            out.push(of((&p.layout, text())));
+        } else if p.layout != odt::Layout::default() {
+            out.push(of(&p.layout));
+        }
+        out.extend(p.extra.images.iter().map(|i| of(("picture", &i.data))));
+        if let Some(t) = &p.extra.nested {
+            table(t, out);
+        }
+    }
+    let mut out = vec![];
+    for b in blocks {
+        match b {
+            Block::Para(p) => para(p, &mut out),
+            Block::Table(t) => table(t, &mut out),
+        }
+    }
+    out.sort_unstable();
+    out
+}
+/// Whether there is something in `now` that isn't in `agreed`, or more often.
+/// Both are in order.
+pub fn loses_more(agreed: &[u64], now: &[u64]) -> bool {
+    let mut agreed = agreed.iter();
+    now.iter().any(|n| !agreed.by_ref().any(|a| a == n))
+}
 pub fn nested(table: Table) -> Paragraph {
     Paragraph {
         extra: Extra {
@@ -871,7 +924,7 @@ impl Media {
         let mut total = 0;
         for i in 0..zip.len() {
             let file = zip.by_index(i).map_err(|e| e.to_string())?;
-            let name = file.name().to_owned();
+            let name = file.name().map(|n| n.into_owned()).unwrap_or_default();
             if name.starts_with("word/_rels/") && name.ends_with(".xml.rels") {
                 let mut s = String::new();
                 file.take(4 * 1024 * 1024)

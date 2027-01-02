@@ -137,12 +137,21 @@ fn covers(agreed: &Value, now: &Value) -> bool {
 /// Whether Ditto syncs, and is still as the user said yes to in `agreed` when
 /// the device `id` has it too.
 fn still(st: &Syncthing, agreed: &Value, id: &str) -> Result<bool> {
+    Ok(standing(st, agreed, id)?.0)
+}
+/// The same, and whether the device has it. Both as of one moment: two looks
+/// could each see a half of it that was never there together.
+fn standing(st: &Syncthing, agreed: &Value, id: &str) -> Result<(bool, bool)> {
     let folder = ditto(st)?;
     let mut now = terms(st, &folder);
     if let Some(devices) = now["devices"].as_array_mut() {
         devices.retain(|d| d != id);
     }
-    Ok(folder["paused"] != true && covers(agreed, &now))
+    Ok((folder["paused"] != true && covers(agreed, &now), with(&folder, id)))
+}
+/// Whether the device `id` has Ditto now, as `agreed` says.
+pub fn enrolled(st: &Syncthing, agreed: &Value, id: &str) -> Result<bool> {
+    Ok(standing(st, agreed, id)? == (true, true))
 }
 /// Something to ask, and whether yes means that a paused Ditto syncs again.
 #[derive(Clone, PartialEq, Debug)]
@@ -478,7 +487,8 @@ pub fn allow(st: &Syncthing, id: &str, name: &str) -> Result<()> {
 }
 /// The same only if Ditto is still what the user said yes to. That is looked
 /// at again right after, as Syncthing can't check and change at once. False if
-/// it isn't: the device has nothing then. `again` says that an earlier try can
+/// it isn't: the device has nothing then. An error if the device isn't in it
+/// after that, as it can be tried again. `again` says that an earlier try can
 /// have been cut off between the two.
 pub fn allow_if(st: &Syncthing, id: &str, name: &str, agreed: &Value, again: bool) -> Result<bool> {
     if !still(st, agreed, id)? {
@@ -489,17 +499,31 @@ pub fn allow_if(st: &Syncthing, id: &str, name: &str, agreed: &Value, again: boo
     }
     let new = known(st, id)?.is_none();
     let had = with(&ditto(st)?, id);
-    allow(st, id, name)?;
-    if still(st, agreed, id)? {
+    // From here on the device can have the folder, also if this fails.
+    let done = allow(st, id, name).and_then(|_| match standing(st, agreed, id)? {
+        (true, false) => Err("something else in Syncthing took it out of the folder again".into()),
+        (still, _) => Ok(still),
+    });
+    if let Ok(true) = done {
         return Ok(true);
     }
+    match (take_back(st, id, had, new), done) {
+        (Ok(()), done) => done,
+        // Neither done nor undone for certain.
+        (Err(e), _) => Err(format!("{e}. It isn't certain whether “{}” has the folder now: look at who it is shared with in Syncthing, or try again", if name.is_empty() { id.get(..7).unwrap_or(id) } else { name })),
+    }
+}
+/// Undoes `allow` for a device that didn't have the folder, or wasn't known.
+fn take_back(st: &Syncthing, id: &str, had: bool, new: bool) -> Result<()> {
     if !had {
         unshare(st, id)?;
     }
-    if new {
+    // Removing a device takes it out of every folder, so not if someone has
+    // shared another with it since.
+    if new && !list(&st.get("/rest/config/folders")?).any(|f| with(f, id)) {
         st.delete(&format!("/rest/config/devices/{id}"))?;
     }
-    Ok(false)
+    Ok(())
 }
 
 // --- The computer that takes the code
@@ -655,4 +679,134 @@ pub fn give_up(st: &Syncthing, joining: &Joining) -> Result<bool> {
         st.delete(&format!("/rest/config/devices/{}", joining.other))?;
     }
     Ok(false)
+}
+
+/// Lets a device in at a Syncthing that stops answering at any moment, or
+/// where something else changes meanwhile.
+#[cfg(test)]
+pub fn check_allowing() {
+    use std::{io::{Read, Write}, net::TcpListener, sync::{Arc, Mutex}};
+    struct Fake {
+        config: Value,
+        asked: usize,
+        /// The requests whose answers are lost, though they are done.
+        lost: std::ops::Range<usize>,
+        /// What happens once the device has the folder.
+        then: fn(&mut Value),
+        /// What happens once, right after the folder was looked at.
+        after: Option<fn(&mut Value)>,
+    }
+    let (me, new, other) = ("ME", "NEW", "OTHER");
+    let fresh = || json!({
+        "devices": [{ "deviceID": me }, { "deviceID": other }],
+        "folders": [
+            { "id": FOLDER, "path": "/d", "label": "Ditto", "paused": false, "type": "sendreceive", "devices": [{ "deviceID": me }, { "deviceID": other }] },
+            { "id": "music", "path": "/m", "paused": false, "devices": [{ "deviceID": me }] },
+        ],
+    });
+    let fake = Arc::new(Mutex::new(Fake { config: fresh(), asked: 0, lost: 0..0, then: |_| {}, after: None }));
+    let door = TcpListener::bind("127.0.0.1:0").unwrap();
+    let st = Syncthing::at(door.local_addr().unwrap(), me);
+    let inside = fake.clone();
+    std::thread::spawn(move || {
+        for stream in door.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut text, mut part) = (String::new(), [0; 4096]);
+            let body = loop {
+                let n = stream.read(&mut part).unwrap();
+                text.push_str(std::str::from_utf8(&part[..n]).unwrap());
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let long: usize = head.split("Content-Length: ").nth(1).unwrap().lines().next().unwrap().parse().unwrap();
+                if body.len() >= long {
+                    break serde_json::from_str::<Value>(body).unwrap_or_default();
+                }
+            };
+            let mut f = inside.lock().unwrap();
+            let mut words = text.split(' ');
+            let (method, path) = (words.next().unwrap(), words.next().unwrap());
+            let c = &mut f.config;
+            let id = path.rsplit('/').next().unwrap();
+            let answer = match (method, path.split('/').nth(3).unwrap()) {
+                ("GET", "defaults") => json!({}),
+                ("GET", "devices") => c["devices"].clone(),
+                ("GET", "folders") if id == "folders" => c["folders"].clone(),
+                ("GET", "folders") => {
+                    let now = c["folders"][0].clone();
+                    if let Some(after) = f.after.take() {
+                        after(&mut f.config);
+                    }
+                    now
+                }
+                ("POST", "devices") => { c["devices"].as_array_mut().unwrap().push(body); Value::Null }
+                ("PATCH", "folders") => {
+                    body.as_object().unwrap().iter().for_each(|(k, v)| c["folders"][0][k] = v.clone());
+                    if with(&c["folders"][0], "NEW") {
+                        (f.then)(&mut f.config);
+                    }
+                    Value::Null
+                }
+                ("DELETE", "devices") => {
+                    let out = |list: &mut Value| list.as_array_mut().unwrap().retain(|d| d["deviceID"] != id);
+                    out(&mut c["devices"]);
+                    c["folders"].as_array_mut().unwrap().iter_mut().for_each(|f| out(&mut f["devices"]));
+                    Value::Null
+                }
+                what => panic!("{what:?}"),
+            };
+            f.asked += 1;
+            if !f.lost.contains(&(f.asked - 1)) {
+                let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n{answer}");
+            }
+        }
+    });
+    let run = |lost: std::ops::Range<usize>, then: fn(&mut Value)| {
+        *fake.lock().unwrap() = Fake { config: fresh(), asked: 0, lost: 0..0, then, after: None };
+        let agreed = terms_now(&st).unwrap();
+        fake.lock().unwrap().asked = 0;
+        fake.lock().unwrap().lost = lost;
+        let done = allow_if(&st, new, "Laptop", &agreed, false);
+        let f = fake.lock().unwrap();
+        let known = list(&f.config["devices"]).any(|d| d["deviceID"] == new);
+        assert!(with(&f.config["folders"][0], other), "nobody else is taken out");
+        (done, with(&f.config["folders"][0], new), known, f.asked)
+    };
+    let (done, shared, _, all) = run(0..0, |_| {});
+    assert!(done == Ok(true) && shared);
+    for at in 0..all {
+        // One answer is lost: all of it is undone.
+        let (done, shared, known, _) = run(at..at + 1, |_| {});
+        assert!(done.is_err() && !shared && !known, "{at}: {done:?} {shared} {known}");
+        // It stays away: that is said, if the device can have the folder.
+        let (done, shared, known, _) = run(at..1000, |_| {});
+        let why = done.unwrap_err();
+        assert!(!(shared || known) || why.contains("isn't certain"), "{at}: {why}");
+    }
+    // The folder was paused meanwhile, and the device got another one.
+    let (done, shared, known, _) = run(0..0, |c| {
+        c["folders"][0]["paused"] = json!(true);
+        c["folders"][1]["devices"].as_array_mut().unwrap().push(json!({ "deviceID": "NEW" }));
+    });
+    assert!(done == Ok(false) && !shared && known);
+    let (done, shared, known, _) = run(0..0, |c| c["folders"][0]["paused"] = json!(true));
+    assert!(done == Ok(false) && !shared && !known);
+    // Another program took the device out again: it isn't connected, and that
+    // isn't about the folder, so the code stays good.
+    let (done, shared, known, _) = run(0..0, |c| c["folders"][0]["devices"].as_array_mut().unwrap().retain(|d| d["deviceID"] != "NEW"));
+    assert!(done.unwrap_err().contains("took it out") && !shared && !known);
+    // Whether one has it can be looked at again after a crash.
+    *fake.lock().unwrap() = Fake { config: fresh(), asked: 0, lost: 0..0, then: |_| {}, after: None };
+    let agreed = terms_now(&st).unwrap();
+    assert_eq!(enrolled(&st, &agreed, new), Ok(false));
+    allow(&st, new, "Laptop").unwrap();
+    assert_eq!(enrolled(&st, &agreed, new), Ok(true));
+    // It has the paused folder, and then the folder syncs without it: at no
+    // moment it had one that syncs.
+    let mut f = fake.lock().unwrap();
+    f.config["folders"][0]["paused"] = json!(true);
+    f.after = Some(|c| {
+        c["folders"][0]["paused"] = json!(false);
+        c["folders"][0]["devices"].as_array_mut().unwrap().retain(|d| d["deviceID"] != "NEW");
+    });
+    drop(f);
+    assert_eq!(enrolled(&st, &agreed, new), Ok(false));
 }

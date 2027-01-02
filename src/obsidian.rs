@@ -39,15 +39,16 @@ pub struct Note {
 
 impl Note {
     /// The note's file now holds `text`.
-    pub fn written(&mut self, text: &str, root: &Path) {
-        let index = file_index(root);
-        let (_, now) = read_note(text, &self.path, root, &index);
+    /// `index` is the vault's `file_index` after that.
+    pub fn written(&mut self, text: &str, root: &Path, index: &HashMap<String, PathBuf>) {
+        let (_, now) = read_note(text, &self.path, root, index);
         // A picture that was taken out can come back with Undo.
         let gone = std::mem::replace(&mut self.pictures, now.pictures);
         let new = gone.into_iter().filter(|g| !self.pictures.iter().any(|p| p.0 == g.0)).collect::<Vec<_>>();
         self.pictures.extend(new);
         self.text = text.to_owned();
-        self.stamp = crate::drafts::stamp(Some(&self.path));
+        // Of what was written: another program can have changed it since.
+        self.stamp = crate::drafts::stamp_of(&self.path, text.as_bytes());
         self.new = false;
     }
 }
@@ -116,6 +117,8 @@ pub struct Opened {
     pub sections: Vec<Section>,
     pub notes: Vec<Vec<Note>>,
     pub focus: (usize, usize),
+    /// What of the vault isn't shown, and why, to be told.
+    pub left_out: Option<String>,
 }
 
 /// Opens `path` as a vault if it is one, or a note inside one. Returns
@@ -130,123 +133,244 @@ pub fn open(path: &Path) -> Option<Result<Opened>> {
         )));
     }
     if is_vault_path(path) {
-        return Some(open_vault(path).map(|(sections, notes)| Opened { root: path.to_path_buf(), sections, notes, focus: (0, 0) }));
+        return Some(open_vault(path).map(|(sections, notes, left_out)| Opened { root: path.to_path_buf(), sections, notes, focus: (0, 0), left_out }));
     }
     if !path.is_file() || !is_markdown(path) {
         return None;
     }
     let path = &std::path::absolute(path).ok()?;
     let root = vault_of(path)?;
-    let (sections, notes) = open_vault(&root).ok()?;
+    let (sections, notes, left_out) = open_vault(&root).ok()?;
     // The path given can be written another way than the vault's.
     let real = std::fs::canonicalize(path).ok();
     let is = |n: &Note| n.path == *path || n.path.file_name().zip(path.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) && std::fs::canonicalize(&n.path).ok() == real;
     let focus = notes.iter().enumerate().find_map(|(s, list)| list.iter().position(is).map(|p| (s, p)))?;
-    Some(Ok(Opened { root, sections, notes, focus }))
+    Some(Ok(Opened { root, sections, notes, focus, left_out }))
 }
 
-/// Reads a vault: sections of pages, with where each page came from. The
-/// note `focus` is shown first, when given.
-pub fn open_vault(root: &Path) -> Result<(Vec<Section>, Vec<Vec<Note>>)> {
-    let index = file_index(root);
-    let mut sections = vec![];
-    let mut notes = vec![];
-    let mut budget = 5000;
-    walk(root, root, "", &index, &mut sections, &mut notes, &mut budget, 0)?;
-    if sections.is_empty() {
-        return Err("This Obsidian vault has no notes (.md files).".into());
+/// How much of a vault is read: notes, folders in folders, and files that
+/// pictures are looked for in.
+const NOTES: usize = 5000;
+const DEEP: usize = 64;
+const FILES: usize = 200_000;
+
+/// Reads a vault: sections of pages, with where each page came from, and what
+/// was left out, if anything.
+#[allow(clippy::type_complexity)]
+pub fn open_vault(root: &Path) -> Result<(Vec<Section>, Vec<Vec<Note>>, Option<String>)> {
+    let Files { index, all, unread } = index_up_to(root, FILES);
+    let mut v = Vault { root, index: &index, sections: vec![], notes: vec![], count: 0, seen: HashSet::new(), left: vec![], more: 0, told: HashSet::new() };
+    if !all {
+        v.leave(root, &format!("it has more than {FILES} files, so some pictures can be missing"));
     }
-    Ok((sections, notes))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk(
-    root: &Path,
-    dir: &Path,
-    group: &str,
-    index: &HashMap<String, PathBuf>,
-    sections: &mut Vec<Section>,
-    notes: &mut Vec<Vec<Note>>,
-    budget: &mut usize,
-    depth: usize,
-) -> Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| !p.file_name().is_some_and(|n| hidden(&n.to_string_lossy())))
-        .collect();
-    entries.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    let name = if group.is_empty() {
-        dir.file_name().map_or_else(|| "Vault".into(), |n| n.to_string_lossy().into_owned())
-    } else {
-        group.to_owned()
-    };
-    let mut pages = vec![];
-    let mut section_notes = vec![];
-    for p in entries.iter().filter(|p| p.is_file() && is_markdown(p)) {
-        if *budget == 0 {
-            break;
+    v.walk(root, "", 0)?;
+    for (p, why) in &unread {
+        // What can't be read at all was told already.
+        if !v.told.contains(p) {
+            v.leave(p, &format!("it couldn't be looked at for pictures ({why})"));
         }
-        *budget -= 1;
-        let (text, stamp) = crate::drafts::read_stamped(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let text = String::from_utf8_lossy(&text);
-        let (blocks, mut note) = read_note(&text, p, root, index);
-        note.stamp = stamp;
-        let title = p.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        // A note that starts with its own name as a heading already has a
-        // title, so the page gets no second one.
-        let named = match blocks.first() {
-            Some(Block::Para(p)) if heading(p) == Some(1) => {
-                let text: String = p.runs.iter().map(|r| r.1.as_str()).collect();
-                text.trim().eq_ignore_ascii_case(title.trim())
+    }
+    let left_out = (!v.left.is_empty()).then(|| {
+        let more = if v.more > 0 { format!("\n\u{2026} and {} more", v.more) } else { String::new() };
+        format!("Not all of this vault is shown. The rest stays as it is in its folder.\n\n{}{more}", v.left.join("\n"))
+    });
+    if v.sections.is_empty() {
+        return Err(left_out.unwrap_or_else(|| "This Obsidian vault has no notes (.md files).".into()));
+    }
+    Ok((v.sections, v.notes, left_out))
+}
+struct Vault<'a> {
+    root: &'a Path,
+    index: &'a HashMap<String, PathBuf>,
+    sections: Vec<Section>,
+    notes: Vec<Vec<Note>>,
+    count: usize,
+    seen: HashSet<PathBuf>,
+    /// What isn't shown and why, the first few, and how many there are more.
+    left: Vec<String>,
+    more: usize,
+    told: HashSet<PathBuf>,
+}
+impl Vault<'_> {
+    fn leave(&mut self, path: &Path, why: &str) {
+        self.told.insert(path.to_path_buf());
+        if self.left.len() < 8 {
+            let path = path.strip_prefix(self.root).ok().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+            self.left.push(format!("\u{2022} {}: {why}", path.display()));
+        } else {
+            self.more += 1;
+        }
+    }
+    fn walk(&mut self, dir: &Path, group: &str, depth: usize) -> Result<()> {
+        if !first_time(dir, &mut self.seen) {
+            return Ok(());
+        }
+        let mut entries = vec![];
+        match std::fs::read_dir(dir) {
+            Ok(all) => {
+                for e in all {
+                    match e {
+                        Ok(e) => entries.push(e.path()),
+                        Err(e) => self.leave(dir, &format!("some of it can't be read ({e})")),
+                    }
+                }
             }
-            _ => false,
-        };
-        let mut all = if named { vec![] } else { vec![title_block(&title)] };
-        all.extend(blocks);
-        pages.push(Page { title, level: 1, blocks: all, origin: crate::onenote::Origin::new() });
-        section_notes.push(note);
-    }
-    if !pages.is_empty() {
-        sections.push(Section { name: name.clone(), color: None, pages });
-        notes.push(section_notes);
-    }
-    if depth < 12 {
-        for p in entries.iter().filter(|p| p.is_dir()) {
-            let child = p.file_name().unwrap().to_string_lossy().into_owned();
-            let group = if group.is_empty() && depth == 0 { child } else { format!("{name} › {child}") };
-            walk(root, p, &group, index, sections, notes, budget, depth + 1)?;
+            Err(e) if depth == 0 => return Err(format!("{}: {e}", dir.display())),
+            Err(e) => self.leave(dir, &format!("it can't be read ({e})")),
         }
+        entries.retain(|p| !p.file_name().is_some_and(|n| hidden(&n.to_string_lossy())));
+        entries.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        let name = if group.is_empty() {
+            dir.file_name().map_or_else(|| "Vault".into(), |n| n.to_string_lossy().into_owned())
+        } else {
+            group.to_owned()
+        };
+        let mut pages = vec![];
+        let mut section_notes = vec![];
+        for p in entries.iter().filter(|p| is_markdown(p) && p.is_file()) {
+            if !within(self.root, p) {
+                self.leave(p, OUTSIDE);
+                continue;
+            }
+            if self.count >= NOTES {
+                self.leave(p, &format!("Wordpad++ shows {NOTES} notes at most"));
+                continue;
+            }
+            let (text, stamp) = match crate::drafts::read_stamped(p) {
+                Ok(read) => read,
+                Err(e) => {
+                    self.leave(p, &format!("it can't be read ({e})"));
+                    continue;
+                }
+            };
+            // Saving it would replace what can't be read.
+            let Ok(text) = String::from_utf8(text) else {
+                self.leave(p, "it isn't UTF-8 text");
+                continue;
+            };
+            self.count += 1;
+            let (blocks, mut note) = read_note(&text, p, self.root, self.index);
+            note.stamp = stamp;
+            let title = p.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            // A note that starts with its own name as a heading already has a
+            // title, so the page gets no second one.
+            let named = match blocks.first() {
+                Some(Block::Para(p)) if heading(p) == Some(1) => {
+                    let text: String = p.runs.iter().map(|r| r.1.as_str()).collect();
+                    text.trim().eq_ignore_ascii_case(title.trim())
+                }
+                _ => false,
+            };
+            let mut all = if named { vec![] } else { vec![title_block(&title)] };
+            all.extend(blocks);
+            pages.push(Page { title, level: 1, blocks: all, origin: crate::onenote::Origin::new() });
+            section_notes.push(note);
+        }
+        if !pages.is_empty() {
+            self.sections.push(Section { name: name.clone(), color: None, pages });
+            self.notes.push(section_notes);
+        }
+        for p in entries.iter().filter(|p| p.is_dir()) {
+            if !within(self.root, p) {
+                self.leave(p, OUTSIDE);
+            } else if depth >= DEEP {
+                self.leave(p, "it is in too many folders");
+            } else {
+                let child = p.file_name().unwrap().to_string_lossy().into_owned();
+                let group = if group.is_empty() && depth == 0 { child } else { format!("{name} › {child}") };
+                self.walk(p, &group, depth + 1)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
+const OUTSIDE: &str = "it is a link to a place outside the vault";
 
 fn is_markdown(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
-/// Every file in the vault by lower-case name, for ![[name]] embeds.
-fn file_index(root: &Path) -> HashMap<String, PathBuf> {
-    let mut index = HashMap::new();
+/// Whether a folder wasn't looked at before. A link in a vault can lead back
+/// to a folder that holds it, and following those has no end.
+fn first_time(dir: &Path, seen: &mut HashSet<PathBuf>) -> bool {
+    seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+/// Whether a file or folder that was found in the vault really is in it, and
+/// not behind a link that leads out. Only a link can do that, as the folders
+/// above it were looked at.
+fn within(root: &Path, path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()) || really_in(root, path)
+}
+/// The same for a path where any part can be a link, or isn't there yet.
+pub(crate) fn really_in(root: &Path, path: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else { return false };
+    let there = path.ancestors().find(|p| std::fs::symlink_metadata(p).is_ok());
+    there.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p.starts_with(root)))
+}
+
+/// Every file in the vault by lower-case name, for ![[name]] embeds. Of
+/// several with the same name it has the one in the fewest folders.
+pub fn file_index(root: &Path) -> HashMap<String, PathBuf> {
+    index_up_to(root, FILES).index
+}
+/// The files of a vault by their names.
+pub(crate) struct Files {
+    pub index: HashMap<String, PathBuf>,
+    /// There aren't more of them.
+    pub all: bool,
+    /// The folders that couldn't be read, or not to the end, and why.
+    pub unread: Vec<(PathBuf, String)>,
+}
+/// The same of so many files at most, with what is missing.
+pub(crate) fn index_up_to(root: &Path, most: usize) -> Files {
+    let mut index: HashMap<String, PathBuf> = HashMap::new();
+    let mut unread = vec![];
     let mut stack = vec![root.to_path_buf()];
-    let mut budget = 20000;
+    let mut count = 0;
+    let mut seen = HashSet::new();
+    let order = |p: &Path| (p.components().count(), p.to_string_lossy().to_lowercase());
     while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if !first_time(&dir, &mut seen) {
+            continue;
+        }
+        let all = match std::fs::read_dir(&dir) {
+            Ok(all) => all,
+            Err(e) => {
+                unread.push((dir, e.to_string()));
+                continue;
+            }
+        };
+        let mut wrong = None;
+        for e in all {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    wrong = Some(e.to_string());
+                    continue;
+                }
+            };
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            if hidden(&name) {
+            // What can't be told to be no link can be one.
+            if hidden(&name) || e.file_type().map_or(true, |t| t.is_symlink()) && !really_in(root, &p) {
                 continue;
             }
             if p.is_dir() {
                 stack.push(p);
-            } else if budget > 0 {
-                budget -= 1;
-                index.entry(name.to_lowercase()).or_insert(p);
+                continue;
+            }
+            count += 1;
+            if count > most {
+                return Files { index, all: false, unread };
+            }
+            let here = index.entry(name.to_lowercase()).or_insert_with(|| p.clone());
+            if order(&p) < order(here) {
+                *here = p;
             }
         }
+        unread.extend(wrong.map(|why| (dir, why)));
     }
-    index
+    Files { index, all: true, unread }
 }
 
 /// The page title line, as OneNote pages show it.
@@ -351,15 +475,17 @@ struct Reader<'a> {
     noted: bool,
 }
 
+/// What of Obsidian's Markdown is read.
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS)
+    .union(Options::ENABLE_WIKILINKS)
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_MATH);
+
 impl<'a> Reader<'a> {
     fn read(text: &'a str, from: Pictures<'a>) -> Self {
-        let options = Options::ENABLE_TABLES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-            | Options::ENABLE_WIKILINKS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_MATH;
         let mut r = Reader {
             blocks: vec![],
             para: None,
@@ -381,7 +507,7 @@ impl<'a> Reader<'a> {
             end: 0,
             noted: false,
         };
-        for (event, at) in Parser::new_ext(text, options).into_offset_iter() {
+        for (event, at) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
             r.event(event, at);
         }
         r.flush();
@@ -475,17 +601,10 @@ impl<'a> Reader<'a> {
             Pictures::Named(_) => return self.other_embed(source),
         };
         let name = dest.split('|').next().unwrap_or(dest).trim();
-        let decoded = percent_decode(name);
-        let found = if wiki {
-            let base = Path::new(&decoded).file_name().map(|n| n.to_string_lossy().to_lowercase());
-            base.and_then(|b| place.index.get(&b).cloned())
-                .or_else(|| Some(place.root.join(&decoded)).filter(|p| p.is_file()))
-        } else {
-            [place.note_dir.join(&decoded), place.root.join(&decoded)]
-                .into_iter()
-                .find(|p| p.is_file())
-        };
+        let found = leads_to(&place.root, &place.note_dir, place.index, name, wiki);
+        // Looked at again right before it is read: links can have changed.
         let picture = found
+            .filter(|p| really_in(&place.root, p))
             .and_then(|p| crate::files::read(&p).ok())
             .filter(|d| crate::layout::insertable(d))
             .and_then(|d| {
@@ -787,17 +906,86 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The file of the vault that an embed in a note in `note_dir` is of.
+fn leads_to(root: &Path, note_dir: &Path, index: &HashMap<String, PathBuf>, name: &str, wiki: bool) -> Option<PathBuf> {
+    // A wiki link has a name as it is, and an address has it coded: `%20` for a
+    // space. As not every program keeps to that, the other way comes second.
+    let decoded = percent_decode(name);
+    let ways = if wiki { [name, &decoded] } else { [&decoded, name] };
+    let found = ways.into_iter().take(if decoded == name { 1 } else { 2 }).find_map(|name| {
+        let file = |dir: &Path| inside(root, dir, name).filter(|p| p.is_file() && really_in(root, p));
+        // As in Obsidian: `./` is beside the note, and else a place counted from
+        // the vault's own folder comes first.
+        let beside = name.starts_with("./") || name.starts_with("../");
+        if !wiki || beside {
+            return file(note_dir).or_else(|| file(root).filter(|_| !beside));
+        }
+        let parts: Vec<String> = name.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_lowercase).collect();
+        let named = || parts.last().and_then(|b| index.get(b).cloned()).filter(|p| really_in(root, p));
+        // A folder that is named counts, also if it is in others.
+        let fits = |p: &PathBuf| p.components().rev().zip(parts.iter().rev()).all(|(a, b)| a.as_os_str().to_string_lossy().to_lowercase() == *b);
+        file(root).or_else(|| file(note_dir)).or_else(|| named().filter(|p| parts.len() == 1 || fits(p)))
+    });
+    found
+}
+/// An embed of the file `at` for a note in `note_dir`, which leads to that
+/// one and no other. `way` is what comes before the file's name in a wiki link.
+fn embed_of(root: &Path, note_dir: &Path, way: &str, at: &Path) -> String {
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    let link = format!("{way}{name}");
+    // Read as the note will be: some signs mean something else in Markdown.
+    let right = |text: &str| {
+        let image = |e| if let Event::Start(Tag::Image { link_type, dest_url, .. }) = e { Some((dest_url, matches!(link_type, LinkType::WikiLink { .. }))) } else { None };
+        let found = Parser::new_ext(text, OPTIONS).find_map(image).and_then(|(link, wiki)| leads_to(root, note_dir, &HashMap::new(), &link, wiki));
+        found.is_some_and(|p| crate::files::is_same(&p, at))
+    };
+    // These mean something else in a wiki link, or with others in the line.
+    let wiki = format!("![[{link}]]");
+    if !link.contains(['#', '^', '[', ']', '|', '\\', '$', '`']) && right(&wiki) {
+        return wiki;
+    }
+    // An address can have them coded. It is counted from the note.
+    let same = note_dir.components().zip(at.components()).take_while(|(a, b)| a == b).count();
+    let up = note_dir.components().count() - same;
+    let down: Vec<String> = at.components().skip(same).map(|c| percent_encode(&c.as_os_str().to_string_lossy())).collect();
+    let address = format!("![]({}{})", if up == 0 { "./".into() } else { "../".repeat(up) }, down.join("/"));
+    if right(&address) { address } else { wiki }
+}
+fn percent_encode(name: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ',' | '~' | '+' | '=' | '@' | '!');
+    name.chars().map(|c| if plain(c) { c.to_string() } else { c.to_string().bytes().map(|b| format!("%{b:02X}")).collect() }).collect()
+}
+/// Where a note's link leads from `dir`, if that is in the vault. A note can
+/// come from anyone: a link to elsewhere isn't even looked at, since on
+/// Windows looking at `//host/share/a.png` signs in to that computer. A path
+/// that starts with a slash begins at the vault's folder, as in Obsidian.
+fn inside(root: &Path, dir: &Path, link: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let rooted = link.starts_with(['/', '\\']);
+    let mut path = if rooted { root.to_path_buf() } else { dir.to_path_buf() };
+    for part in Path::new(link.trim_start_matches(['/', '\\'])).components() {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if path != root && path.starts_with(root) => {
+                path.pop();
+            }
+            _ => return None,
+        }
+    }
+    path.starts_with(root).then_some(path)
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
+    let digit = |i: usize| bytes.get(i).and_then(|b| (*b as char).to_digit(16));
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
+        if let (b'%', Some(a), Some(b)) = (bytes[i], digit(i + 1), digit(i + 2)) {
+            out.push((a * 16 + b) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -808,25 +996,21 @@ fn percent_decode(s: &str) -> String {
 // ----- Writing Markdown ----------------------------------------------------
 
 /// Where new pictures go: the vault's attachment folder if one is set,
-/// otherwise beside the note.
-fn attachment_folder(root: &Path, note_dir: &Path) -> PathBuf {
-    let setting = std::fs::read_to_string(root.join(".obsidian/app.json"))
-        .ok()
-        .and_then(|s| {
-            let at = s.find("\"attachmentFolderPath\"")?;
-            let rest = &s[at + 22..];
-            let start = rest.find('"')? + 1;
-            let end = rest[start..].find('"')? + start;
-            Some(rest[start..end].to_owned())
-        })
-        .unwrap_or_default();
-    if setting.is_empty() || setting == "/" {
-        root.to_path_buf()
-    } else if let Some(rel) = setting.strip_prefix("./") {
-        note_dir.join(rel)
-    } else {
-        root.join(setting)
-    }
+/// otherwise its top folder. That also where the setting leads out of the
+/// vault, which someone else can have made, or its name isn't text. With how a
+/// link starts that leads there: a name alone can be that of another file, now
+/// or later.
+fn attachment_folder(root: &Path, note_dir: &Path) -> (PathBuf, String) {
+    let all = std::fs::read(root.join(".obsidian/app.json")).ok().and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok());
+    let setting = all.as_ref().and_then(|a| a["attachmentFolderPath"].as_str()).unwrap_or_default();
+    let (from, folder) = match setting.strip_prefix("./") {
+        Some(beside) => (note_dir, inside(root, note_dir, beside)),
+        None => (root, inside(root, root, setting)),
+    };
+    let Some(folder) = folder.filter(|f| really_in(root, f)) else { return (root.to_path_buf(), String::new()) };
+    let (way, start) = if from == root { (folder.strip_prefix(root), "") } else { folder.strip_prefix(from).map_or_else(|_| (folder.strip_prefix(root), ""), |w| (Ok(w), "./")) };
+    let way: String = way.map_or_else(|_| String::new(), |w| w.components().map(|c| format!("{}/", c.as_os_str().to_string_lossy())).collect());
+    if way.contains('\u{fffd}') { (root.to_path_buf(), String::new()) } else { (folder, format!("{start}{way}")) }
 }
 
 /// Writes a page as Markdown. New pictures are saved as files in the vault.
@@ -918,20 +1102,30 @@ pub fn save_file(a: &Attachment, note: &Note, root: &Path) -> Result<Option<Stri
 }
 /// The same file again is the one there already; another one with its name
 /// gets a number.
-fn save_new(stem: &str, ext: &str, data: &[u8], note: &Note, root: &Path) -> Result<String> {
-    let folder = attachment_folder(root, note.path.parent().unwrap_or(root));
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+pub(crate) fn save_new(stem: &str, ext: &str, data: &[u8], note: &Note, root: &Path) -> Result<String> {
+    let note_dir = note.path.parent().unwrap_or(root);
+    let (place, way) = attachment_folder(root, note_dir);
+    std::fs::create_dir_all(&place).map_err(|e| e.to_string())?;
+    // Where it really is, so that no link leads elsewhere from here on.
+    let real = std::fs::canonicalize(&place).and_then(|f| Ok((std::fs::canonicalize(root)?, f))).map_err(|e| format!("{}: {e}", place.display()))?;
+    let folder = Some(real.1).filter(|f| f.starts_with(&real.0)).ok_or_else(|| format!("{} leads out of the vault, so nothing was saved there.", place.display()))?;
     let mut name = format!("{stem}{ext}");
-    let mut n = 1;
-    while folder.join(&name).exists() {
-        if std::fs::read(folder.join(&name)).is_ok_and(|d| d == data) {
-            return Ok(format!("![[{name}]]"));
+    for n in 2..10_000 {
+        let at = folder.join(&name);
+        match std::fs::symlink_metadata(&at) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if crate::files::make_new(&at, data)? {
+                    return Ok(embed_of(root, note_dir, &way, &place.join(&name)));
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", at.display())),
+            // A link takes the name, and isn't followed.
+            Ok(m) if m.is_file() && m.len() == data.len() as u64 && std::fs::read(&at).is_ok_and(|d| d == data) => return Ok(embed_of(root, note_dir, &way, &place.join(&name))),
+            Ok(_) => {}
         }
-        n += 1;
         name = format!("{stem} {n}{ext}");
     }
-    crate::files::write_bytes(&folder.join(&name), data)?;
-    Ok(format!("![[{name}]]"))
+    Err(format!("There are too many files named \u{201c}{stem}{ext}\u{201d} in the vault."))
 }
 
 /// How long the embed is that `s` starts with: `![[note]]`, or a picture
@@ -1066,7 +1260,13 @@ pub fn apply_renames(root: &Path, sections: &[Tabs]) -> Result<(Vec<Vec<PathBuf>
         }
         // What is there already is in the way, unless it moves as well.
         let there = |p: &Path| lower(p) == name && !files.iter().chain(&folders).any(|m| m.0 == p);
-        if std::fs::read_dir(&parent).into_iter().flatten().flatten().any(|e| there(&e.path())) {
+        let unread = |e: std::io::Error| format!("{} can't be read, so nothing was renamed: {e}", parent.display());
+        let all = match std::fs::read_dir(&parent) {
+            Ok(all) => all.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>().map_err(unread)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(unread(e)),
+        };
+        if all.iter().any(|p| there(p)) {
             let what = if new { "Give the new note" } else { "Choose" };
             return Err(format!("{} already exists. {what} another name.", target.display()));
         }
@@ -1097,10 +1297,13 @@ pub fn apply_renames(root: &Path, sections: &[Tabs]) -> Result<(Vec<Vec<PathBuf>
     let mut done = vec![];
     for step in steps {
         if let Err(err) = move_all(step, &mut done) {
-            for (from, to) in done.iter().rev() {
-                let _ = std::fs::rename(to, from);
-            }
-            return Err(err);
+            let back = |(from, to): &(PathBuf, PathBuf)| match rename(to, from) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("\n{}: there is another \u{201c}{}\u{201d} now", to.display(), from.file_name().unwrap_or_default().to_string_lossy())),
+                Err(e) => Some(format!("\n{}: {e}", to.display())),
+            };
+            let stuck: String = done.iter().rev().filter_map(back).collect();
+            return Err(if stuck.is_empty() { err } else { format!("{err}\n\nThese couldn't get their old names back:{stuck}") });
         }
     }
     let paths = sections
@@ -1110,30 +1313,51 @@ pub fn apply_renames(root: &Path, sections: &[Tabs]) -> Result<(Vec<Vec<PathBuf>
         .collect();
     Ok((paths, folders.len() + files.len()))
 }
+/// Whether two names that differ in case at most are the same file or folder.
+fn is_one(a: &Path, b: &Path) -> bool {
+    if a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    #[cfg(unix)]
+    let same = std::fs::symlink_metadata(a).is_ok_and(|a| std::fs::symlink_metadata(b).is_ok_and(|b| {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }));
+    #[cfg(not(unix))]
+    let same = crate::files::is_same(a, b);
+    a == b || same
+}
+/// Gives a file or folder another name; false if that is another one's.
+fn rename(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if is_one(from, to) { std::fs::rename(from, to).map(|_| true) } else { crate::swap::rename_new(from, to) }
+}
 /// Moves files or folders of which some may take the names of others. Each
 /// move made goes into `done`.
-fn move_all(mut moves: Vec<(PathBuf, PathBuf)>, done: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+pub(crate) fn move_all(mut moves: Vec<(PathBuf, PathBuf)>, done: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let taken = |to: &Path| format!("Another program has just made {}, so nothing was renamed. Save again.", to.display());
     let mut go = |from: &Path, to: &Path| -> Result<()> {
-        std::fs::rename(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+        if !rename(from, to).map_err(|e| format!("{}: {e}", from.display()))? {
+            return Err(taken(to));
+        }
         done.push((from.to_path_buf(), to.to_path_buf()));
         Ok(())
     };
     while !moves.is_empty() {
         // One whose new name is free, or is its own in another case.
-        let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
-        let free = moves.iter().position(|(from, to)| same(from, to) || !to.exists());
-        match free {
-            Some(i) => {
-                let (from, to) = moves.remove(i);
-                go(&from, &to)?;
-            }
-            // They trade names: one steps aside.
-            None => {
-                let aside = moves[0].0.with_file_name(format!(".wordpad-{}", uuid::Uuid::new_v4().simple()));
-                go(&moves[0].0, &aside)?;
-                moves[0].0 = aside;
-            }
+        let free = moves.iter().position(|(from, to)| is_one(from, to) || std::fs::symlink_metadata(to).is_err());
+        if let Some(i) = free {
+            let (from, to) = moves.remove(i);
+            go(&from, &to)?;
+            continue;
         }
+        // Names that aren't of one that moves as well never get free.
+        if let Some((_, to)) = moves.iter().find(|(_, to)| !moves.iter().any(|(from, _)| is_one(from, to))) {
+            return Err(taken(to));
+        }
+        // They trade names: one steps aside, and the next can go.
+        let aside = moves[0].0.with_file_name(format!(".wordpad-{}", uuid::Uuid::new_v4().simple()));
+        go(&moves[0].0, &aside)?;
+        moves[0].0 = aside;
     }
     Ok(())
 }
@@ -1154,7 +1378,7 @@ pub fn objects_left_out(sections: &[Section]) -> usize {
 pub fn save_vault(path: &Path, sections: &[Section]) -> Result<PathBuf> {
     let dir = crate::onenote_write::new_folder(path.to_path_buf())?;
     std::fs::create_dir_all(dir.join(".obsidian")).map_err(|e| e.to_string())?;
-    crate::files::write_bytes(
+    crate::files::write_new(
         &dir.join(".obsidian/app.json"),
         b"{\n  \"attachmentFolderPath\": \"attachments\"\n}\n",
     )?;
@@ -1186,7 +1410,7 @@ pub fn save_vault(path: &Path, sections: &[Section]) -> Result<PathBuf> {
                 ..Default::default()
             };
             let text = write_note(&page.blocks, &note, &dir)?;
-            crate::files::write_bytes(&note.path, text.as_bytes())?;
+            crate::files::write_new(&note.path, text.as_bytes())?;
         }
     }
     Ok(dir)

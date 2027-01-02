@@ -687,6 +687,33 @@ impl Editor {
         // GT_USECRLF | GT_NOHIDDENTEXT excludes hidden hyperlink instructions.
         Ok(String::from_utf16_lossy(&self.text_units(9)?))
     }
+    /// Whether there is something here that a text file can't have: pictures,
+    /// tables, embedded objects, emphasis, colors, links and paragraph layout.
+    /// The font and its size aren't looked at: they are how a text is shown.
+    pub unsafe fn text_loses(self) -> bool {
+        // A picture or object, and the start of a table's row.
+        if self.raw_text().map_or(true, |t| t.iter().any(|c| matches!(c, 0xfffc | 0xfff9))) {
+            return true;
+        }
+        let mut selection = Range::default();
+        let mut scroll: POINT = zeroed();
+        self.msg(WM_USER + 52, 0, mut_ptr(&mut selection));
+        self.msg(WM_USER + 221, 0, mut_ptr(&mut scroll));
+        let mask = self.msg(WM_USER + 69, 0, 0);
+        let shown = self.pause_drawing();
+        self.msg(EM_SETSEL, 0, -1);
+        let (font, para) = (self.format(), self.para());
+        self.msg(WM_USER + 55, 0, ptr(&selection));
+        self.msg(WM_USER + 222, 0, ptr(&scroll));
+        self.msg(WM_USER + 69, 0, mask);
+        self.resume_drawing(shown);
+        // The mask has only what is the same everywhere.
+        const LINK: u32 = 0x20;
+        let plain = |bit: u32| font.mask & bit == bit && font.effects & bit == 0;
+        let same = |bit: u32| font.mask & bit == bit && font.effects & bit == bit;
+        let usual = para.mask & 8 != 0 && para.align <= 1 && para.mask & 0x20 != 0 && para.numbering == 0;
+        !([BOLD, ITALIC, UNDERLINE, STRIKE, LINK].into_iter().all(plain) && same(COLOR) && font.effects & (SUBSCRIPT | SUPERSCRIPT) == 0 && usual)
+    }
     pub unsafe fn raw_text(self) -> files::Result<Vec<u16>> {
         self.text_units(4)
     }

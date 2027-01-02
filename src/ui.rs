@@ -9,6 +9,7 @@ pub(crate) mod floats;
 pub(crate) mod flyout;
 pub(crate) mod notebook;
 use notebook::{SIDEBAR, TABS_HEIGHT};
+pub mod pdf_view;
 mod picker;
 mod ribbon;
 
@@ -347,7 +348,9 @@ impl App {
     pub unsafe fn track_bounds(&self) -> (i32, i32) {
         let (w, h) = self.dimensions();
         let b = self.page(w, h);
-        (self.px(b.1), self.px(b.3))
+        // A PDF that is wider than the window has a bar under it.
+        let under = self.pdf().filter(|p| !p.pages.is_null()).map_or(0, |p| self.px(b.3) - p.reach().1);
+        (self.px(b.1), self.px(b.3) - under.max(0))
     }
     /// Where the track is, also while View, Scroll bar hides it: then it shows
     /// when the pointer comes there, unless there is nothing to scroll.
@@ -392,12 +395,12 @@ impl App {
                 (RESET, Box2(w - 91, h - 29, 48, 28)),
                 (PLUS, Box2(w - 43, h - 29, 30, 28)),
             ]);
-            if w >= 740 {
+            if w >= 740 && self.pdf.borrow().is_none() {
                 v.push((PREVIEW, Box2(w - 251, h - 28, 112, 26)));
             }
         }
         if !self.folded.get() {
-            ribbon::add(&mut v, w);
+            if self.pdf.borrow().is_some() { pdf_view::tools(&mut v, w) } else { ribbon::add(&mut v, w) }
         }
         v.extend(self.notebook_buttons(w, self.page(w, h)));
         let row = self.ribbon_bottom() + 7;
@@ -408,8 +411,30 @@ impl App {
                 (REPLACE_ALL, Box2(559, row, 87, 32)),
                 (HIDE, Box2(w - 50, row, 32, 32)),
             ]);
+            if self.pdf.borrow().is_some() {
+                v.retain(|b| !matches!(b.0, REPLACE | REPLACE_ALL));
+            }
         }
         v
+    }
+    pub fn shown_zoom(&self) -> i32 {
+        self.pdf().map_or(self.zoom.get(), |p| p.view.borrow().percent())
+    }
+    /// Draws the scroll bar, at its place in the window.
+    pub unsafe fn draw_track(&self, dc: HDC) {
+        let c = Canvas { dc, app: self };
+        let pick = |dark, light| if self.dark.get() { dark } else { light };
+        let (w, h) = self.dimensions();
+        let page = self.page(w, h);
+        let end = page.1 + (self.track_bounds().1 * 96 + self.dpi / 2) / self.dpi;
+        let (top, size, enabled) = self.scroll_thumb();
+        let tint = pick(0x999999, 0x8194ad);
+        c.fill(Box2(w - 18, page.1, 18, page.3), pick(0x1a1a1a, 0xf5f7fa));
+        c.glyph(Box2(w - 18, page.1, 14, 16), "\u{e70e}", 9, tint);
+        c.glyph(Box2(w - 18, end - 16, 14, 16), "\u{e70d}", 9, tint);
+        if enabled {
+            c.round(Box2(w - 14, top, 6, size), tint, 6);
+        }
     }
     pub unsafe fn hit(&self, p: POINT) -> u16 {
         self.buttons()
@@ -473,18 +498,26 @@ impl App {
         );
         e.msg(WM_USER + 72, 0, isize::from(self.wrap.get() == NOWRAP));
         e.msg(WM_USER + 225, self.zoom.get() as usize, 100);
-        ShowWindow(e.0, SW_SHOWNA);
+        let pdf = self.pdf();
+        ShowWindow(e.0, if pdf.is_some() { SW_HIDE } else { SW_SHOWNA });
         self.position_areas(true);
         for (h, x) in [(self.search, 26), (self.replace, 300)] {
             MoveWindow(h, p(x), p(self.ribbon_bottom() + 14), p(166), p(20), 1);
             ShowWindow(
                 h,
-                if self.finding.get() {
+                if self.finding.get() && (h == self.search || pdf.is_none()) {
                     SW_SHOWNA
                 } else {
                     SW_HIDE
                 },
             );
+        }
+        if let Some(pdf) = pdf {
+            let most = self.pdf_side(b).1;
+            self.page_scroll.set(self.page_scroll.get().min(most));
+            // A scroll bar that is always there has room of its own.
+            let bar = if self.scrollbar.get() { 18 } else { 0 };
+            pdf.place(RECT { left: p(b.0), top: p(b.1), right: p(b.0 + b.2 - bar), bottom: p(b.1 + b.3) });
         }
         self.redraw();
     }
@@ -592,19 +625,7 @@ impl App {
         }
         c.fill(page, paper);
         if self.track_visible() {
-            let (top, size, enabled) = self.scroll_thumb();
-            let tint = pick(0x999999, 0x8194ad);
-            c.fill(Box2(w - 18, page.1, 18, page.3), pick(0x1a1a1a, 0xf5f7fa));
-            c.glyph(Box2(w - 18, page.1, 14, 16), "\u{e70e}", 9, tint);
-            c.glyph(
-                Box2(w - 18, page.1 + page.3 - 16, 14, 16),
-                "\u{e70d}",
-                9,
-                tint,
-            );
-            if enabled {
-                c.round(Box2(w - 14, top, 6, size), tint, 6);
-            }
+            self.draw_track(dc);
         }
         // Under notebook tabs the edge is the tab strip's border, as on
         // Linux; the page tabs' strip has no light edge.
@@ -644,6 +665,9 @@ impl App {
         let bottom = self.ribbon_bottom();
         if self.finding.get() {
             for (x, field) in [(18, self.search), (292, self.replace)] {
+                if field == self.replace && self.pdf.borrow().is_some() {
+                    continue;
+                }
                 let b = Box2(x, bottom + 7, 182, 32);
                 c.round(b, pick(0x232323, 0xffffff), 5);
                 c.fill(
@@ -684,19 +708,22 @@ impl App {
         }
         if self.status.get() {
             c.fill(Box2(0, h - 30, w, 1), line);
-            let caret = editor.msg(EM_LINEFROMCHAR, usize::MAX, 0) + 1;
+            let pdf = self.pdf.borrow().is_some();
+            if !pdf {
+                let caret = editor.msg(EM_LINEFROMCHAR, usize::MAX, 0) + 1;
+                c.text(
+                    Box2(18, h - 30, 82, 30),
+                    &format!("Ln {caret}"),
+                    12,
+                    dim,
+                    400,
+                    "Segoe UI",
+                    DT_LEFT,
+                );
+                c.fill(Box2(98, h - 23, 1, 16), line);
+            }
             c.text(
-                Box2(18, h - 30, 82, 30),
-                &format!("Ln {caret}"),
-                12,
-                dim,
-                400,
-                "Segoe UI",
-                DT_LEFT,
-            );
-            c.fill(Box2(98, h - 23, 1, 16), line);
-            c.text(
-                Box2(117, h - 30, w / 2 - 112, 30),
+                Box2(if pdf { 18 } else { 117 }, h - 30, w / 2 - 112, 30),
                 &self.stats.borrow(),
                 12,
                 dim,
@@ -716,10 +743,12 @@ impl App {
             } else if let Some(name) = self.tab_name(self.hover.get()) {
                 name
             } else if self.hover.get() != 0 {
-                tool(self.hover.get()).1.into()
+                pdf_view::slot(self.hover.get()).filter(|_| pdf).map_or(tool(self.hover.get()).1, |s| s.0.3).into()
             } else {
                 let path = self.path.borrow();
-                if self.vault.borrow().is_some() {
+                if pdf {
+                    "PDF".into()
+                } else if self.vault.borrow().is_some() {
                     "Obsidian vault".into()
                 } else if self.in_notebook() && path.as_deref().is_none_or(onenote::is_path) {
                     "OneNote".into()
@@ -746,7 +775,10 @@ impl App {
             if (SECTION_FIRST..=PAGE_LAST).contains(&id) || (TOC_TAB..=TOC_LAST).contains(&id) {
                 continue;
             }
-            let hot = hovered == id;
+            // What a PDF has no use for is there, but pale.
+            let state = self.pdf_state(id);
+            let off = state.is_some_and(|s| s.0);
+            let hot = hovered == id && !off;
             let header = b.1 < 42;
             let hover = if matches!(id, FILE | VIEW) {
                 glass::MENU_HOVER
@@ -775,6 +807,9 @@ impl App {
                 DRAW => self.inking(),
                 _ => false,
             };
+            let active = state.map_or(active, |s| s.1);
+            let faint = pick(0x5c5c5c, 0x55637a);
+            let (ink, accent) = if off { (faint, faint) } else { (ink, accent) };
             let color = if hot && id == EXIT {
                 0xffffff
             } else if active {
@@ -800,8 +835,11 @@ impl App {
             if !self.folded.get()
                 && b.1 >= 42
                 && b.1 < RIBBON_BOTTOM
-                && ribbon::button(&c, id, b, color, accent)
+                && ribbon::button(&c, id, b, color, accent, state.is_some())
             {
+                if let (MARK, Some(value)) = (id, self.marker.get()) {
+                    c.fill(Box2(b.0 + b.2 / 2 - 9, b.1 + 34, 18, 3), value);
+                }
                 continue;
             }
             let s = tool(id).0;
@@ -865,7 +903,17 @@ impl App {
                 FILE | VIEW => c.label(b, s, 14, ink),
                 NEXT | REPLACE | REPLACE_ALL => c.label(b, s, 14, accent),
                 FONT | SIZE => {
-                    let value = if id == FONT { f.name() } else { f.point() };
+                    let look = self.pdf().map(|p| {
+                        let v = p.view.borrow();
+                        let (face, size) = v.letters_look();
+                        (face.to_owned(), size)
+                    });
+                    let value = match look {
+                        Some((face, _)) if id == FONT => face,
+                        Some((_, size)) => size.to_string(),
+                        _ if id == FONT => f.name(),
+                        _ => f.point(),
+                    };
                     c.text(
                         Box2(b.0 + 8, b.1, b.2 - 26, b.3),
                         &value,
@@ -903,7 +951,7 @@ impl App {
                     c.glyph(Box2(b.0 + 2, b.1, 21, b.3), "\u{e8a5}", 13, accent);
                     c.label(Box2(b.0 + 21, b.1, b.2 - 21, b.3), s, 12, ink);
                 }
-                RESET => c.label(b, &format!("{}%", self.zoom.get()), 12, dim),
+                RESET => c.label(b, &format!("{}%", self.shown_zoom()), 12, dim),
                 _ => c.glyph(
                     b,
                     s,
@@ -1000,7 +1048,10 @@ impl App {
             } else if m.itemID == RULE as u32 {
                 c.fill(Box2(x + 10, y + h / 2 - 1, 17, 2), accent);
             } else {
-                let icon = menu_icon(m.itemID as u16);
+                let icon = match App::pdf_icon(m.itemID as u16) {
+                    "" => menu_icon(m.itemID as u16),
+                    own => own,
+                };
                 if !icon.is_empty() {
                     c.glyph(Box2(x + 6, y, 24, h), icon, 15, accent);
                 }
@@ -1183,17 +1234,23 @@ impl App {
         let f = self.typing_editor().format();
         if id == FONT {
             for (n, name) in FONTS.iter().enumerate() {
-                item(100 + n as u16, name, *name == f.name());
+                let on = self.pdf().map_or(*name == f.name(), |p| p.view.borrow().is_on(crate::pdf::view::Cmd::Font(name)));
+                item(100 + n as u16, name, on);
             }
-            item(0, "", false);
-            item(DIALOG, "All fonts…", false);
+            if self.pdf.borrow().is_none() {
+                item(0, "", false);
+                item(DIALOG, "All fonts…", false);
+            }
         }
         if id == SIZE {
             for (n, size) in SIZES.iter().enumerate() {
-                item(200 + n as u16, &size.to_string(), *size * 20 == f.height);
+                let on = self.pdf().map_or(*size * 20 == f.height, |p| p.view.borrow().is_on(crate::pdf::view::Cmd::Size(*size as u8)));
+                item(200 + n as u16, &size.to_string(), on);
             }
-            item(0, "", false);
-            item(DIALOG, "Custom…", false);
+            if self.pdf.borrow().is_none() {
+                item(0, "", false);
+                item(DIALOG, "Custom…", false);
+            }
         }
         let client_y = point.y;
         ClientToScreen(self.hwnd, &mut point);

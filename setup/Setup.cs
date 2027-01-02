@@ -28,13 +28,15 @@ sealed class Setup : Form {
     [DllImport("shell32.dll")]
     static extern void SHChangeNotify(int eventId, uint flags, IntPtr a, IntPtr b);
     static Stream Resource(string name) { return typeof(Setup).Assembly.GetManifestResourceStream(name); }
+    readonly Bitmap indigo = new Bitmap(Resource("Indigo"));
     readonly Bitmap blue = new Bitmap(Resource("Blue"));
     readonly Bitmap purple = new Bitmap(Resource("Purple"));
+    readonly Bitmap orange = new Bitmap(Resource("Orange"));
     readonly Color ink = Color.FromArgb(23,43,66), muted = Color.FromArgb(70,88,109);
     readonly Panel page = new Panel();
     readonly Button back = new Button(), next = new Button(), cancel = new Button();
     readonly TextBox directory = new TextBox();
-    readonly CheckBox start = new CheckBox(), desktop = new CheckBox(), docs = new CheckBox(), notes = new CheckBox(), sync = new CheckBox();
+    readonly CheckBox start = new CheckBox(), desktop = new CheckBox(), docs = new CheckBox(), notes = new CheckBox(), pdf = new CheckBox(), sync = new CheckBox();
     readonly CheckBox run = new CheckBox(), defaults = new CheckBox();
     readonly RadioButton repair = new RadioButton(), remove = new RadioButton();
     readonly bool installed;
@@ -49,11 +51,11 @@ sealed class Setup : Form {
     bool synced;
     string syncProblem;
     Label working;
-    // File types that Windows opens with another program because the user
-    // chose it there. Only the user can change that, in Windows.
-    static List<string> Chosen(bool docs,bool notes) {
+    // File types that Windows is set to open with another program, which the
+    // user chose there or came with it. Only the user can change that.
+    static List<string> Chosen(bool docs,bool notes,bool pdf) {
         var list=new List<string>();
-        foreach (string ext in ((docs?".docx .rtf .odt ":"")+(notes?".one .onepkg .onetoc2 .md":"")).Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries)) {
+        foreach (string ext in ((docs?".docx .rtf .odt ":"")+(notes?".one .onepkg .onetoc2 .md ":"")+(pdf?".pdf":"")).Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries)) {
             try {
                 string prog=null;
                 foreach (string key in new[]{@"UserChoiceLatest\ProgId","UserChoice"})
@@ -104,7 +106,7 @@ sealed class Setup : Form {
             earlier=Earlier();
             directory.Text=earlier ?? directory.Text;
         }
-        start.Checked=docs.Checked=notes.Checked=run.Checked=repair.Checked=true;
+        start.Checked=docs.Checked=notes.Checked=pdf.Checked=run.Checked=repair.Checked=true;
         ShowPage(0);
     }
     static string Registered() {
@@ -140,8 +142,8 @@ sealed class Setup : Form {
     }
     void Banner(string title,string subtitle) {
         Say(title,24,14,486,29,13,true);
-        Say(subtitle,25,45,506,26);
-        Picture(blue,519,10,53);
+        Say(subtitle,25,45,486,26);
+        Picture(indigo,519,10,53);
         Put(page,new Panel(),0,78,592,1).BackColor=Color.Gainsboro;
     }
     void Artwork() {
@@ -155,7 +157,7 @@ sealed class Setup : Form {
                 for(int i=0;i<9;++i) g.DrawEllipse(pen,S(-173+i*6),S(213+i*7),S(421),S(263));
             }
             g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-            g.DrawImage(blue,S(27),S(81),S(128),S(128));
+            g.DrawImage(indigo,S(27),S(81),S(128),S(128));
             using(Font f=new Font("Segoe UI",14,FontStyle.Bold))
                 TextRenderer.DrawText(g,"Wordpad++",f,new Rectangle(0,S(213),S(183),S(33)),Color.White,TextFormatFlags.HorizontalCenter);
             TextRenderer.DrawText(g,"0.9   /   x64",Font,new Rectangle(0,S(249),S(183),S(28)),Color.White,TextFormatFlags.HorizontalCenter);
@@ -164,13 +166,13 @@ sealed class Setup : Form {
     void Choice(CheckBox c,string text,int y,Bitmap image) {
         Put(page,c,32,y,418,26);
         c.Text=text;
-        if(image!=null) Picture(image,507,y-2,32);
+        if(image!=null) Picture(image,509,y-1,27);
     }
     void ShowPage(int p) {
         step=p;
         page.SuspendLayout();
         // Keep selections when navigating back from the component page.
-        foreach(Control c in new Control[]{start,desktop,docs,notes,sync,run,defaults,repair,remove,directory})
+        foreach(Control c in new Control[]{start,desktop,docs,notes,pdf,sync,run,defaults,repair,remove,directory})
             page.Controls.Remove(c);
         while(page.Controls.Count>0) {
             Control c=page.Controls[0];
@@ -194,7 +196,7 @@ sealed class Setup : Form {
                 next.Text="&Continue";
             } else {
                 Say("Welcome to the Wordpad++\r\nSetup Wizard",210,35,367,86,16,true);
-                Say("Install Wordpad++ 0.9 to edit documents, Markdown files and OneNote notebooks.",212,135,341,64,10);
+                Say("Install Wordpad++ 0.9 to edit documents, PDF files, Markdown files and OneNote notebooks.",212,135,341,64,10);
                 Say("You can choose where to install the editor, create shortcuts and select the file types to open with Wordpad++.",212,206,343,85,10);
                 Say("Click Next to continue.",212,305,345,28);
             }
@@ -230,13 +232,14 @@ sealed class Setup : Form {
             Choice(start,"Create a Start menu shortcut",110,null);
             Choice(desktop,"Create a desktop shortcut",135,null);
             Put(page,new Panel(),28,167,536,1).BackColor=Color.Gainsboro;
-            Choice(docs,"Documents and text     .docx, .rtf, .odt, .txt",176,blue);
-            Choice(notes,"OneNote and notes     .one, .onepkg, .onetoc2, .md",211,purple);
-            Say("These open in Wordpad++, also if you have Word, OneNote or LibreOffice. Text files keep the program they have and list it under Open with.",32,242,528,38);
-            Put(page,new Panel(),28,286,536,1).BackColor=Color.Gainsboro;
-            Choice(sync,"Syncthing, for File > Sync     "+(syncs==true?"already on this computer":syncs==null?"can't tell if it is here already":"downloads about 19 MB"),291,null);
+            Choice(docs,"Documents and text     .docx, .rtf, .odt, .txt",171,blue);
+            Choice(notes,"OneNote and notes     .one, .onepkg, .onetoc2, .md",199,purple);
+            Choice(pdf,"PDF files     .pdf",227,orange);
+            Say("These open in Wordpad++, also if you have other programs for them. Text files keep the program they have and list it under Open with.",32,254,528,34);
+            Put(page,new Panel(),28,290,536,1).BackColor=Color.Gainsboro;
+            Choice(sync,"Syncthing, for File > Sync     "+(syncs==true?"already on this computer":syncs==null?"can't tell if it is here already":"downloads about 19 MB"),294,null);
             if(syncs!=false) sync.Enabled=sync.Checked=false;
-            Say("A separate free program that keeps a folder the same on your devices. It is installed by its own setup and starts when you sign in.",50,316,510,38);
+            Say("A separate free program that keeps a folder the same on your devices. It is installed by its own setup and starts when you sign in.",50,319,510,36);
         } else if (p==4) {
             Banner(removed?"Uninstalling Wordpad++":installed?"Repairing Wordpad++":"Installing Wordpad++","Please wait while Windows Installer finishes.");
             var bar=Put(page,new ProgressBar(),27,162,538,21);
@@ -262,12 +265,12 @@ sealed class Setup : Form {
                 else Say(synced?"Syncthing is ready too. To use it, choose Sync in the File menu of Wordpad++.":
                     "Setup has finished. Click Finish to close the wizard.",212,127,342,71,10);
                 Put(page,run,212,207,348,28).Text="Run Wordpad++";
-                if (docs.Checked || notes.Checked) {
+                if (docs.Checked || notes.Checked || pdf.Checked) {
                     Put(page,defaults,212,240,353,28).Text="Open Windows Default apps settings";
-                    List<string> chosen=Chosen(docs.Checked,notes.Checked);
+                    List<string> chosen=Chosen(docs.Checked,notes.Checked,pdf.Checked);
                     if (chosen.Count>0) {
                         defaults.Checked=true;
-                        Say("You chose another program in Windows for "+String.Join(", ",chosen)+". Only you can change that, in these settings: choose Wordpad++ there.",230,270,335,76);
+                        Say("Windows is set to open "+String.Join(", ",chosen)+" with another program. Only you can change that, in these settings: choose Wordpad++ there.",230,270,335,76);
                     }
                 }
             }
@@ -281,6 +284,7 @@ sealed class Setup : Form {
         if(desktop.Checked) list.Add("Desktop");
         if(docs.Checked) list.Add("Documents");
         if(notes.Checked) list.Add("Notes");
+        if(pdf.Checked) list.Add("Pdf");
         return String.Join(",",list);
     }
     static string Destination(string input,string earlier) {

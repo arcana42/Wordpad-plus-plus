@@ -360,7 +360,7 @@ impl Canvas {
             SelectObject(self.dc, *h);
         }
     }
-    fn measure(&mut self, font: &Font, text: &str) -> (i32, i32) {
+    pub(crate) fn measure(&mut self, font: &Font, text: &str) -> (i32, i32) {
         self.select(font);
         unsafe {
             let u = wide(text);
@@ -374,6 +374,15 @@ impl Canvas {
                     size.cy.max(6)
                 },
             )
+        }
+    }
+    /// How far below its top the baseline of a text is.
+    pub(crate) fn baseline(&mut self, font: &Font, _: &str) -> i32 {
+        self.select(font);
+        unsafe {
+            let mut about: TEXTMETRICW = zeroed();
+            GetTextMetricsW(self.dc, &mut about);
+            about.tmAscent
         }
     }
     pub fn render(&mut self, page: &Sheet) -> Result<()> {

@@ -121,7 +121,7 @@ pub fn stored(bytes: &[u8], ext: &str) -> Vec<(String, String)> {
         let Ok(entry) = zip.by_index_raw(i) else {
             continue;
         };
-        let name = entry.name().to_string();
+        let Ok(name) = entry.name().map(|n| n.into_owned()) else { continue };
         let embedded = if ext == "docx" {
             name.starts_with("word/embeddings/")
         } else {

@@ -150,6 +150,14 @@ const SHARED: &str = r#"
 {p} .wordpad-page-tabs button.wordpad-page-tab:hover,
 {p} .wordpad-page-tabs button.wordpad-page-tab.active { background: @hover; border-color: transparent; }
 {p} .wordpad-page-tabs button.wordpad-page-tab.subpage { font-style: italic; }
+{p} .wordpad-page-tabs button.wordpad-page-tab:disabled { opacity: 0.45; }
+{p} .wordpad-page-tabs button.wordpad-page-tab .detail { font-size: 11px; opacity: 0.6; }
+{p} .wordpad-ribbon.pdf button:disabled { opacity: 0.35; }
+{p} .wordpad-ribbon.pdf.narrow .big-label, {p} .wordpad-ribbon.pdf.narrow .tiny-label { font-size: 10px; }
+{p} .wordpad-pdf-head { color: @ink; opacity: 0.7; font-size: 11px; font-weight: 600; padding: 9px 12px 2px 12px; }
+{p} .wordpad-page-tabs listview { background: none; }
+{p} .wordpad-page-tabs listview > row { background: none; color: @ink; border-radius: 5px; margin-right: 8px; padding: 4px 12px; min-height: 26px; font-size: 12px; outline-offset: -2px; }
+{p} .wordpad-page-tabs listview > row:hover, {p} .wordpad-page-tabs listview > row:selected { background: @hover; color: @ink; }
 {p} .wordpad-page-tabs button.wordpad-toc-row { background: none; color: @ink; border: none; border-radius: 5px; box-shadow: none; padding: 3px 6px; min-height: 24px; font-size: 12px; margin-right: 8px; }
 {p} .wordpad-page-tabs button.wordpad-toc-row:hover { background: @hover; }
 {p} .wordpad-page-tabs button.wordpad-toc-row.active { background: @paper; color: @text; box-shadow: inset 2px 0 @accent; }

@@ -12,7 +12,7 @@ mod floats;
 #[path = "edit/areas.rs"]
 mod areas;
 
-use crate::linux::widgets::{Picture, View};
+use crate::linux::widgets::{self, Picture, View};
 use crate::{
     files::{Content, Result},
     layout::{self, Extra},
@@ -113,6 +113,51 @@ struct Slot {
     len: usize,
 }
 
+/// A way through the text from its start to its end, with the tags where it is.
+/// GTK looks for the next change of tags as far as there is one, which can be
+/// the whole rest of the document, so that isn't done for each line.
+#[derive(Default)]
+struct Walk {
+    from: i32,
+    /// Where the tags are others, if that was looked up.
+    until: Option<i32>,
+    tags: Vec<gtk::TextTag>,
+}
+impl Walk {
+    /// The tags at `it`, and where they end.
+    fn at(&mut self, e: &Editor, it: &gtk::TextIter) -> (&[gtk::TextTag], i32) {
+        let at = it.offset();
+        let until = match self.until {
+            Some(until) if (self.from..until).contains(&at) => until,
+            _ => {
+                let mut next = *it;
+                let until = if next.forward_to_tag_toggle(None::<&gtk::TextTag>) { next.offset() } else { i32::MAX };
+                *self = Walk { from: at, until: Some(until), tags: e.exclusive(it) };
+                until
+            }
+        };
+        (&self.tags, until)
+    }
+    fn tag(&mut self, e: &Editor, it: &gtk::TextIter, c: Class) -> Option<gtk::TextTag> {
+        self.at(e, it).0.iter().find(|t| class(t).is_some_and(|v| v.0 == c)).cloned()
+    }
+}
+/// Goes to where the tags are others, or not further than `end`.
+fn next_toggle(it: &mut gtk::TextIter, end: i32) -> bool {
+    if end - it.offset() > 200 {
+        return it.forward_to_tag_toggle(None::<&gtk::TextTag>);
+    }
+    while it.offset() < end {
+        if !it.forward_char() {
+            return false;
+        }
+        if it.toggles_tag(None::<&gtk::TextTag>) {
+            return true;
+        }
+    }
+    true
+}
+
 /// Tags of the exclusive classes on a stretch of characters.
 type Runs = Vec<(i32, Vec<gtk::TextTag>)>;
 
@@ -151,7 +196,7 @@ pub struct Meta {
 }
 
 pub struct TableBox {
-    pub root: gtk::Box,
+    pub root: widgets::Table,
     anchor: gtk::TextChildAnchor,
     rows: RefCell<Vec<Vec<Editor>>>,
     widths: RefCell<Vec<usize>>,
@@ -180,7 +225,7 @@ pub struct Inner {
     width: Rc<Cell<i32>>,
     /// The page of a notebook, where tags can be clicked.
     notes: Rc<Cell<bool>>,
-    numbering: RefCell<Option<HashMap<i32, String>>>,
+    numbering: RefCell<Option<Rc<HashMap<i32, String>>>>,
     tables: RefCell<Vec<Rc<TableBox>>>,
     changed: RefCell<Vec<Box<dyn Fn()>>>,
     moved: RefCell<Vec<Box<dyn Fn()>>>,
@@ -529,7 +574,7 @@ impl Editor {
         while it.offset() < b {
             let tags = self.exclusive(&it);
             let mut next = it;
-            if !next.forward_to_tag_toggle(None::<&gtk::TextTag>) || next.offset() > b {
+            if !next_toggle(&mut next, b) || next.offset() > b {
                 next = self.buffer.iter_at_offset(b);
             }
             let len = (next.offset() - it.offset()).max(1);
@@ -566,7 +611,7 @@ impl Editor {
                     seen.push(t);
                 }
             }
-            if !it.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+            if !next_toggle(&mut it, b.offset()) {
                 break;
             }
         }
@@ -911,7 +956,7 @@ impl Editor {
                         others.push(t);
                     }
                 }
-                if !it.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+                if !next_toggle(&mut it, z) {
                     break;
                 }
             }
@@ -1030,7 +1075,7 @@ impl Editor {
                 if self.tag_at(&it, Class::Font).is_none() {
                     no_font = true;
                 }
-                if !it.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+                if !next_toggle(&mut it, end.offset()) {
                     break;
                 }
             }
@@ -1213,14 +1258,15 @@ impl Editor {
         v
     }
     fn pieces(&self, a: i32, b: i32) -> Vec<Piece> {
+        self.pieces_on(a, b, &mut Walk::default())
+    }
+    fn pieces_on(&self, a: i32, b: i32, walk: &mut Walk) -> Vec<Piece> {
         let mut out = vec![];
         let mut it = self.buffer.iter_at_offset(a);
         while it.offset() < b {
-            let tags = self.exclusive(&it);
-            let mut next = it;
-            if !next.forward_to_tag_toggle(None::<&gtk::TextTag>) || next.offset() > b {
-                next = self.buffer.iter_at_offset(b);
-            }
+            let (tags, until) = walk.at(self, &it);
+            let tags = tags.to_vec();
+            let next = self.buffer.iter_at_offset(until.min(b));
             let text = self.buffer.slice(&it, &next, true);
             let mut chunk = String::new();
             let mut pos = it.offset();
@@ -1319,6 +1365,9 @@ impl Editor {
                 s.set_line_offset(0);
                 s.offset()
             };
+            // The end of the paragraph, put in with its last words if it looks
+            // like them.
+            let mut ended = last;
             let (layout, extra, images, len, font) = match item {
                 Item::Para(p) if p.extra.nested.is_none() => {
                     for (i, pic) in p.extra.images.iter().enumerate() {
@@ -1326,10 +1375,15 @@ impl Editor {
                             self.insert_picture_at(it, pic);
                         }
                     }
-                    for (f, s) in &p.runs {
-                        let s = to_buffer(s);
+                    let trailing = (0..p.extra.images.len()).any(|i| layout::trails(p, i));
+                    for (n, (f, s)) in p.runs.iter().enumerate() {
+                        let mut s = to_buffer(s);
                         if s.is_empty() {
                             continue;
+                        }
+                        if !ended && !trailing && n + 1 == p.runs.len() && f.link.is_none() && f.attachment.is_none() {
+                            s.push('\n');
+                            ended = true;
                         }
                         let start = it.offset();
                         self.buffer.insert(it, &s);
@@ -1378,7 +1432,7 @@ impl Editor {
                 f.attachment = None;
                 f
             };
-            if !last {
+            if !ended {
                 let start = it.offset();
                 self.buffer.insert(it, "\n");
                 let a = self.buffer.iter_at_offset(start);
@@ -1448,7 +1502,11 @@ impl Editor {
         }
         self.quietly(|| {
             let mut it = self.buffer.start_iter();
+            // There are no other tags yet that new ones would take the place of.
+            self.in_tag.set(true);
             self.insert_items(&mut it, &items, false);
+            self.in_tag.set(false);
+            self.numbering.take();
         });
         let start = self.buffer.start_iter();
         self.buffer.place_cursor(&start);
@@ -1463,6 +1521,9 @@ impl Editor {
         let mut used = std::collections::HashSet::new();
         let first = self.buffer.iter_at_offset(a).line();
         let last = self.buffer.iter_at_offset(b).line();
+        let mut walk = Walk::default();
+        // The layout of the lines before, as most are like those.
+        let mut before: Option<(gtk::TextTag, Layout)> = None;
         for line in first..=last {
             let Some(ls) = self.buffer.iter_at_line(line) else {
                 break;
@@ -1476,11 +1537,20 @@ impl Editor {
             if s > e || (!whole && s == e && line == last && line != first) {
                 continue;
             }
-            let layout = self.layout_at_line(line);
+            let layout = match (!ls.is_end()).then(|| walk.tag(self, &ls, Class::Para)).flatten() {
+                Some(t) => {
+                    if before.as_ref().is_none_or(|b| b.0 != t) {
+                        let layout = self.layout_of(&t).unwrap_or_default();
+                        before = Some((t, layout));
+                    }
+                    before.as_ref().map(|b| b.1.clone()).unwrap_or_default()
+                }
+                None => self.layout_at_line(line),
+            };
             let slot = if ls.is_end() {
                 None
             } else {
-                self.tag_at(&ls, Class::Slot)
+                walk.tag(self, &ls, Class::Slot)
                     .and_then(|t| class(&t))
                     .map(|v| v.1)
             };
@@ -1498,7 +1568,7 @@ impl Editor {
             let mut started = false;
             // Where each picture is in the text, by bytes.
             let mut picture_at = vec![];
-            for piece in self.pieces(s, e) {
+            for piece in self.pieces_on(s, e, &mut walk) {
                 match piece {
                     Piece::Text(text, tags) => {
                         let font = tags
@@ -1687,6 +1757,18 @@ impl Editor {
             || !self.slots.borrow().is_empty()
     }
     /// Whether RTF can't hold all of the layout. It has paper and columns.
+    /// Whether there is something here that a text file can't have: pictures,
+    /// tables, attached files, emphasis, colors, links and paragraph layout.
+    /// The font and its size aren't looked at: they are how a text is shown.
+    pub fn text_loses(&self) -> bool {
+        let (start, end) = self.buffer.bounds();
+        if !self.tables.borrow().is_empty() || !self.floats.borrow().is_empty() || self.buffer.slice(&start, &end, true).contains('\u{fffc}') {
+            return true;
+        }
+        let used = |tag: &gtk::TextTag| start.has_tag(tag) || start.clone().forward_to_tag_toggle(Some(tag));
+        let bare = |f: &Font| Font { face: String::new(), size: 0, ..f.clone() } == Font { face: String::new(), size: 0, ..Font::default() };
+        self.fonts.borrow().0.iter().any(|(f, tag)| !bare(f) && used(tag)) || self.layouts.borrow().0.iter().any(|(l, tag)| *l != Layout::default() && used(tag))
+    }
     pub fn rtf_loses(&self) -> bool { self.meta.borrow().margins.is_some() || !self.slots.borrow().is_empty() }
     /// The editor that has keyboard focus: this one or a table cell inside it.
     pub fn active(&self) -> Editor {
@@ -2482,7 +2564,11 @@ impl Editor {
         let s = self.buffer.iter_at_offset(a);
         let e = self.buffer.iter_at_offset(b);
         let text = from_buffer(&self.buffer.text(&s, &e, false)).replace('\u{b}', "\n");
-        crate::linux::clipboard::put(&self.view, doc, text, picture);
+        if !crate::linux::clipboard::put(&self.view, doc, text, picture) {
+            // What isn't on the clipboard stays in the text.
+            self.view.error_bell();
+            return;
+        }
         if cut {
             self.action(|| {
                 self.buffer.delete_selection(true, self.view.is_editable());
@@ -2691,18 +2777,32 @@ impl Editor {
 
     // ----- drawing ----------------------------------------------------------
 
-    fn labels(&self) -> HashMap<i32, String> {
+    fn labels(&self) -> Rc<HashMap<i32, String>> {
         if let Some(v) = self.numbering.borrow().as_ref() {
             return v.clone();
         }
         let mut out = HashMap::new();
         let (mut list, mut ordinal) = (0u16, 0usize);
-        for line in 0..self.buffer.line_count() {
+        let (mut line, count) = (0, self.buffer.line_count());
+        while line < count {
             let l = self.layout_at_line(line);
             if l.list != list {
                 ordinal = 0;
                 list = l.list;
             }
+            let this = line;
+            line += 1;
+            if l.list == 0 {
+                // To where the layout ends: the lines up to there have no
+                // labels, and that is most of a document.
+                let end = self.buffer.iter_at_line(this).and_then(|mut it| {
+                    let tag = self.tag_at(&it, Class::Para)?;
+                    it.forward_to_tag_toggle(Some(&tag));
+                    Some(it.line() + i32::from(!it.starts_line()))
+                });
+                line = line.max(end.unwrap_or(0));
+            }
+            let line = this;
             if l.list != 0 {
                 ordinal = if l.list_start != 0 {
                     l.list_start as usize
@@ -2717,6 +2817,7 @@ impl Editor {
                 );
             }
         }
+        let out = Rc::new(out);
         self.numbering.replace(Some(out.clone()));
         out
     }
@@ -2829,7 +2930,7 @@ impl TableBox {
         anchor: gtk::TextChildAnchor,
         paragraph: bool,
     ) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let root = widgets::Table::new();
         root.add_css_class("wordpad-table");
 
         let t = Rc::new(TableBox {

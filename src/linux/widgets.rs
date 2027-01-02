@@ -28,6 +28,21 @@ mod view {
     }
     impl ObjectImpl for View {}
     impl WidgetImpl for View {
+        // GTK draws all the widgets in a text, also those that are far from
+        // what is seen. With many tables that is most of the work.
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            self.leave_out_tables();
+            self.parent_snapshot(snapshot);
+            // Text that was laid out just now can have moved one into view.
+            if self.leave_out_tables() {
+                let view = self.obj().downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(v) = view.upgrade() {
+                        v.queue_draw();
+                    }
+                });
+            }
+        }
         // GTK adds the natural height of anchored widgets, measured from a
         // position that can be stale, to the height of a text view. A table
         // cell reports the height of its text instead, which includes them.
@@ -58,6 +73,28 @@ mod view {
                     f()
                 }
             }
+        }
+    }
+    impl View {
+        /// Notes which tables are not near what is seen, and tells whether one
+        /// is now that wasn't.
+        fn leave_out_tables(&self) -> bool {
+            let view = self.obj();
+            let (wide, high) = (view.width() as f32, view.height() as f32);
+            let mut back = false;
+            let mut child = view.first_child();
+            while let Some(c) = child {
+                if let Some(t) = c.downcast_ref::<Table>() {
+                    // Before its text is laid out, GTK has it left of the view.
+                    let seen = t.compute_bounds(&*view).is_none_or(|b| b.y() < 2. * high && b.y() + b.height() > -high && b.x() < wide && b.x() + b.width() > 0.);
+                    if t.imp().away.replace(!seen) == seen {
+                        t.queue_draw();
+                        back |= seen;
+                    }
+                }
+                child = c.next_sibling();
+            }
+            back
         }
     }
     impl TextViewImpl for View {
@@ -93,6 +130,86 @@ impl View {
     /// Run `f` after the view's allocated height changes.
     pub fn set_height_changed(&self, f: impl Fn() + 'static) {
         self.imp().grew.replace(Some(Box::new(f)));
+    }
+}
+
+mod pages {
+    use super::*;
+    /// What a window that scrolls gives to what is in it. It isn't used here:
+    /// the pages are placed and drawn elsewhere, which follows the window.
+    #[derive(Default)]
+    pub struct Pages(RefCell<[Option<glib::Value>; 4]>);
+    #[glib::object_subclass]
+    impl ObjectSubclass for Pages {
+        const NAME: &'static str = "WordpadPages";
+        type Type = super::Pages;
+        type ParentType = gtk::DrawingArea;
+        type Interfaces = (gtk::Scrollable,);
+    }
+    impl ObjectImpl for Pages {
+        fn properties() -> &'static [glib::ParamSpec] {
+            static ALL: std::sync::LazyLock<[glib::ParamSpec; 4]> = std::sync::LazyLock::new(|| {
+                ["hadjustment", "vadjustment", "hscroll-policy", "vscroll-policy"].map(glib::ParamSpecOverride::for_interface::<gtk::Scrollable>)
+            });
+            &*ALL
+        }
+        fn set_property(&self, id: usize, value: &glib::Value, _: &glib::ParamSpec) {
+            self.0.borrow_mut()[id - 1] = Some(value.clone());
+        }
+        fn property(&self, id: usize, _: &glib::ParamSpec) -> glib::Value {
+            let none = || if id < 3 { None::<gtk::Adjustment>.to_value() } else { gtk::ScrollablePolicy::Minimum.to_value() };
+            self.0.borrow()[id - 1].clone().unwrap_or_else(none)
+        }
+    }
+    impl WidgetImpl for Pages {}
+    impl DrawingAreaImpl for Pages {}
+    impl ScrollableImpl for Pages {}
+}
+glib::wrapper! {
+    /// Where the pages of a PDF are drawn, in a window that scrolls as for a
+    /// text.
+    pub struct Pages(ObjectSubclass<pages::Pages>)
+        @extends gtk::DrawingArea, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Scrollable;
+}
+impl Default for Pages {
+    fn default() -> Self {
+        glib::Object::builder().property("hexpand", true).property("vexpand", true).property("focusable", true).build()
+    }
+}
+
+mod table {
+    use super::*;
+    #[derive(Default)]
+    pub struct Table {
+        /// Too far from what is seen to be drawn.
+        pub away: Cell<bool>,
+    }
+    #[glib::object_subclass]
+    impl ObjectSubclass for Table {
+        const NAME: &'static str = "WordpadTable";
+        type Type = super::Table;
+        type ParentType = gtk::Box;
+    }
+    impl ObjectImpl for Table {}
+    impl WidgetImpl for Table {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            if !self.away.get() {
+                self.parent_snapshot(snapshot);
+            }
+        }
+    }
+    impl BoxImpl for Table {}
+}
+glib::wrapper! {
+    /// A table in a text, which has a box for each row.
+    pub struct Table(ObjectSubclass<table::Table>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+impl Table {
+    pub fn new() -> Self {
+        glib::Object::builder().property("orientation", gtk::Orientation::Vertical).build()
     }
 }
 

@@ -4,10 +4,11 @@ Run Wordpad-plus-plus-0.9-installer.exe from a local folder. This is a self-cont
 
 Choose a new or empty folder that your account can write to. By default Setup installs to %LOCALAPPDATA%\Programs\Wordpad++. If an earlier version is installed, Setup offers its folder and updates it there. The Start menu shortcut and both groups of file types are checked initially. The desktop shortcut is optional.
 
-- Documents use the blue quill for .docx, .rtf and .odt. This option also lists Wordpad++ under **Open with** for every other file type, which opens as plain text when it is UTF-8 text (.log, .ini, .csv and so on).
+- Documents use the blue quill for .docx, .rtf and .odt. This option also lists Wordpad++ under **Open with** for every other file type, which opens as plain text when it is UTF-8 text (.log, .ini, .csv and so on). Plain text files keep their usual icon, also if you choose Wordpad++ for them.
 - OneNote files and Markdown notes use the purple quill for .one, .onepkg, .onetoc2 and .md.
+- PDF files use the orange quill.
 
-Documents, OneNote files and Markdown notes open in Wordpad++ with a double click, also when Word, OneNote or LibreOffice is installed. Text files keep the program they have and list Wordpad++ under **Open with**. If you chose a program for a type in Windows yourself, Windows keeps to that and lets no installer change it. The finish page then names those types and offers to open Windows Default apps, where you can choose Wordpad++ for them. Removing Wordpad++ gives the types back to the programs installed for everyone.
+Documents, OneNote files, Markdown notes and PDF files open in Wordpad++ with a double click, also when other programs for them are installed. Text files keep the program they have and list Wordpad++ under **Open with**. Where Windows is set to another program for a type, because you chose it or because it came that way, as Microsoft Edge often does for PDF files, it keeps to that and lets no installer change it. The finish page then names those types and offers to open Windows Default apps, where you can choose Wordpad++ for them. Removing Wordpad++ gives the types back to the programs installed for everyone.
 
 ## Syncthing
 

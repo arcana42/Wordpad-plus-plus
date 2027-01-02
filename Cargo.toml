@@ -10,7 +10,7 @@ flate2 = { version="1", default-features=false, features=["zlib-rs"] }
 roxmltree = "0.21"
 tempfile = "=3.14.0"
 # Not "deflate", which adds a second compressor.
-zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 cfb = "0.10"
 onenote_parser = { version = "2.1", features = ["onepkg"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
@@ -18,6 +18,8 @@ md-5 = "0.11"
 pulldown-cmark = { version = "0.13", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 cab = "0.6"
+# Fonts in PDF files (src/pdf).
+read-fonts = { version = "0.47", default-features = false, features = ["std"] }
 # Encryption (src/crypt.rs).
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
@@ -66,10 +68,17 @@ cairo-rs = { version = "0.20", features = ["png"] }
 # regular expression engine. The copy here does the same without it.
 [patch.crates-io]
 sanitize-filename = { path = "vendor/sanitize-filename" }
+# x509-cert keeps certificate flags with this crate, which is Apache-2.0 only.
+# That can't be combined with the GPL version 2 of Wordpad++. The copy here was
+# written for Wordpad++ and has what x509-cert and der use.
+flagset = { path = "vendor/flagset" }
+# jxl-oxide has this for details next to a picture, which Wordpad++ doesn't
+# read. The copy here does nothing; the real one takes 150 KB.
+brotli-decompressor = { path = "vendor/brotli-decompressor" }
 
 [profile.release]
-# Built for size, except for the compression and encryption below.
-opt-level = "s"
+# Built for size, except for what takes noticeable time: the packages below.
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
@@ -94,3 +103,15 @@ sha1 = { opt-level = 3 }
 sha2 = { opt-level = 3 }
 simd-adler32 = { opt-level = 3 }
 zlib-rs = { opt-level = 3 }
+# Drawing, and the XML of documents.
+roxmltree = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+# JPEG XL pictures: a bit of both for what takes time there.
+jxl-bitstream = { opt-level = "s" }
+jxl-coding = { opt-level = "s" }
+jxl-color = { opt-level = "s" }
+jxl-grid = { opt-level = "s" }
+jxl-modular = { opt-level = "s" }
+jxl-render = { opt-level = "s" }
+jxl-vardct = { opt-level = "s" }

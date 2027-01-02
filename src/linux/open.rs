@@ -67,7 +67,7 @@ pub fn sniff(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8>>, Stri
         return Err(compound(&data));
     }
     if data.starts_with(b"%PDF") {
-        return Err("Wordpad++ can export PDF files but cannot open them.".into());
+        return Err("This is a PDF. Wordpad++ opens those in a window of their own, not as a document.".into());
     }
     let body = rtf_start(&data);
     if data[body..].starts_with(br"{\rtf") {
@@ -89,17 +89,19 @@ pub fn sniff(data: Vec<u8>, ext: &str) -> Result<(Content, Option<Vec<u8>>, Stri
 }
 
 /// The format of the file at `path`, whose draft is of format `draft`: by its
-/// extension if the editor knows that one, otherwise by its contents, as when
-/// it was opened.
+/// contents, as when it was opened, whatever its name says.
 pub fn kind_of(path: &Path, draft: &str) -> String {
     let ext = extension(path);
-    if known(&ext) {
+    let Ok(data) = files::read(path) else { return if known(&ext) { ext } else { "txt".into() } };
+    if ext == "txt" {
         return ext;
     }
-    let Ok(data) = files::read(path) else { return "txt".into() };
     let office = matches!(draft, "docx" | "odt");
-    if office && (data.starts_with(b"PK\x03\x04") || crate::crypt::is_locked(&data)) {
-        draft.into()
+    if crate::crypt::is_locked(&data) {
+        // Word's are a compound file, and OpenDocument's a package still.
+        if data.starts_with(b"PK\x03\x04") { "odt".into() } else { "docx".into() }
+    } else if data.starts_with(b"PK\x03\x04") {
+        sniff(data, &ext).map_or_else(|_| if known(&ext) { ext } else if office { draft.into() } else { "txt".into() }, |f| f.2)
     } else if data[rtf_start(&data)..].starts_with(br"{\rtf") {
         "rtf".into()
     } else {

@@ -4,13 +4,13 @@ base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 prefix=${PREFIX:-"$HOME/.local"}
 case "$prefix" in /*) ;; *) echo "PREFIX must be an absolute path." >&2; exit 1 ;; esac
 bin="$prefix/bin/wordpad-plus-plus"
-entry="$prefix/share/applications/WordpadPlusPlus.desktop"
+entries="$prefix/share/applications"
 icons="$prefix/share/icons/hicolor"
 mime="$prefix/share/mime"
 types="$prefix/share/applications/mimeapps.list"
 case "${1:-}" in
     --uninstall)
-        rm -f -- "$bin" "$entry" "$mime/packages/wordpad-plus-plus.xml"
+        rm -f -- "$bin" "$entries/WordpadPlusPlus.desktop" "$entries/WordpadPlusPlus-PDF.desktop" "$mime/packages/wordpad-plus-plus.xml"
         for image in "$base"/icons/hicolor/*/*/*.png; do
             rm -f -- "$icons/${image#"$base"/icons/hicolor/}"
         done
@@ -25,15 +25,17 @@ case "${1:-}" in
             exit 1
         fi
         install -Dm755 "$base/wordpad-plus-plus" "$bin"
-        install -Dm644 "$base/WordpadPlusPlus.desktop" "$entry"
         # Quote the executable path for the desktop file, including spaces.
         escaped=$(printf '%s' "$bin" | sed 's/[%]/%%/g; s/[\\"$`]/\\\\&/g')
-        while IFS= read -r line || [ -n "$line" ]; do
-            case "$line" in
-                Exec=*) printf 'Exec="%s" %%f\n' "$escaped" ;;
-                *) printf '%s\n' "$line" ;;
-            esac
-        done < "$base/WordpadPlusPlus.desktop" > "$entry"
+        for name in WordpadPlusPlus.desktop WordpadPlusPlus-PDF.desktop; do
+            install -Dm644 "$base/$name" "$entries/$name"
+            while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in
+                    Exec=*) printf 'Exec="%s" %%f\n' "$escaped" ;;
+                    *) printf '%s\n' "$line" ;;
+                esac
+            done < "$base/$name" > "$entries/$name"
+        done
         for image in "$base"/icons/hicolor/*/*/*.png; do
             install -Dm644 "$image" "$icons/${image#"$base"/icons/hicolor/}"
         done

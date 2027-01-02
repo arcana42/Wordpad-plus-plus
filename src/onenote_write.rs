@@ -1994,6 +1994,24 @@ fn try_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all
         }
         let before = std::fs::read(&from)
             .map_err(|e| format!("The section \"{}\" could not be read from the notebook's folder, so it can't be saved there. Use Save as to save a copy.\n\n{e}", s.was))?;
+        if from != to {
+            // Giving it another name changes a part of its first lines, so they
+            // have to be those of a section, and of the one that was opened.
+            let whole = before.len() >= 1024 && before[..16] == guid(SECTION_FILE);
+            // Its pages can't be looked at, so nothing else may have changed.
+            if whole && s.closed && s.known != [fingerprint(&before)] {
+                return Err(format!("{} has changed since the notebook was opened. It has a different password, so Wordpad++ can't tell whether it is still the section \u{201c}{}\u{201d}. Nothing was renamed or saved. Open the notebook again and look at that section before you rename it.", from.display(), s.was).into());
+            }
+            let other = || {
+                let known: std::collections::HashSet<Guid> = s.known.iter().copied().collect();
+                let sources = Sources::read(vec![before.clone()], password);
+                // One that had no pages has none still, which takes reading it.
+                sources.len() == 0 || if known.is_empty() { sources.has_pages() } else { sources.has_others(&known) }
+            };
+            if !whole || !s.closed && other() {
+                return Err(format!("{} isn't the section \u{201c}{}\u{201d} any more that was opened: another program has replaced or damaged it. Nothing was renamed or saved. Look at that file, or use Save as to save a copy of the notebook.", from.display(), s.was).into());
+            }
+        }
         let mut data = if rewrite {
             let sources = Sources::read(vec![before.clone()], password);
             match changed_file(&sources, &s.section, Some(&s.known), password) {
@@ -2028,39 +2046,111 @@ fn try_in_place(path: &Path, sections: &[Kept], password: Option<&Password>, all
     for (from, ..) in &moved {
         crate::history::keep_copy(from, password);
     }
-    if moved.iter().any(|w| !is_still(&w.0, &w.2)) || !replace(&kept.into_iter().map(|w| (w.1, w.2, w.3)).collect::<Vec<_>>(), password)? {
+    let kept: Vec<_> = kept.into_iter().map(|w| (w.1, w.2, w.3)).collect();
+    if moved.iter().any(|w| !is_still(&w.0, &w.2)) || !replace(&kept, password)? {
         return Ok(None);
     }
-    for (_, to, _, data) in &moved {
-        if let Some(folder) = to.parent() {
-            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        }
-        crate::files::write_bytes(to, data)?;
-    }
     if renamed {
+        let list: Vec<_> = new.iter().zip(sections).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.section.color)).collect();
+        // What each new name holds now: nothing, or a section that gets
+        // another name as well.
+        let held = |to: &Path| moved.iter().find(|w| w.0 == to || same_file_name(&w.0, to)).map(|w| w.2.as_slice());
+        let mut done = Done::default();
+        for (path, before, data) in &kept {
+            done.wrote(path, Some(before), data);
+        }
+        let written = moved.iter().try_for_each(|(_, to, _, data)| {
+            if let Some(folder) = to.parent().filter(|f| !f.is_dir()) {
+                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+                done.folders.push(folder.to_path_buf());
+            }
+            if !crate::files::replace(to, data, held(to).map_or(Holds::Nothing, Holds::of))? {
+                return Err(format!("Another program has just written {}, so the sections weren't renamed. Save again.", to.display()));
+            }
+            done.wrote(to, held(to), data);
+            Ok(())
+        });
+        if let Err(e) = written.and_then(|_| write_contents(dir, Some(path), &list, None, &mut done)) {
+            // All or nothing: the notebook goes back to its old names.
+            return Err(done.undo(e).into());
+        }
+        // The old names go last, when all else is there.
+        let mut stay = vec![];
         for (from, to, before, _) in &moved {
             if same_file_name(from, to) {
                 let _ = std::fs::rename(from, to);
             } else if !new.iter().any(|n| at(n) == *from) {
-                if !is_still(from, before) {
-                    return Err(format!("Another program changed {} while it was being renamed, so both files were kept.", from.display()).into());
+                match crate::swap::remove_known(from, before) {
+                    Ok(true) => {}
+                    Ok(false) => stay.push(format!("{}: another program changed it", from.display())),
+                    Err(e) => stay.push(format!("{}: {e}", from.display())),
                 }
-                std::fs::remove_file(from).map_err(|e| e.to_string())?;
                 // A section group that is now empty goes with its last section.
                 if let Some(folder) = from.parent().filter(|f| *f != dir) {
-                    let left = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
-                    if left.iter().all(|f| crate::files::extension(f) == "onetoc2") {
-                        let _ = std::fs::remove_dir_all(folder);
-                    }
+                    remove_empty_group(folder);
                 }
             }
         }
-        let list: Vec<_> = new.iter().zip(sections).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.section.color)).collect();
-        write_contents(dir, Some(path), &list, None)?;
+        if !stay.is_empty() {
+            return Err(format!("The sections were renamed, but files with the old names were kept:\n\n{}", stay.join("\n")).into());
+        }
     } else {
         mend_contents(dir, 0);
     }
     Ok(Some(written))
+}
+/// What was written so far, to take it back if the rest can't be.
+#[derive(Default)]
+struct Done {
+    /// Each file, what it held, if it was there, and what it got.
+    files: Vec<(std::path::PathBuf, Option<Vec<u8>>, Holds)>,
+    folders: Vec<std::path::PathBuf>,
+}
+impl Done {
+    fn wrote(&mut self, path: &Path, was: Option<&[u8]>, now: &[u8]) {
+        self.files.push((path.to_path_buf(), was.map(<[u8]>::to_vec), Holds::of(now)));
+    }
+    /// Gives every file back what it held, the last one first. One that holds
+    /// something else than what it got is another program's by now, and stays.
+    /// Returns why all this, with what couldn't be taken back.
+    fn undo(self, why: String) -> String {
+        #[cfg(test)]
+        if let Some(f) = BEFORE_UNDO.take() {
+            f();
+        }
+        let mut stuck = String::new();
+        for (path, was, now) in self.files.iter().rev() {
+            let back = match was {
+                Some(was) => crate::files::replace(path, was, *now),
+                None => crate::swap::remove_holding(path, *now).map_err(|e| e.to_string()),
+            };
+            match back {
+                Ok(true) => {}
+                Ok(false) => stuck += &format!("\n{}: another program changed it", path.display()),
+                Err(e) => stuck += &format!("\n{}: {e}", path.display()),
+            }
+        }
+        for folder in self.folders.iter().rev() {
+            // Only if it is empty.
+            let _ = std::fs::remove_dir(folder);
+        }
+        if stuck.is_empty() { why } else { format!("{why}\n\nThese files couldn't be given back what they held before, so look at them:{stuck}") }
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// Happens right before something is taken back, for a test.
+    pub static BEFORE_UNDO: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+/// Removes the folder of a section group if there is nothing in it but its
+/// table of contents.
+fn remove_empty_group(folder: &Path) {
+    let Ok(left) = std::fs::read_dir(folder).and_then(|all| all.map(|f| f.map(|f| f.path())).collect::<std::io::Result<Vec<_>>>()) else { return };
+    let contents = |f: &std::path::PathBuf| f.is_file() && crate::files::extension(f) == "onetoc2" && crate::onenote::format(f) == Some("onetoc2");
+    if left.iter().all(contents) && left.iter().all(|f| std::fs::remove_file(f).is_ok()) {
+        // Only if it is empty.
+        let _ = std::fs::remove_dir(folder);
+    }
 }
 /// Whether every one of these sections has its file in the notebook at
 /// `path`, so `save_in_place` can save them there.
@@ -2088,13 +2178,14 @@ fn replace(files: &[(std::path::PathBuf, Vec<u8>, Vec<u8>)], password: Option<&P
     if files.iter().any(|(path, before, _)| !is_still(path, before)) {
         return Ok(false);
     }
-    for (i, (path, before, data)) in files.iter().enumerate() {
+    let mut done = Done::default();
+    for (path, before, data) in files {
         // Looked at again right before writing.
         match crate::files::replace(path, data, Holds::of(before)) {
-            Ok(true) => {}
-            Ok(false) if i == 0 => return Ok(false),
-            Ok(false) => return Err(format!("Another program changed {} while the notebook was being saved, so that section wasn't written. Save again to add your changes to it.", path.display())),
-            Err(e) => return Err(format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display())),
+            Ok(true) => done.wrote(path, Some(before), data),
+            Ok(false) if done.files.is_empty() => return Ok(false),
+            Ok(false) => return Err(done.undo(format!("Another program changed {} while the notebook was being saved, so nothing was saved. Save again to add your changes.", path.display()))),
+            Err(e) => return Err(done.undo(format!("{} could not be saved. If it is open in OneNote, close the notebook there and try again. A read-only file needs Save as.\n\n{e}", path.display()))),
         }
     }
     Ok(true)
@@ -2120,7 +2211,10 @@ pub fn add_listed(toc: &Path, other: &Path) -> Result<()> {
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
         let paths = section_paths(&names);
         let list: Vec<_> = paths.iter().zip(&all).filter(|(p, _)| path_in(dir, p).is_file()).map(|((g, f), s)| (g.as_slice(), f.as_str(), s.color)).collect();
-        write_contents(dir, Some(toc), &list, None)?;
+        let mut done = Done::default();
+        if let Err(e) = write_contents(dir, Some(toc), &list, None, &mut done) {
+            return Err(done.undo(e));
+        }
     }
     Ok(())
 }
@@ -2137,16 +2231,28 @@ fn keep_identity(data: &mut [u8], old: &[u8]) {
         }
     }
 }
+/// Stands for all that a section file holds, except what a rename changes.
+pub fn fingerprint(data: &[u8]) -> Guid {
+    let mut hash = <md5::Md5 as md5::Digest>::new();
+    md5::Digest::update(&mut hash, data.get(..NAME_CRC.start).unwrap_or(data));
+    md5::Digest::update(&mut hash, data.get(NAME_CRC.end..).unwrap_or_default());
+    md5::Digest::finalize(hash).into()
+}
 fn guid_of(file: &Path) -> Option<Guid> {
     let mut head = [0; 32];
     std::io::Read::read_exact(&mut std::fs::File::open(file).ok()?, &mut head).ok()?;
     head[FILE_GUID].try_into().ok()
 }
 /// Rewrites the tables of contents after a rename: the folder's own, which
-/// keeps its identity, and those of its section groups.
-fn write_contents(dir: &Path, own: Option<&Path>, list: &[(&[String], &str, Option<u32>)], parent: Option<Guid>) -> Result<()> {
+/// keeps its identity, and those of its section groups, which come first.
+fn write_contents(dir: &Path, own: Option<&Path>, list: &[(&[String], &str, Option<u32>)], parent: Option<Guid>, done: &mut Done) -> Result<()> {
     let toc = own.map_or_else(|| dir.join("Open Notebook.onetoc2"), Path::to_path_buf);
-    let id = guid_of(&toc).unwrap_or_else(new_guid);
+    let was = match std::fs::read(&toc) {
+        Ok(was) => Some(was),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", toc.display())),
+    };
+    let id = was.as_ref().and_then(|w| w.get(FILE_GUID)?.try_into().ok()).unwrap_or_else(new_guid);
     let mut entries = vec![];
     let mut groups: Vec<&str> = vec![];
     for (path, file, color) in list {
@@ -2159,11 +2265,15 @@ fn write_contents(dir: &Path, own: Option<&Path>, list: &[(&[String], &str, Opti
             _ => {}
         }
     }
-    crate::files::write_bytes(&toc, &toc_file(&entries, id, parent)?)?;
     for g in groups {
         let inside: Vec<_> = list.iter().filter(|s| s.0.first().is_some_and(|n| n == g)).map(|s| (&s.0[1..], s.1, s.2)).collect();
-        write_contents(&dir.join(g), None, &inside, Some(id))?;
+        write_contents(&dir.join(g), None, &inside, Some(id), done)?;
     }
+    let data = toc_file(&entries, id, parent)?;
+    if !crate::files::replace(&toc, &data, was.as_deref().map_or(Holds::Nothing, Holds::of))? {
+        return Err(format!("Another program has just changed {}, so the sections weren't renamed. Save again.", toc.display()));
+    }
+    done.wrote(&toc, was.as_deref(), &data);
     Ok(())
 }
 
@@ -2324,7 +2434,7 @@ fn write_notebook(path: &Path, files: Vec<(String, Vec<u8>)>) -> Result<std::pat
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        crate::files::write_bytes(&target, &data)?;
+        crate::files::write_new(&target, &data)?;
     }
     Ok(dir.join("Open Notebook.onetoc2"))
 }
